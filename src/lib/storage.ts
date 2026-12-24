@@ -92,13 +92,16 @@ export function saveLocalState(state: HQState): void {
   void idbSet(STATE_KEY, state);
 }
 
+const DEFAULT_ENDPOINT_URL =
+  'https://script.google.com/macros/s/AKfycbwD7Xri7bpg1z56qt7gVUrAKJhlobIS5yViGVX9J_ElvtjB88SD1x-x-NNrtY5a6oap/exec';
+
 export function loadCloudSettings(): CloudSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<CloudSettings>;
       return {
-        endpointUrl: parsed.endpointUrl || '',
+        endpointUrl: parsed.endpointUrl || DEFAULT_ENDPOINT_URL,
         secretKey: parsed.secretKey || '',
         theme: parsed.theme || 'system',
       };
@@ -106,7 +109,7 @@ export function loadCloudSettings(): CloudSettings {
   } catch {
     // ignore
   }
-  return { endpointUrl: '', secretKey: '', theme: 'system' };
+  return { endpointUrl: DEFAULT_ENDPOINT_URL, secretKey: '', theme: 'system' };
 }
 
 export function saveCloudSettings(settings: CloudSettings): void {
