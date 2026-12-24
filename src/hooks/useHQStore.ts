@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CloudSettings,
   DeadlineItem,
@@ -6,12 +6,20 @@ import {
   HabitConfig,
   HabitFrequency,
   HQState,
+  LessonBlock,
   ScheduledTask,
   SyncStatus,
   TaskTag,
   ThemeMode,
 } from '../types';
-import { addDaysISO, findSmartSlotForDay, todayISO } from '../lib/dates';
+import {
+  addDaysISO,
+  findSmartSlotForDay,
+  getUnifiedCalendarEvents,
+  minutesToTime,
+  timeToMinutes,
+  todayISO,
+} from '../lib/dates';
 import { parseICSLessons } from '../lib/ics';
 import {
   isLocalDirty,
@@ -34,7 +42,7 @@ export function useHQStore() {
   const [state, setState] = useState<HQState>(() => loadLocalStateSync());
   const [settings, setSettings] = useState<CloudSettings>(() => loadCloudSettings());
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
-    loadCloudSettings().endpointUrl ? 'synced' : 'local'
+    loadCloudSettings().endpointUrl && loadCloudSettings().secretKey ? 'synced' : 'local'
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -45,10 +53,12 @@ export function useHQStore() {
   settingsRef.current = settings;
   const pushTimerRef = useRef<number | null>(null);
 
-  // Recover from IndexedDB if localStorage was ever cleared
+  // Unified calendar events across iCloud .ics + Google Calendar + manual schedule blocks
+  const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
+
   useEffect(() => {
     void recoverFromIndexedDB().then(({ state: idbState, settings: idbSettings }) => {
-      if (idbSettings && !settingsRef.current.endpointUrl && idbSettings.endpointUrl) {
+      if (idbSettings && !settingsRef.current.secretKey && idbSettings.secretKey) {
         setSettings(idbSettings);
         saveCloudSettings(idbSettings);
       }
@@ -59,7 +69,6 @@ export function useHQStore() {
     });
   }, []);
 
-  // Theme management (system + manual light/dark)
   useEffect(() => {
     const applyTheme = () => {
       const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -125,7 +134,6 @@ export function useHQStore() {
     [flushPush]
   );
 
-  // Optimistic mutator: 0ms UI update + local persistence + debounced background push
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
       setState((prev) => {
@@ -172,7 +180,6 @@ export function useHQStore() {
             lessonsCache: resp.lessons ?? remote.lessonsCache,
             lessonsUpdatedAt: resp.lessonsUpdatedAt ?? remote.lessonsUpdatedAt,
           };
-          // Keep newer state, while always uniting new server-side inbox items (e.g. from Apple Shortcuts or Antigravity!)
           if (!isLocalDirty() || merged.revision >= stateRef.current.revision) {
             setState(merged);
             saveLocalState(merged);
@@ -189,7 +196,6 @@ export function useHQStore() {
     [flushPush]
   );
 
-  // Auto-sync on launch, online recovery, and tab focus
   useEffect(() => {
     if (settings.endpointUrl && settings.secretKey) {
       void syncNow();
@@ -216,7 +222,7 @@ export function useHQStore() {
     };
   }, [settings.endpointUrl, settings.secretKey, syncNow]);
 
-  // --- Actions ---
+  // --- Task & Schedule Actions ---
   const addQuickItem = useCallback(
     (text: string, toToday: boolean, tag: TaskTag = 'Учёба') => {
       const trimmed = text.trim();
@@ -234,7 +240,8 @@ export function useHQStore() {
             ],
           };
         }
-        const slot = findSmartSlotForDay(today, prev.lessonsCache, prev.tasks, 60);
+        const allCal = getUnifiedCalendarEvents(prev);
+        const slot = findSmartSlotForDay(today, allCal, prev.tasks, 60);
         const newTask: ScheduledTask = {
           id: uid('tsk'),
           title: trimmed,
@@ -251,6 +258,116 @@ export function useHQStore() {
           tasks: [...prev.tasks, newTask],
         };
       });
+    },
+    [mutate]
+  );
+
+  const addTaskAtSlot = useCallback(
+    (payload: {
+      title: string;
+      tag: TaskTag;
+      date: string;
+      startTime: string;
+      endTime: string;
+    }) => {
+      const trimmed = payload.title.trim();
+      if (!trimmed) return;
+      mutate((prev) => ({
+        ...prev,
+        tasks: [
+          ...prev.tasks,
+          {
+            id: uid('tsk'),
+            title: trimmed,
+            tag: payload.tag,
+            date: payload.date,
+            startTime: payload.startTime,
+            endTime: payload.endTime,
+            done: false,
+            subtasks: [],
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }));
+    },
+    [mutate]
+  );
+
+  /**
+   * Adds a fixed calendar/schedule event on `date` and automatically shifts any colliding flexible task slots!
+   */
+  const addCustomScheduleEvent = useCallback(
+    (payload: {
+      title: string;
+      location?: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+    }) => {
+      const trimmed = payload.title.trim();
+      if (!trimmed) return;
+      mutate((prev) => {
+        const newEv: LessonBlock = {
+          id: uid('cal'),
+          title: trimmed,
+          location: payload.location?.trim() || undefined,
+          date: payload.date,
+          startTime: payload.startTime,
+          endTime: payload.endTime,
+          source: 'manual',
+        };
+        const nextCustom = [...(prev.customEvents || []), newEv];
+        const evStart = timeToMinutes(payload.startTime);
+        const evEnd = timeToMinutes(payload.endTime);
+        if (evStart === null || evEnd === null || evEnd <= evStart) {
+          return { ...prev, customEvents: nextCustom };
+        }
+
+        const allCal = getUnifiedCalendarEvents({ ...prev, customEvents: nextCustom });
+        const colliding: ScheduledTask[] = [];
+        const keptTasks: ScheduledTask[] = [];
+
+        for (const t of prev.tasks) {
+          if (t.date === payload.date && !t.done && t.startTime && t.endTime) {
+            const ts = timeToMinutes(t.startTime);
+            const te = timeToMinutes(t.endTime);
+            if (ts !== null && te !== null && !(te <= evStart - 5 || ts >= evEnd + 5)) {
+              colliding.push(t);
+              continue;
+            }
+          }
+          keptTasks.push(t);
+        }
+
+        for (const ct of colliding) {
+          const ts = timeToMinutes(ct.startTime) ?? 960;
+          const te = timeToMinutes(ct.endTime) ?? ts + 60;
+          const dur = Math.max(30, te - ts);
+          const slot = findSmartSlotForDay(payload.date, allCal, keptTasks, dur);
+          const sMins = timeToMinutes(slot.startTime) ?? 1200;
+          keptTasks.push({
+            ...ct,
+            startTime: slot.startTime,
+            endTime: minutesToTime(sMins + dur),
+          });
+        }
+
+        return {
+          ...prev,
+          customEvents: nextCustom,
+          tasks: keptTasks,
+        };
+      });
+    },
+    [mutate]
+  );
+
+  const deleteCustomScheduleEvent = useCallback(
+    (eventId: string) => {
+      mutate((prev) => ({
+        ...prev,
+        customEvents: (prev.customEvents || []).filter((e) => e.id !== eventId),
+      }));
     },
     [mutate]
   );
@@ -286,7 +403,8 @@ export function useHQStore() {
             ],
           };
         }
-        const slot = findSmartSlotForDay(tomorrow, prev.lessonsCache, prev.tasks, 60);
+        const allCal = getUnifiedCalendarEvents(prev);
+        const slot = findSmartSlotForDay(tomorrow, allCal, prev.tasks, 60);
         return {
           ...prev,
           tasks: prev.tasks.map((t) =>
@@ -327,7 +445,8 @@ export function useHQStore() {
       mutate((prev) => {
         const item = prev.inbox.find((i) => i.id === inboxId);
         if (!item) return prev;
-        const slot = findSmartSlotForDay(today, prev.lessonsCache, prev.tasks, 60);
+        const allCal = getUnifiedCalendarEvents(prev);
+        const slot = findSmartSlotForDay(today, allCal, prev.tasks, 60);
         const newTask: ScheduledTask = {
           id: uid('tsk'),
           title: item.text,
@@ -396,11 +515,8 @@ export function useHQStore() {
     });
   }, [mutate]);
 
-  // Habits CRUD in Settings
   const saveHabit = useCallback(
-    (
-      habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }
-    ) => {
+    (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => {
       mutate((prev) => {
         if (habit.id) {
           return {
@@ -413,7 +529,9 @@ export function useHQStore() {
                     subtitle: habit.subtitle,
                     frequency: habit.frequency,
                     targetPerWeek:
-                      habit.frequency === 'daily' ? 7 : Math.max(1, Math.min(7, habit.targetPerWeek)),
+                      habit.frequency === 'daily'
+                        ? 7
+                        : Math.max(1, Math.min(7, habit.targetPerWeek)),
                     hidden: habit.hidden,
                     autoOnFocusComplete: habit.autoOnFocusComplete,
                   }
@@ -421,7 +539,6 @@ export function useHQStore() {
             ),
           };
         }
-        const nextOrder = prev.habits.length;
         const created: HabitConfig = {
           id: uid('hab'),
           title: habit.title.trim(),
@@ -431,7 +548,7 @@ export function useHQStore() {
             habit.frequency === 'daily' ? 7 : Math.max(1, Math.min(7, habit.targetPerWeek)),
           hidden: false,
           autoOnFocusComplete: habit.autoOnFocusComplete,
-          order: nextOrder,
+          order: prev.habits.length,
         };
         return {
           ...prev,
@@ -462,9 +579,14 @@ export function useHQStore() {
     [mutate]
   );
 
-  // Deadlines CRUD
   const addDeadline = useCallback(
-    (payload: { title: string; subject?: string; dueDate: string; size: DeadlineSize; subtasksText?: string }) => {
+    (payload: {
+      title: string;
+      subject?: string;
+      dueDate: string;
+      size: DeadlineSize;
+      subtasksText?: string;
+    }) => {
       const subs = (payload.subtasksText || '')
         .split('\n')
         .map((s) => s.trim())
@@ -529,12 +651,14 @@ export function useHQStore() {
     [mutate]
   );
 
-  const setIcsUrl = useCallback(
-    (icsUrl: string) => {
-      const normalized = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
+  const setCalendarUrls = useCallback(
+    (icsUrl: string, extraIcsUrl?: string) => {
+      const norm1 = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
+      const norm2 = (extraIcsUrl || '').trim().replace(/^webcal:\/\//i, 'https://');
       mutate((prev) => ({
         ...prev,
-        icsUrl: normalized,
+        icsUrl: norm1,
+        extraIcsUrl: norm2,
       }));
     },
     [mutate]
@@ -582,12 +706,16 @@ export function useHQStore() {
 
   return {
     state,
+    calendarEvents,
     settings,
     syncStatus,
     lastSyncedAt,
     syncError,
     syncNow,
     addQuickItem,
+    addTaskAtSlot,
+    addCustomScheduleEvent,
+    deleteCustomScheduleEvent,
     toggleTask,
     deferTask,
     updateTask,
@@ -603,7 +731,7 @@ export function useHQStore() {
     toggleDeadlineSubtask,
     toggleDeadlineDone,
     deleteDeadline,
-    setIcsUrl,
+    setCalendarUrls,
     importIcsTextLocally,
     updateCloudSettings,
     setTheme,

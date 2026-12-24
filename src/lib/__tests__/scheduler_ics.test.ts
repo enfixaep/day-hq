@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { parseICSLessons } from '../ics';
-import { compute14DayWorkload, findSmartSlotForDay } from '../dates';
+import {
+  compute14DayWorkload,
+  computeFreeWindowsForDay,
+  findSmartSlotForDay,
+  getUnifiedCalendarEvents,
+} from '../dates';
 
 describe('RFC 5545 iCloud .ics parser', () => {
   it('expands weekly RRULE classes and respects EXDATE cancellations', () => {
@@ -72,5 +77,39 @@ describe('Smart free-window slot scheduler', () => {
     expect(wl[0].level).toBe('busy');
     expect(wl[1].totalHours).toBe(0);
     expect(wl[1].level).toBe('calm');
+  });
+
+  it('merges iCloud + Google Calendar events without duplicating Day HQ task slots and finds free windows', () => {
+    const unified = getUnifiedCalendarEvents({
+      lessonsCache: [
+        { id: 'ic-1', title: 'История архитектуры', date: '2026-12-26', startTime: '09:00', endTime: '10:30' },
+      ],
+      gcalEventsCache: [
+        { id: 'gc-1', gcalEventId: 'ev-meeting', title: 'Встреча с заказчиком', date: '2026-12-26', startTime: '14:00', endTime: '15:30', source: 'gcal' },
+        { id: 'gc-dup', gcalEventId: 'ev-own-task', title: '[Учёба] Слот', date: '2026-12-26', startTime: '11:00', endTime: '12:00', source: 'gcal' },
+      ],
+      customEvents: [],
+      tasks: [
+        {
+          id: 't-1',
+          title: 'Слот',
+          tag: 'Учёба',
+          date: '2026-12-26',
+          startTime: '11:00',
+          endTime: '12:00',
+          done: false,
+          subtasks: [],
+          gcalEventId: 'ev-own-task',
+          createdAt: '2026-12-25T00:00:00Z',
+        },
+      ],
+    });
+
+    expect(unified).toHaveLength(2);
+    expect(unified.map((u) => u.source)).toEqual(['icloud', 'gcal']);
+
+    const windows = computeFreeWindowsForDay('2026-12-26', unified, [], 60);
+    // Between 10:30 (+20m -> 10:50 -> 11:00) and 14:00 (-20m -> 13:40 -> 13:30) => 11:00..13:30 free window!
+    expect(windows.some((w) => w.startTime === '11:00' && w.endTime === '13:30')).toBe(true);
   });
 });

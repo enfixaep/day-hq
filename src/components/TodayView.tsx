@@ -1,14 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
-  BookOpen,
+  CalendarDays,
   Check,
   ChevronRight,
   Lock,
+  MapPin,
   Plus,
   SlidersHorizontal,
 } from 'lucide-react';
-import { HabitConfig, LessonBlock, ScheduledTask, TaskTag } from '../types';
+import { CalendarSource, HabitConfig, LessonBlock, ScheduledTask, TaskTag } from '../types';
 import { getLastNDays, timeToMinutes, todayISO } from '../lib/dates';
 
 const TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
@@ -20,8 +21,14 @@ const TAG_STYLE: Record<TaskTag, string> = {
   Личное: 'bg-[var(--terra-soft)] text-[var(--terra)]',
 };
 
+const SOURCE_LABEL: Record<CalendarSource, string> = {
+  icloud: 'iCloud',
+  gcal: 'Google',
+  manual: 'План',
+};
+
 interface TodayViewProps {
-  lessons: LessonBlock[];
+  calendarEvents: LessonBlock[];
   tasks: ScheduledTask[];
   habits: HabitConfig[];
   habitLogs: Record<string, string[]>;
@@ -31,14 +38,11 @@ interface TodayViewProps {
   onSelectTask: (task: ScheduledTask) => void;
   onToggleHabit: (habitId: string) => void;
   onOpenHabitSettings: () => void;
+  onOpenScheduleTab: () => void;
 }
 
-type TimelineEntry =
-  | { kind: 'lesson'; sortMins: number; lesson: LessonBlock }
-  | { kind: 'task'; sortMins: number; task: ScheduledTask };
-
 export const TodayView: React.FC<TodayViewProps> = ({
-  lessons,
+  calendarEvents,
   tasks,
   habits,
   habitLogs,
@@ -48,6 +52,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onSelectTask,
   onToggleHabit,
   onOpenHabitSettings,
+  onOpenScheduleTab,
 }) => {
   const today = todayISO();
   const [inputText, setInputText] = useState('');
@@ -62,27 +67,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [habits]
   );
 
-  const timeline = useMemo<TimelineEntry[]>(() => {
-    const items: TimelineEntry[] = [];
-    for (const l of lessons) {
-      if (l.date !== today) continue;
-      items.push({
-        kind: 'lesson',
-        sortMins: timeToMinutes(l.startTime) ?? 540,
-        lesson: l,
-      });
-    }
-    for (const t of tasks) {
-      if (t.date !== today) continue;
-      items.push({
-        kind: 'task',
-        sortMins: timeToMinutes(t.startTime) ?? 1200,
-        task: t,
-      });
-    }
-    items.sort((a, b) => a.sortMins - b.sortMins);
-    return items;
-  }, [lessons, tasks, today]);
+  const todayCalendar = useMemo(
+    () =>
+      calendarEvents
+        .filter((l) => l.date === today)
+        .sort((a, b) => (timeToMinutes(a.startTime) ?? 0) - (timeToMinutes(b.startTime) ?? 0)),
+    [calendarEvents, today]
+  );
+
+  const todayTasks = useMemo(
+    () =>
+      tasks
+        .filter((t) => t.date === today)
+        .sort((a, b) => (timeToMinutes(a.startTime) ?? 1400) - (timeToMinutes(b.startTime) ?? 1400)),
+    [tasks, today]
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,7 +91,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   };
 
   return (
-    <div className="space-y-6 pb-8">
+    <div className="space-y-5 pb-8">
       {/* 1. Quick Capture Bar */}
       <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3 transition-colors">
         <form onSubmit={handleSubmit}>
@@ -164,63 +163,90 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </form>
       </section>
 
-      {/* 2. Day Timeline (University classes + Task slots) */}
+      {/* 2. Dedicated Calendar Schedule Section ("По календарю сегодня") */}
       <section>
-        <div className="flex items-baseline justify-between mb-2.5 px-0.5">
+        <div className="flex items-center justify-between mb-2 px-0.5">
+          <div className="flex items-center gap-1.5">
+            <CalendarDays className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+            <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              По календарю сегодня ({todayCalendar.length})
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenScheduleTab}
+            className="text-[12px] font-medium text-[var(--accent)] flex items-center gap-0.5 py-0.5 px-1.5 -mr-1.5 rounded-lg active:bg-[var(--accent-soft)]"
+          >
+            <span>Все дни</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {todayCalendar.length === 0 ? (
+          <button
+            type="button"
+            onClick={onOpenScheduleTab}
+            className="w-full rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left active:bg-[var(--bg-subtle)]"
+          >
+            <span className="text-[13px] text-[var(--text-secondary)]">
+              Жёстких пар и встреч сегодня нет — день свободен
+            </span>
+            <span className="text-[11.5px] text-[var(--text-tertiary)] shrink-0">
+              Неделя →
+            </span>
+          </button>
+        ) : (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] divide-y divide-[var(--border)]">
+            {todayCalendar.map((ev) => (
+              <div key={ev.id} className="px-3.5 py-2.5 flex items-center gap-3">
+                <div className="w-[86px] shrink-0 text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                  {ev.startTime}–{ev.endTime}
+                </div>
+                <div className="h-6 w-[2.5px] rounded-full bg-[var(--accent)] shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] font-medium text-[var(--text)] truncate">
+                    {ev.title}
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                    <span>{SOURCE_LABEL[ev.source || 'icloud']}</span>
+                    {ev.location && (
+                      <span className="flex items-center gap-0.5 truncate">
+                        <MapPin className="w-2.5 h-2.5 shrink-0" />
+                        {ev.location}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <Lock className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 opacity-50" />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Flexible Task Slots ("Слоты задач") */}
+      <section>
+        <div className="flex items-baseline justify-between mb-2 px-0.5">
           <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-            Таймлайн дня
+            Мои слоты задач
           </h2>
           <span className="text-[12px] tabular-nums text-[var(--text-tertiary)]">
-            {tasks.filter((t) => t.date === today && t.done).length}/
-            {tasks.filter((t) => t.date === today).length} выполнено
+            {todayTasks.filter((t) => t.done).length}/{todayTasks.length} выполнено
           </span>
         </div>
 
-        {timeline.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-[var(--border-strong)] px-4 py-7 text-center">
+        {todayTasks.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[var(--border-strong)] px-4 py-6 text-center">
             <p className="text-[14px] text-[var(--text-secondary)]">
-              На сегодня слотов пока нет
+              На сегодня задач в слотах пока нет
             </p>
-            <p className="text-[12px] text-[var(--text-tertiary)] mt-1">
-              Добавьте задачу сверху или перекиньте из вкладки «Входящие»
+            <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
+              Добавьте сверху («Сразу на сегодня») или перекиньте из «Входящих»
             </p>
           </div>
         ) : (
           <div className="space-y-2">
-            {timeline.map((entry) => {
-              if (entry.kind === 'lesson') {
-                const { lesson } = entry;
-                return (
-                  <div
-                    key={lesson.id}
-                    className="rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)]/75 px-3.5 py-2.5 flex items-center gap-3"
-                  >
-                    <div className="w-[88px] shrink-0 text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
-                      {lesson.startTime}–{lesson.endTime}
-                    </div>
-                    <div className="h-7 w-[2px] rounded-full bg-[var(--border-strong)] shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <BookOpen className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                        <span className="text-[14px] font-medium text-[var(--text-secondary)] truncate">
-                          {lesson.title}
-                        </span>
-                      </div>
-                      {lesson.location && (
-                        <div className="text-[12px] text-[var(--text-tertiary)] truncate mt-0.5">
-                          {lesson.location}
-                        </div>
-                      )}
-                    </div>
-                    <Lock
-                      className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 opacity-60"
-                      aria-label="Пара по расписанию"
-                    />
-                  </div>
-                );
-              }
-
-              const { task } = entry;
+            {todayTasks.map((task) => {
               const subTotal = task.subtasks.length;
               const subDone = task.subtasks.filter((s) => s.done).length;
 
@@ -231,7 +257,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     task.done ? 'opacity-60' : ''
                   }`}
                 >
-                  {/* 44x44px 1-tap checkbox zone */}
                   <button
                     type="button"
                     onClick={() => onToggleTask(task.id)}
@@ -249,7 +274,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     </span>
                   </button>
 
-                  {/* Main tap area opens bottom sheet */}
                   <button
                     type="button"
                     onClick={() => onSelectTask(task)}
@@ -286,7 +310,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     </div>
                   </button>
 
-                  {/* Quick 1-tap defer to tomorrow (only when not done) */}
                   {!task.done ? (
                     <button
                       type="button"
@@ -314,9 +337,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
         )}
       </section>
 
-      {/* 3. Compact Habits Block */}
+      {/* 4. Compact Habits Block */}
       <section>
-        <div className="flex items-center justify-between mb-2.5 px-0.5">
+        <div className="flex items-center justify-between mb-2 px-0.5">
           <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
             Привычки и ритм
           </h2>
@@ -379,7 +402,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   </div>
                 </div>
 
-                {/* Calm 7-day progress dots + fraction */}
                 <div className="flex flex-col items-end shrink-0 gap-1">
                   <span
                     className={`text-[11.5px] font-medium tabular-nums ${

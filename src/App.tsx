@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
-import { CalendarRange, CheckCircle2, Inbox, Settings } from 'lucide-react';
+import { CalendarDays, CalendarRange, CheckCircle2, Inbox, Settings } from 'lucide-react';
 import { ScheduledTask } from './types';
 import { formatRussianHeaderDate, todayISO } from './lib/dates';
 import { useHQStore } from './hooks/useHQStore';
 import { TodayView } from './components/TodayView';
+import { ScheduleView } from './components/ScheduleView';
 import { DeadlinesView } from './components/DeadlinesView';
 import { InboxSyncView } from './components/InboxSyncView';
 import { TaskSheet } from './components/TaskSheet';
 import { SettingsSheet } from './components/SettingsSheet';
 
-type ActiveTab = 'today' | 'deadlines' | 'inbox';
+type ActiveTab = 'today' | 'schedule' | 'deadlines' | 'inbox';
 
 export const App: React.FC = () => {
   const store = useHQStore();
@@ -46,6 +47,8 @@ export const App: React.FC = () => {
             <h1 className="text-[21px] font-semibold tracking-tight leading-tight">
               {activeTab === 'today'
                 ? 'Сегодня'
+                : activeTab === 'schedule'
+                ? 'Расписание'
                 : activeTab === 'deadlines'
                 ? 'Дедлайны и учёба'
                 : 'Входящие'}
@@ -75,7 +78,7 @@ export const App: React.FC = () => {
       <main className="flex-1 max-w-lg w-full mx-auto px-4 pt-4 pb-24">
         {activeTab === 'today' && (
           <TodayView
-            lessons={store.state.lessonsCache}
+            calendarEvents={store.calendarEvents}
             tasks={store.state.tasks}
             habits={store.state.habits}
             habitLogs={store.state.habitLogs}
@@ -85,12 +88,25 @@ export const App: React.FC = () => {
             onSelectTask={(t) => setSelectedTaskId(t.id)}
             onToggleHabit={store.toggleHabitToday}
             onOpenHabitSettings={() => setSettingsOpen(true)}
+            onOpenScheduleTab={() => setActiveTab('schedule')}
+          />
+        )}
+
+        {activeTab === 'schedule' && (
+          <ScheduleView
+            calendarEvents={store.calendarEvents}
+            tasks={store.state.tasks}
+            onSelectTask={(t) => setSelectedTaskId(t.id)}
+            onToggleTask={store.toggleTask}
+            onAddTaskAtSlot={store.addTaskAtSlot}
+            onAddCustomEvent={store.addCustomScheduleEvent}
+            onDeleteCustomEvent={store.deleteCustomScheduleEvent}
           />
         )}
 
         {activeTab === 'deadlines' && (
           <DeadlinesView
-            lessons={store.state.lessonsCache}
+            lessons={store.calendarEvents}
             tasks={store.state.tasks}
             deadlines={store.state.deadlines}
             onAddDeadline={store.addDeadline}
@@ -108,7 +124,7 @@ export const App: React.FC = () => {
             lastSyncedAt={store.lastSyncedAt}
             syncError={store.syncError}
             hasCloudConfig={hasCloudConfig}
-            lessonsCount={store.state.lessonsCache.length}
+            lessonsCount={store.calendarEvents.length}
             onAddInbox={(txt, tag) => store.addQuickItem(txt, false, tag)}
             onPromoteToToday={store.promoteInboxToToday}
             onRemoveInbox={store.removeInboxItem}
@@ -118,9 +134,9 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* iOS Bottom Tab Bar */}
+      {/* iOS Bottom Tab Bar (4 tabs) */}
       <nav className="fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] bg-[var(--bg-elevated)]/92 backdrop-blur-md safe-bottom-nav">
-        <div className="max-w-lg mx-auto px-4 pt-1.5 grid grid-cols-3 gap-1">
+        <div className="max-w-lg mx-auto px-2 pt-1.5 grid grid-cols-4 gap-1">
           <button
             type="button"
             onClick={() => setActiveTab('today')}
@@ -129,7 +145,18 @@ export const App: React.FC = () => {
             }`}
           >
             <CheckCircle2 className="w-5 h-5" />
-            <span className="text-[11px] font-medium">Сегодня</span>
+            <span className="text-[10.5px] font-medium">Сегодня</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('schedule')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-colors ${
+              activeTab === 'schedule' ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]'
+            }`}
+          >
+            <CalendarDays className="w-5 h-5" />
+            <span className="text-[10.5px] font-medium">Расписание</span>
           </button>
 
           <button
@@ -140,7 +167,7 @@ export const App: React.FC = () => {
             }`}
           >
             <CalendarRange className="w-5 h-5" />
-            <span className="text-[11px] font-medium">Дедлайны</span>
+            <span className="text-[10.5px] font-medium">Дедлайны</span>
           </button>
 
           <button
@@ -158,7 +185,7 @@ export const App: React.FC = () => {
                 </span>
               )}
             </div>
-            <span className="text-[11px] font-medium">Входящие</span>
+            <span className="text-[10.5px] font-medium">Входящие</span>
           </button>
         </div>
       </nav>
@@ -179,11 +206,12 @@ export const App: React.FC = () => {
         onClose={() => setSettingsOpen(false)}
         habits={store.state.habits}
         icsUrl={store.state.icsUrl || ''}
+        extraIcsUrl={store.state.extraIcsUrl || ''}
         settings={store.settings}
         onSaveHabit={store.saveHabit}
         onToggleHabitHidden={store.toggleHabitHidden}
         onDeleteHabit={store.deleteHabit}
-        onSaveIcsUrl={store.setIcsUrl}
+        onSaveCalendarUrls={store.setCalendarUrls}
         onImportIcsFile={store.importIcsTextLocally}
         onUpdateCloudSettings={store.updateCloudSettings}
         onSetTheme={store.setTheme}

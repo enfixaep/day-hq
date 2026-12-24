@@ -8,11 +8,12 @@ interface SettingsSheetProps {
   onClose: () => void;
   habits: HabitConfig[];
   icsUrl: string;
+  extraIcsUrl: string;
   settings: CloudSettings;
   onSaveHabit: (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => void;
   onToggleHabitHidden: (habitId: string) => void;
   onDeleteHabit: (habitId: string) => void;
-  onSaveIcsUrl: (url: string) => void;
+  onSaveCalendarUrls: (icsUrl: string, extraIcsUrl: string) => void;
   onImportIcsFile: (icsText: string) => number;
   onUpdateCloudSettings: (patch: Partial<CloudSettings>) => void;
   onSetTheme: (theme: ThemeMode) => void;
@@ -23,11 +24,12 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onClose,
   habits,
   icsUrl,
+  extraIcsUrl,
   settings,
   onSaveHabit,
   onToggleHabitHidden,
   onDeleteHabit,
-  onSaveIcsUrl,
+  onSaveCalendarUrls,
   onImportIcsFile,
   onUpdateCloudSettings,
   onSetTheme,
@@ -46,6 +48,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [endpointInput, setEndpointInput] = useState(settings.endpointUrl);
   const [keyInput, setKeyInput] = useState(settings.secretKey);
   const [icsInput, setIcsInput] = useState(icsUrl);
+  const [extraIcsInput, setExtraIcsInput] = useState(extraIcsUrl);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -55,7 +58,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
   useEffect(() => {
     setIcsInput(icsUrl);
-  }, [icsUrl]);
+    setExtraIcsInput(extraIcsUrl);
+  }, [icsUrl, extraIcsUrl]);
 
   const startEditHabit = (h: HabitConfig) => {
     setEditingId(h.id);
@@ -93,7 +97,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
   const handleSaveCloud = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveIcsUrl(icsInput);
+    onSaveCalendarUrls(icsInput, extraIcsInput);
     onUpdateCloudSettings({
       endpointUrl: endpointInput.trim(),
       secretKey: keyInput.trim(),
@@ -367,7 +371,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
             <div>
               <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                Ссылка на расписание пар iCloud (`webcal://` или `https://...ics`)
+                Календарь iCloud (`webcal://` или `https://...ics`)
               </label>
               <input
                 type="text"
@@ -376,8 +380,21 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 onChange={(e) => setIcsInput(e.target.value)}
                 className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
               />
+            </div>
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                Доп. календарь `.ics` (опционально — Google iCal или второй iCloud)
+              </label>
+              <input
+                type="text"
+                placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                value={extraIcsInput}
+                onChange={(e) => setExtraIcsInput(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
               <p className="text-[11.5px] text-[var(--text-tertiary)] mt-1">
-                Мост на сервере автоматически подтягивает пары каждые 15 минут без ошибок CORS.
+                События вашего Google Календаря также синхронизируются автоматически агентом.
               </p>
             </div>
 

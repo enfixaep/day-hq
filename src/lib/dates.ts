@@ -1,4 +1,4 @@
-import { DeadlineItem, DeadlineSize, LessonBlock, ScheduledTask } from '../types';
+import { DeadlineItem, DeadlineSize, HQState, LessonBlock, ScheduledTask } from '../types';
 
 export function formatLocalISO(d: Date): string {
   const y = d.getFullYear();
@@ -100,10 +100,135 @@ export function minutesToTime(mins: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+export function formatDurationRu(mins: number): string {
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h > 0 && m > 0) return `${h} ч ${m} мин`;
+  if (h > 0) return `${h} ч`;
+  return `${m} мин`;
+}
+
+/**
+ * Combines iCloud .ics events, synced Google Calendar events, and manual fixed schedule events
+ * into a single deduplicated chronological calendar list.
+ */
+export function getUnifiedCalendarEvents(state: Pick<HQState, 'lessonsCache' | 'gcalEventsCache' | 'customEvents' | 'tasks'>): LessonBlock[] {
+  const taskGcalIds = new Set(
+    (state.tasks || []).map((t) => t.gcalEventId).filter((id): id is string => Boolean(id))
+  );
+
+  const map = new Map<string, LessonBlock>();
+
+  for (const l of state.lessonsCache || []) {
+    if (l.gcalEventId && taskGcalIds.has(l.gcalEventId)) continue;
+    const key = `${l.date}|${l.startTime}|${l.title.trim().toLowerCase()}`;
+    map.set(key, { ...l, source: l.source || 'icloud' });
+  }
+
+  for (const g of state.gcalEventsCache || []) {
+    if (g.gcalEventId && taskGcalIds.has(g.gcalEventId)) continue;
+    const key = `${g.date}|${g.startTime}|${g.title.trim().toLowerCase()}`;
+    if (!map.has(key)) {
+      map.set(key, { ...g, source: 'gcal' });
+    }
+  }
+
+  for (const c of state.customEvents || []) {
+    const key = `${c.date}|${c.startTime}|${c.title.trim().toLowerCase()}`;
+    map.set(key, { ...c, source: c.source || 'manual' });
+  }
+
+  return Array.from(map.values()).sort((a, b) =>
+    a.date === b.date ? a.startTime.localeCompare(b.startTime) : a.date.localeCompare(b.date)
+  );
+}
+
+export interface FreeWindow {
+  startTime: string;
+  endTime: string;
+  durationMins: number;
+}
+
+/**
+ * Computes clean free windows (>= minDurationMins, default 60m) during waking hours (08:30–22:00)
+ * on `dateIso`, respecting a 20-min buffer around fixed calendar blocks and existing tasks.
+ */
+export function computeFreeWindowsForDay(
+  dateIso: string,
+  calendarEvents: LessonBlock[],
+  tasks: ScheduledTask[],
+  minDurationMins = 60
+): FreeWindow[] {
+  const DAY_START = 8 * 60 + 30;
+  const DAY_END = 22 * 60;
+  const CAL_BUFFER = 20;
+
+  const blocked: Array<[number, number]> = [];
+
+  for (const ev of calendarEvents) {
+    if (ev.date !== dateIso) continue;
+    const s = timeToMinutes(ev.startTime);
+    const e = timeToMinutes(ev.endTime);
+    if (s !== null && e !== null && e > s) {
+      blocked.push([Math.max(DAY_START, s - CAL_BUFFER), Math.min(DAY_END, e + CAL_BUFFER)]);
+    }
+  }
+
+  for (const t of tasks) {
+    if (t.date !== dateIso || t.done) continue;
+    const s = timeToMinutes(t.startTime);
+    const e = timeToMinutes(t.endTime);
+    if (s !== null && e !== null && e > s) {
+      blocked.push([Math.max(DAY_START, s), Math.min(DAY_END, e + 10)]);
+    }
+  }
+
+  blocked.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const interval of blocked) {
+    if (!merged.length || interval[0] > merged[merged.length - 1][1]) {
+      merged.push([...interval]);
+    } else {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], interval[1]);
+    }
+  }
+
+  const windows: FreeWindow[] = [];
+  let cursor = DAY_START;
+
+  for (const [bStart, bEnd] of merged) {
+    if (bStart - cursor >= minDurationMins) {
+      const snappedStart = Math.ceil(cursor / 15) * 15;
+      const snappedEnd = Math.floor(bStart / 15) * 15;
+      if (snappedEnd - snappedStart >= minDurationMins) {
+        windows.push({
+          startTime: minutesToTime(snappedStart),
+          endTime: minutesToTime(snappedEnd),
+          durationMins: snappedEnd - snappedStart,
+        });
+      }
+    }
+    cursor = Math.max(cursor, bEnd);
+  }
+
+  if (DAY_END - cursor >= minDurationMins) {
+    const snappedStart = Math.ceil(cursor / 15) * 15;
+    if (DAY_END - snappedStart >= minDurationMins) {
+      windows.push({
+        startTime: minutesToTime(snappedStart),
+        endTime: minutesToTime(DAY_END),
+        durationMins: DAY_END - snappedStart,
+      });
+    }
+  }
+
+  return windows;
+}
+
 /**
  * Finds the next clean free window of `durationMins` (default 60m) on `dateIso`
- * that NEVER overlaps university lessons (with a 25-min travel/break buffer around lessons)
- * and avoids already scheduled tasks (with a 10-min breathing gap).
+ * that NEVER overlaps university lessons or calendar events (with a 25-min travel/break buffer)
+ * and avoids already scheduled tasks.
  */
 export function findSmartSlotForDay(
   dateIso: string,
@@ -118,10 +243,8 @@ export function findSmartSlotForDay(
   const isToday = dateIso === formatLocalISO(now);
   const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
 
-  // Planning day bounds: 08:30 to 22:00
   let earliest = 8 * 60 + 30;
   if (isToday && currentMins + 15 > earliest) {
-    // Round up to next 15-min mark
     earliest = Math.ceil((currentMins + 15) / 15) * 15;
   }
   const latestEnd = 22 * 60 + 30;
@@ -148,7 +271,6 @@ export function findSmartSlotForDay(
 
   blocked.sort((a, b) => a[0] - b[0]);
 
-  // Merge overlapping blocked intervals
   const merged: Array<[number, number]> = [];
   for (const interval of blocked) {
     if (!merged.length || interval[0] > merged[merged.length - 1][1]) {
@@ -161,14 +283,12 @@ export function findSmartSlotForDay(
   let candidate = earliest;
   for (const [bStart, bEnd] of merged) {
     if (candidate + durationMins <= bStart) {
-      // Check that if this gap sits between two blocks, the raw window is >= 60 min
       return {
         startTime: minutesToTime(candidate),
         endTime: minutesToTime(candidate + durationMins),
       };
     }
     if (candidate < bEnd) {
-      // Snap to 15-min grid after blocked interval
       candidate = Math.ceil(bEnd / 15) * 15;
     }
   }
@@ -180,7 +300,6 @@ export function findSmartSlotForDay(
     };
   }
 
-  // Fallback evening slot if day is packed
   return { startTime: '20:00', endTime: '21:00' };
 }
 
@@ -206,10 +325,6 @@ export interface DayWorkload {
   dueDeadlines: DeadlineItem[];
 }
 
-/**
- * Computes 14-day workload combining university classes, scheduled tasks,
- * and backward-distributed remaining effort from upcoming deadlines.
- */
 export function compute14DayWorkload(
   startIso: string,
   lessons: LessonBlock[],

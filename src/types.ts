@@ -4,6 +4,8 @@ export type DeadlineSize = 'S' | 'M' | 'L';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export type CalendarSource = 'icloud' | 'gcal' | 'manual';
+
 export interface Subtask {
   id: string;
   title: string;
@@ -75,6 +77,8 @@ export interface LessonBlock {
   startTime: string;
   /** HH:MM */
   endTime: string;
+  source?: CalendarSource;
+  gcalEventId?: string;
 }
 
 export interface AgentLogEntry {
@@ -89,14 +93,20 @@ export interface HQState {
   revision: number;
   updatedAt: string;
   icsUrl?: string;
+  /** Optional second .ics feed (e.g. Google Calendar private iCal link or second iCloud calendar) */
+  extraIcsUrl?: string;
   inbox: InboxItem[];
   tasks: ScheduledTask[];
   deadlines: DeadlineItem[];
   habits: HabitConfig[];
   /** Map of YYYY-MM-DD -> array of completed habit IDs */
   habitLogs: Record<string, string[]>;
-  /** Cached 14-day parsed classes from iCloud .ics */
+  /** Cached 16-day parsed events from iCloud .ics + Google Calendar */
   lessonsCache: LessonBlock[];
+  /** External Google Calendar events synced by Antigravity */
+  gcalEventsCache?: LessonBlock[];
+  /** Fixed schedule events added directly inside the PWA Schedule tab */
+  customEvents?: LessonBlock[];
   lessonsUpdatedAt?: string;
   agentLogs: AgentLogEntry[];
 }
