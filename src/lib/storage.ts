@@ -4,6 +4,7 @@ import { CloudSettings, HQState, LessonBlock } from '../types';
 const STATE_KEY = 'day_hq_state_v1';
 const SETTINGS_KEY = 'day_hq_settings_v1';
 const DIRTY_KEY = 'day_hq_dirty_v1';
+const DISMISSED_INBOX_KEY = 'day_hq_dismissed_inbox_v1';
 const IDB_NAME = 'day_hq_idb';
 const IDB_STORE = 'kv';
 
@@ -133,6 +134,31 @@ export function setLocalDirty(dirty: boolean): void {
   }
 }
 
+export function loadDismissedInboxIds(): string[] {
+  try {
+    const raw = localStorage.getItem(DISMISSED_INBOX_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.slice(-100);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function recordDismissedInboxId(id: string): void {
+  try {
+    const cur = loadDismissedInboxIds();
+    if (!cur.includes(id)) {
+      cur.push(id);
+      localStorage.setItem(DISMISSED_INBOX_KEY, JSON.stringify(cur.slice(-100)));
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function normalizeState(s: Partial<HQState>): HQState {
   const fallback = createInitialState();
   return {
@@ -158,6 +184,7 @@ export interface RemoteSyncResponse {
   ok: boolean;
   error?: string;
   state?: HQState;
+  inbox?: HQState['inbox'];
   lessons?: LessonBlock[];
   lessonsUpdatedAt?: string;
 }
@@ -195,6 +222,7 @@ export async function pushCloudState(
       action: 'push',
       key: settings.secretKey.trim(),
       state,
+      dismissedInboxIds: loadDismissedInboxIds(),
     }),
   });
   if (!res.ok) {

@@ -28,6 +28,7 @@ import {
   normalizeState,
   pullCloudState,
   pushCloudState,
+  recordDismissedInboxId,
   recoverFromIndexedDB,
   saveCloudSettings,
   saveLocalState,
@@ -99,11 +100,12 @@ export function useHQStore() {
         throw new Error(resp.error || 'Ошибка синхронизации');
       }
       setLocalDirty(false);
-      if (resp.lessons) {
+      if (resp.lessons || resp.inbox) {
         const merged: HQState = {
           ...stateRef.current,
-          lessonsCache: resp.lessons,
-          lessonsUpdatedAt: resp.lessonsUpdatedAt || new Date().toISOString(),
+          inbox: Array.isArray(resp.inbox) ? resp.inbox : stateRef.current.inbox,
+          lessonsCache: resp.lessons ?? stateRef.current.lessonsCache,
+          lessonsUpdatedAt: resp.lessonsUpdatedAt || stateRef.current.lessonsUpdatedAt,
         };
         setState(merged);
         saveLocalState(merged);
@@ -214,9 +216,21 @@ export function useHQStore() {
         void syncNow();
       }
     };
+    const pollId = window.setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        navigator.onLine &&
+        !isLocalDirty() &&
+        settingsRef.current.endpointUrl &&
+        settingsRef.current.secretKey
+      ) {
+        void syncNow();
+      }
+    }, 15000);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVis);
     return () => {
+      window.clearInterval(pollId);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVis);
     };
@@ -440,6 +454,7 @@ export function useHQStore() {
 
   const promoteInboxToToday = useCallback(
     (inboxId: string) => {
+      recordDismissedInboxId(inboxId);
       const today = todayISO();
       const now = new Date().toISOString();
       mutate((prev) => {
@@ -470,6 +485,7 @@ export function useHQStore() {
 
   const removeInboxItem = useCallback(
     (inboxId: string) => {
+      recordDismissedInboxId(inboxId);
       mutate((prev) => ({
         ...prev,
         inbox: prev.inbox.filter((i) => i.id !== inboxId),

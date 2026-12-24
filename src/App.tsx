@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CalendarDays, CalendarRange, CheckCircle2, Inbox, Settings } from 'lucide-react';
+import { CalendarDays, CalendarRange, CheckCircle2, Inbox, RefreshCw, Settings } from 'lucide-react';
 import { ScheduledTask } from './types';
 import { formatRussianHeaderDate, todayISO } from './lib/dates';
 import { useHQStore } from './hooks/useHQStore';
@@ -55,22 +55,36 @@ export const App: React.FC = () => {
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            aria-label="Настройки и синхронизация"
-            className="h-10 px-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 text-[12px] text-[var(--text-secondary)] active:scale-96"
-          >
-            <span className={`h-2 w-2 rounded-full ${syncDotColor}`} />
-            <span className="hidden xs:inline">
-              {store.syncStatus === 'syncing'
-                ? 'Синхр.'
-                : hasCloudConfig
-                ? 'Облако'
-                : 'Локально'}
-            </span>
-            <Settings className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {hasCloudConfig && (
+              <button
+                type="button"
+                onClick={() => void store.syncNow()}
+                aria-label="Синхронизировать с облаком"
+                className="h-10 w-10 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center justify-center text-[var(--text-secondary)] active:scale-96"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${store.syncStatus === 'syncing' ? 'animate-spin' : ''}`}
+                />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Настройки и синхронизация"
+              className="h-10 px-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 text-[12px] text-[var(--text-secondary)] active:scale-96"
+            >
+              <span className={`h-2 w-2 rounded-full ${syncDotColor}`} />
+              <span className="hidden xs:inline">
+                {store.syncStatus === 'syncing'
+                  ? 'Синхр.'
+                  : hasCloudConfig
+                  ? 'Облако'
+                  : 'Локально'}
+              </span>
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </header>
 
