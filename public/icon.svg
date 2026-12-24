@@ -1,9 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#F7F6F3"/>
-  <rect x="44" y="44" width="424" height="424" rx="82" fill="none" stroke="#D2CDC2" stroke-width="6"/>
-  <line x1="156" y1="88" x2="156" y2="424" stroke="#E4E0D8" stroke-width="6"/>
-  <line x1="88" y1="188" x2="424" y2="188" stroke="#E4E0D8" stroke-width="6"/>
-  <path d="M156 356 L256 144 L356 356" fill="none" stroke="#1C1C1E" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="196" y1="288" x2="316" y2="288" stroke="#3B6488" stroke-width="20" stroke-linecap="round"/>
-  <circle cx="256" cy="144" r="16" fill="#B65D43"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#223447"/>
+      <stop offset="100%" stop-color="#16222F"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="42" y="42" width="428" height="428" rx="84" fill="none" stroke="#334B63" stroke-width="5"/>
+  <line x1="156" y1="84" x2="156" y2="428" stroke="#293D52" stroke-width="4"/>
+  <line x1="356" y1="84" x2="356" y2="428" stroke="#293D52" stroke-width="4"/>
+  <line x1="84" y1="188" x2="428" y2="188" stroke="#293D52" stroke-width="4"/>
+  <line x1="84" y1="336" x2="428" y2="336" stroke="#293D52" stroke-width="4"/>
+  <line x1="194" y1="294" x2="318" y2="294" stroke="#6EA8D6" stroke-width="24" stroke-linecap="round"/>
+  <path d="M154 364 L256 138 L358 364" fill="none" stroke="#F7F6F3" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="256" cy="138" r="24" fill="#E07A5F"/>
+  <circle cx="256" cy="138" r="8" fill="#1B2A3A"/>
 </svg>
