@@ -1,0 +1,414 @@
+import React, { useEffect, useState } from 'react';
+import { Eye, EyeOff, Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import { CloudSettings, HabitConfig, HabitFrequency, ThemeMode } from '../types';
+import { BottomSheet } from './BottomSheet';
+
+interface SettingsSheetProps {
+  open: boolean;
+  onClose: () => void;
+  habits: HabitConfig[];
+  icsUrl: string;
+  settings: CloudSettings;
+  onSaveHabit: (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => void;
+  onToggleHabitHidden: (habitId: string) => void;
+  onDeleteHabit: (habitId: string) => void;
+  onSaveIcsUrl: (url: string) => void;
+  onImportIcsFile: (icsText: string) => number;
+  onUpdateCloudSettings: (patch: Partial<CloudSettings>) => void;
+  onSetTheme: (theme: ThemeMode) => void;
+}
+
+export const SettingsSheet: React.FC<SettingsSheetProps> = ({
+  open,
+  onClose,
+  habits,
+  icsUrl,
+  settings,
+  onSaveHabit,
+  onToggleHabitHidden,
+  onDeleteHabit,
+  onSaveIcsUrl,
+  onImportIcsFile,
+  onUpdateCloudSettings,
+  onSetTheme,
+}) => {
+  const [tab, setTab] = useState<'habits' | 'cloud'>('habits');
+
+  // Habit editor form
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [hTitle, setHTitle] = useState('');
+  const [hSub, setHSub] = useState('');
+  const [hFreq, setHFreq] = useState<HabitFrequency>('daily');
+  const [hTarget, setHTarget] = useState(3);
+  const [hAutoFocus, setHAutoFocus] = useState(false);
+
+  // Cloud & ICS form
+  const [endpointInput, setEndpointInput] = useState(settings.endpointUrl);
+  const [keyInput, setKeyInput] = useState(settings.secretKey);
+  const [icsInput, setIcsInput] = useState(icsUrl);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEndpointInput(settings.endpointUrl);
+    setKeyInput(settings.secretKey);
+  }, [settings.endpointUrl, settings.secretKey]);
+
+  useEffect(() => {
+    setIcsInput(icsUrl);
+  }, [icsUrl]);
+
+  const startEditHabit = (h: HabitConfig) => {
+    setEditingId(h.id);
+    setHTitle(h.title);
+    setHSub(h.subtitle || '');
+    setHFreq(h.frequency);
+    setHTarget(h.targetPerWeek);
+    setHAutoFocus(Boolean(h.autoOnFocusComplete));
+  };
+
+  const resetHabitForm = () => {
+    setEditingId(null);
+    setHTitle('');
+    setHSub('');
+    setHFreq('daily');
+    setHTarget(3);
+    setHAutoFocus(false);
+  };
+
+  const submitHabit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hTitle.trim()) return;
+    const existing = habits.find((h) => h.id === editingId);
+    onSaveHabit({
+      id: editingId || undefined,
+      title: hTitle.trim(),
+      subtitle: hSub.trim() || undefined,
+      frequency: hFreq,
+      targetPerWeek: hFreq === 'daily' ? 7 : hTarget,
+      hidden: existing ? existing.hidden : false,
+      autoOnFocusComplete: hAutoFocus,
+    });
+    resetHabitForm();
+  };
+
+  const handleSaveCloud = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSaveIcsUrl(icsInput);
+    onUpdateCloudSettings({
+      endpointUrl: endpointInput.trim(),
+      secretKey: keyInput.trim(),
+    });
+    setSavedNotice('Настройки сохранены и запущена синхронизация');
+    setTimeout(() => setSavedNotice(null), 3000);
+  };
+
+  const handleLocalIcsUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const count = onImportIcsFile(String(reader.result || ''));
+      setSavedNotice(`Импортировано пар на 14 дней: ${count}`);
+      setTimeout(() => setSavedNotice(null), 3500);
+    };
+    reader.readAsText(file);
+  };
+
+  return (
+    <BottomSheet open={open} onClose={onClose} title="Настройки «Штаба дня»">
+      <div className="space-y-4">
+        {/* Theme Picker */}
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg)] p-1 border border-[var(--border)]">
+          {(
+            [
+              ['system', 'Авто (iOS)'],
+              ['light', 'Светлая'],
+              ['dark', 'Тёмная'],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => onSetTheme(val)}
+              className={`flex-1 py-1.5 rounded-lg text-[12.5px] font-medium transition-colors ${
+                settings.theme === val
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
+                  : 'text-[var(--text-secondary)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Section Switcher */}
+        <div className="flex border-b border-[var(--border)] gap-4">
+          <button
+            type="button"
+            onClick={() => setTab('habits')}
+            className={`pb-2 text-[13.5px] font-medium border-b-2 transition-colors ${
+              tab === 'habits'
+                ? 'border-[var(--text)] text-[var(--text)]'
+                : 'border-transparent text-[var(--text-tertiary)]'
+            }`}
+          >
+            Привычки ({habits.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('cloud')}
+            className={`pb-2 text-[13.5px] font-medium border-b-2 transition-colors ${
+              tab === 'cloud'
+                ? 'border-[var(--text)] text-[var(--text)]'
+                : 'border-transparent text-[var(--text-tertiary)]'
+            }`}
+          >
+            Облако и расписание (.ics)
+          </button>
+        </div>
+
+        {tab === 'habits' ? (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              {habits.map((h) => (
+                <div
+                  key={h.id}
+                  className={`rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 flex items-center justify-between gap-2 ${
+                    h.hidden ? 'opacity-50' : ''
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-medium text-[var(--text)] truncate">
+                      {h.title}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)]">
+                      {h.frequency === 'daily'
+                        ? 'Ежедневно (7/7)'
+                        : `Гибкая: ${h.targetPerWeek} раза в неделю`}
+                      {h.autoOnFocusComplete ? ' · Авто после таймера' : ''}
+                      {h.hidden ? ' · Скрыта' : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => startEditHabit(h)}
+                      aria-label="Редактировать"
+                      className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onToggleHabitHidden(h.id)}
+                      aria-label={h.hidden ? 'Показать' : 'Скрыть'}
+                      className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
+                    >
+                      {h.hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteHabit(h.id)}
+                      aria-label="Удалить"
+                      className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--terra)] active:bg-[var(--terra-soft)]"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Add / Edit Habit Form */}
+            <form
+              onSubmit={submitHabit}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[12.5px] font-semibold text-[var(--text)]">
+                  {editingId ? 'Редактировать привычку' : 'Добавить привычку'}
+                </span>
+                {editingId && (
+                  <button
+                    type="button"
+                    onClick={resetHabitForm}
+                    className="text-[12px] text-[var(--text-tertiary)]"
+                  >
+                    Отмена
+                  </button>
+                )}
+              </div>
+
+              <input
+                type="text"
+                required
+                placeholder="Название (напр. Скетчинг 15 мин)"
+                value={hTitle}
+                onChange={(e) => setHTitle(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+
+              <input
+                type="text"
+                placeholder="Подсказка (опционально)"
+                value={hSub}
+                onChange={(e) => setHSub(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHFreq('daily')}
+                  className={`flex-1 py-2 rounded-xl text-[12.5px] font-medium border ${
+                    hFreq === 'daily'
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Ежедневно (7/7)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHFreq('weekly')}
+                  className={`flex-1 py-2 rounded-xl text-[12.5px] font-medium border ${
+                    hFreq === 'weekly'
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Гибкая (N в нед.)
+                </button>
+              </div>
+
+              {hFreq === 'weekly' && (
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[13px] text-[var(--text-secondary)]">
+                    Цель раз за 7 дней:
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[1, 2, 3, 4, 5, 6].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setHTarget(n)}
+                        className={`h-8 w-8 rounded-lg text-[13px] font-medium tabular-nums ${
+                          hTarget === n
+                            ? 'bg-[var(--accent)] text-white'
+                            : 'bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text)]'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <label className="flex items-center gap-2.5 text-[13px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hAutoFocus}
+                  onChange={(e) => setHAutoFocus(e.target.checked)}
+                  className="rounded"
+                />
+                <span>Отмечать автоматически после фокус-таймера</span>
+              </label>
+
+              <button
+                type="submit"
+                className="w-full h-10 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13.5px] font-medium flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                {editingId ? 'Сохранить изменения' : 'Добавить привычку'}
+              </button>
+            </form>
+          </div>
+        ) : (
+          /* Cloud & iCloud .ics Settings (with iOS Keychain password form!) */
+          <form onSubmit={handleSaveCloud} className="space-y-3.5">
+            {/* Hidden username lets iOS Safari / iCloud Keychain save the Secret Key under FaceID */}
+            <input
+              type="text"
+              name="username"
+              autoComplete="username"
+              defaultValue="day-hq-iphone"
+              className="hidden"
+              readOnly
+            />
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                URL моста Google Apps Script (`.../exec`)
+              </label>
+              <input
+                type="url"
+                placeholder="https://script.google.com/macros/s/.../exec"
+                value={endpointInput}
+                onChange={(e) => setEndpointInput(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                Секретный ключ доступа (сохраняется в Связке ключей iCloud)
+              </label>
+              <input
+                type="password"
+                name="password"
+                autoComplete="current-password"
+                placeholder="Ваш бессрочный ключ синхронизации"
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                Ссылка на расписание пар iCloud (`webcal://` или `https://...ics`)
+              </label>
+              <input
+                type="text"
+                placeholder="webcal://p...-caldav.icloud.com/published/2/..."
+                value={icsInput}
+                onChange={(e) => setIcsInput(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+              <p className="text-[11.5px] text-[var(--text-tertiary)] mt-1">
+                Мост на сервере автоматически подтягивает пары каждые 15 минут без ошибок CORS.
+              </p>
+            </div>
+
+            <div className="pt-1">
+              <label className="w-full h-10 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)] text-[12.5px] text-[var(--text-secondary)] flex items-center justify-center gap-2 cursor-pointer active:bg-[var(--bg-subtle)]">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Или загрузить файл `.ics` вручную для проверки</span>
+                <input
+                  type="file"
+                  accept=".ics,text/calendar"
+                  onChange={handleLocalIcsUpload}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {savedNotice && (
+              <div className="rounded-xl bg-[var(--ok-soft)] px-3 py-2 text-[12.5px] text-[var(--ok)]">
+                {savedNotice}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] font-medium text-[14px] active:scale-98"
+            >
+              Сохранить и синхронизировать
+            </button>
+          </form>
+        )}
+      </div>
+    </BottomSheet>
+  );
+};

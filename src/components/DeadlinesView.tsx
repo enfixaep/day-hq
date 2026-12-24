@@ -1,0 +1,447 @@
+import React, { useMemo, useState } from 'react';
+import { Calendar, Check, ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react';
+import { DeadlineItem, DeadlineSize, LessonBlock, ScheduledTask } from '../types';
+import {
+  addDaysISO,
+  compute14DayWorkload,
+  daysUntil,
+  formatShortDay,
+  todayISO,
+} from '../lib/dates';
+import { BottomSheet } from './BottomSheet';
+
+const SIZE_META: Record<DeadlineSize, { label: string; badge: string; hint: string }> = {
+  S: {
+    label: 'S · до 1 ч',
+    badge: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
+    hint: 'Маленькое задание или правка',
+  },
+  M: {
+    label: 'M · 2–3 ч',
+    badge: 'bg-[var(--accent-soft)] text-[var(--accent)]',
+    hint: 'Расчёт, чертёж или средняя домашка',
+  },
+  L: {
+    label: 'L · Подача',
+    badge: 'bg-[var(--terra-soft)] text-[var(--terra)]',
+    hint: 'Курсовой, макет, серия рендеров / планшет',
+  },
+};
+
+const LEVEL_BAR_COLOR = {
+  calm: 'bg-[var(--border-strong)]',
+  moderate: 'bg-[var(--accent)]',
+  busy: 'bg-[var(--warn)]',
+  overload: 'bg-[var(--terra)]',
+};
+
+const LEVEL_TEXT = {
+  calm: 'Свободный день — хорошее окно для проекта',
+  moderate: 'Умеренная загрузка',
+  busy: 'Плотный день',
+  overload: 'Перегруз — лучше разгрузить заранее',
+};
+
+interface DeadlinesViewProps {
+  lessons: LessonBlock[];
+  tasks: ScheduledTask[];
+  deadlines: DeadlineItem[];
+  onAddDeadline: (payload: {
+    title: string;
+    subject?: string;
+    dueDate: string;
+    size: DeadlineSize;
+    subtasksText?: string;
+  }) => void;
+  onToggleSubtask: (deadlineId: string, subtaskId: string) => void;
+  onToggleDone: (deadlineId: string) => void;
+  onDelete: (deadlineId: string) => void;
+}
+
+export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
+  lessons,
+  tasks,
+  deadlines,
+  onAddDeadline,
+  onToggleSubtask,
+  onToggleDone,
+  onDelete,
+}) => {
+  const today = todayISO();
+  const [selectedDate, setSelectedDate] = useState<string>(today);
+  const [expandedId, setExpandedId] = useState<string | null>(deadlines[0]?.id ?? null);
+  const [addOpen, setAddOpen] = useState(false);
+
+  // Add form state
+  const [title, setTitle] = useState('');
+  const [subject, setSubject] = useState('');
+  const [dueDate, setDueDate] = useState(() => addDaysISO(today, 5));
+  const [size, setSize] = useState<DeadlineSize>('M');
+  const [subtasksText, setSubtasksText] = useState('');
+
+  const workload = useMemo(
+    () => compute14DayWorkload(today, lessons, tasks, deadlines),
+    [today, lessons, tasks, deadlines]
+  );
+
+  const selectedDayInfo = workload.find((w) => w.date === selectedDate) || workload[0];
+
+  const handleCreate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    onAddDeadline({ title, subject, dueDate, size, subtasksText });
+    setTitle('');
+    setSubject('');
+    setSubtasksText('');
+    setAddOpen(false);
+  };
+
+  return (
+    <div className="space-y-6 pb-8">
+      {/* 1. 14-Day Workload Strip */}
+      <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              Нагрузка на 14 дней
+            </h2>
+            <p className="text-[11.5px] text-[var(--text-tertiary)] mt-0.5">
+              Учитывает пары, слоты задач и вес дедлайнов
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
+            <span className="flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-[var(--accent)]" /> норма
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-[var(--terra)]" /> перегруз
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-7 gap-1.5 sm:grid-cols-14">
+          {workload.map((day) => {
+            const { dow, dayNum } = formatShortDay(day.date);
+            const isSelected = day.date === selectedDate;
+            const heightPct = Math.min(100, Math.max(10, Math.round((day.totalHours / 10) * 100)));
+
+            return (
+              <button
+                key={day.date}
+                type="button"
+                onClick={() => setSelectedDate(day.date)}
+                className={`flex flex-col items-center rounded-xl py-2 px-1 transition-colors ${
+                  isSelected
+                    ? 'bg-[var(--bg-subtle)] ring-1 ring-[var(--border-strong)]'
+                    : 'hover:bg-[var(--bg-subtle)]/50'
+                }`}
+              >
+                <span className="text-[10.5px] text-[var(--text-tertiary)]">{dow}</span>
+                <span className="text-[12px] font-semibold tabular-nums text-[var(--text)] mb-1.5">
+                  {dayNum}
+                </span>
+                <div className="h-12 w-3 rounded-full bg-[var(--bg-subtle)] flex items-end overflow-hidden p-[1px]">
+                  <div
+                    style={{ height: `${heightPct}%` }}
+                    className={`w-full rounded-full transition-all ${LEVEL_BAR_COLOR[day.level]}`}
+                  />
+                </div>
+                <span className="mt-1 h-1.5 flex items-center justify-center">
+                  {day.dueDeadlines.length > 0 && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--terra)]" />
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {selectedDayInfo && (
+          <div className="mt-3 pt-2.5 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+            <span className="text-[var(--text)] font-medium">
+              {LEVEL_TEXT[selectedDayInfo.level]}
+            </span>
+            <span className="tabular-nums text-[var(--text-secondary)]">
+              Пары: {selectedDayInfo.lessonCount} ({selectedDayInfo.lessonHours} ч) · Задачи/сдачи: ~
+              {(selectedDayInfo.taskHours + selectedDayInfo.deadlinePressureHours).toFixed(1)} ч
+            </span>
+          </div>
+        )}
+      </section>
+
+      {/* 2. Deadlines List */}
+      <section>
+        <div className="flex items-center justify-between mb-2.5 px-0.5">
+          <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+            Сдачи и курсовые ({deadlines.filter((d) => !d.done).length})
+          </h2>
+          <button
+            type="button"
+            onClick={() => setAddOpen(true)}
+            className="h-9 px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12.5px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Дедлайн
+          </button>
+        </div>
+
+        {deadlines.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[var(--border-strong)] px-4 py-8 text-center">
+            <p className="text-[14px] text-[var(--text-secondary)]">Активных дедлайнов нет</p>
+            <p className="text-[12px] text-[var(--text-tertiary)] mt-1">
+              Добавьте подачу или напишите мне в чат — я разобью её на шаги
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {deadlines.map((dl) => {
+              const diff = daysUntil(today, dl.dueDate);
+              const dueLabel =
+                diff < 0
+                  ? `просрочено (${Math.abs(diff)} дн.)`
+                  : diff === 0
+                  ? 'сегодня'
+                  : diff === 1
+                  ? 'завтра'
+                  : `через ${diff} дн.`;
+              const subTotal = dl.subtasks.length;
+              const subDone = dl.subtasks.filter((s) => s.done).length;
+              const pct = subTotal > 0 ? Math.round((subDone / subTotal) * 100) : dl.done ? 100 : 0;
+              const isExpanded = expandedId === dl.id;
+
+              return (
+                <div
+                  key={dl.id}
+                  className={`rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3.5 transition-opacity ${
+                    dl.done ? 'opacity-60' : ''
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      onClick={() => onToggleDone(dl.id)}
+                      className={`mt-0.5 h-5.5 w-5.5 shrink-0 rounded-full border flex items-center justify-center ${
+                        dl.done
+                          ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                          : 'border-[var(--border-strong)]'
+                      }`}
+                    >
+                      {dl.done && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+                    </button>
+
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
+                            SIZE_META[dl.size].badge
+                          }`}
+                        >
+                          {SIZE_META[dl.size].label}
+                        </span>
+                        <span
+                          className={`text-[12px] tabular-nums font-medium ${
+                            diff <= 2 && !dl.done
+                              ? 'text-[var(--terra)]'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {dl.dueDate} · {dueLabel}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setExpandedId(isExpanded ? null : dl.id)}
+                        className="w-full text-left flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div
+                            className={`text-[15px] font-medium ${
+                              dl.done ? 'line-through text-[var(--text-tertiary)]' : 'text-[var(--text)]'
+                            }`}
+                          >
+                            {dl.title}
+                          </div>
+                          {dl.subject && (
+                            <div className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
+                              {dl.subject}
+                            </div>
+                          )}
+                        </div>
+                        {isExpanded ? (
+                          <ChevronUp className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
+                        )}
+                      </button>
+
+                      {/* Subtask progress bar */}
+                      {subTotal > 0 && (
+                        <div className="mt-2.5 flex items-center gap-2.5">
+                          <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                            <div
+                              style={{ width: `${pct}%` }}
+                              className="h-full rounded-full bg-[var(--accent)] transition-all"
+                            />
+                          </div>
+                          <span className="text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+                            {subDone}/{subTotal}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="mt-3 pt-3 border-t border-[var(--border)] space-y-1.5">
+                      {dl.subtasks.length === 0 ? (
+                        <p className="text-[12.5px] text-[var(--text-tertiary)]">
+                          Подзадач пока нет — я автоматически разобью крупную сдачу при утреннем разборе.
+                        </p>
+                      ) : (
+                        dl.subtasks.map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => onToggleSubtask(dl.id, st.id)}
+                            className="w-full flex items-center gap-2.5 py-1.5 px-2 rounded-xl hover:bg-[var(--bg-subtle)]/60 text-left"
+                          >
+                            <span
+                              className={`h-4.5 w-4.5 rounded-md border flex items-center justify-center shrink-0 ${
+                                st.done
+                                  ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                                  : 'border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {st.done && <Check className="w-3 h-3 stroke-[2.5]" />}
+                            </span>
+                            <span
+                              className={`text-[13.5px] ${
+                                st.done
+                                  ? 'line-through text-[var(--text-tertiary)]'
+                                  : 'text-[var(--text)]'
+                              }`}
+                            >
+                              {st.title}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                      <div className="pt-1 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => onDelete(dl.id)}
+                          className="text-[12px] text-[var(--terra)] flex items-center gap-1 px-2 py-1 rounded-lg active:bg-[var(--terra-soft)]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Удалить дедлайн
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* New Deadline Sheet */}
+      <BottomSheet open={addOpen} onClose={() => setAddOpen(false)} title="Новый учебный дедлайн">
+        <form onSubmit={handleCreate} className="space-y-3.5">
+          <div>
+            <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+              Что сдаём
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="Напр.: Подача фасадов и разреза М 1:100"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                Предмет (опционально)
+              </label>
+              <input
+                type="text"
+                placeholder="Арх. проектирование"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                Дата сдачи
+              </label>
+              <div className="relative">
+                <input
+                  type="date"
+                  required
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] tabular-nums focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+              Объём задачи
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {(['S', 'M', 'L'] as DeadlineSize[]).map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  onClick={() => setSize(sz)}
+                  className={`rounded-xl border p-2.5 text-left transition-colors ${
+                    size === sz
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                      : 'border-[var(--border)] bg-[var(--bg)]'
+                  }`}
+                >
+                  <div className="text-[13px] font-semibold text-[var(--text)]">
+                    {SIZE_META[sz].label}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-tight">
+                    {SIZE_META[sz].hint}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+              Этапы (каждый с новой строки, опционально)
+            </label>
+            <textarea
+              rows={3}
+              placeholder={'Черновой план в AutoCAD\nМодель в SketchUp / Revit\nПодача в Illustrator'}
+              value={subtasksText}
+              onChange={(e) => setSubtasksText(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] font-medium flex items-center justify-center gap-2 active:scale-98 transition-transform"
+          >
+            <Calendar className="w-4 h-4" />
+            Сохранить дедлайн
+          </button>
+        </form>
+      </BottomSheet>
+    </div>
+  );
+};

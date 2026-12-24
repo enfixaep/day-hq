@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #F7F6F3;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #EFECE6;
+  --bg-muted: #E7E3DB;
+  --border: #E4E0D8;
+  --border-strong: #D2CDC2;
+  --text: #1C1C1E;
+  --text-secondary: #63615C;
+  --text-tertiary: #959189;
+  --accent: #3B6488;
+  --accent-soft: rgba(59, 100, 136, 0.11);
+  --terra: #B65D43;
+  --terra-soft: rgba(182, 93, 67, 0.12);
+  --ok: #3D7A5A;
+  --ok-soft: rgba(61, 122, 90, 0.12);
+  --warn: #B87D2E;
+  --warn-soft: rgba(184, 125, 46, 0.13);
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #121212;
+  --bg-elevated: #1C1C1E;
+  --bg-subtle: #242427;
+  --bg-muted: #2D2D31;
+  --border: #2C2C30;
+  --border-strong: #3C3C42;
+  --text: #F2F0EB;
+  --text-secondary: #A4A19A;
+  --text-tertiary: #706E68;
+  --accent: #6E9BC2;
+  --accent-soft: rgba(110, 155, 194, 0.15);
+  --terra: #D67D63;
+  --terra-soft: rgba(214, 125, 99, 0.16);
+  --ok: #5CA47E;
+  --ok-soft: rgba(92, 164, 126, 0.16);
+  --warn: #D89B49;
+  --warn-soft: rgba(216, 155, 73, 0.16);
+  color-scheme: dark;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: none;
+}
+
+/* Prevent iOS Safari zoom on input focus */
+input,
+textarea,
+select {
+  font-size: 16px !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom-nav {
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+}
+
+.safe-sheet-bottom {
+  padding-bottom: max(20px, env(safe-area-inset-bottom));
+}
+
+@keyframes sheetUp {
+  from {
+    transform: translateY(100%);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: sheetUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.18s ease-out forwards;
+}
+
+/* Hide scrollbars cleanly for horizontal workload strip */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

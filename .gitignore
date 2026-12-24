@@ -1,0 +1,9 @@
+node_modules
+dist
+.DS_Store
+*.local
+*.local.*
+*.tsbuildinfo
+backend/hq-state.json
+
+
