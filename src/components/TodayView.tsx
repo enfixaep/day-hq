@@ -56,7 +56,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 }) => {
   const today = todayISO();
   const [inputText, setInputText] = useState('');
-  const [directToToday, setDirectToToday] = useState(false);
+  const [directToToday, setDirectToToday] = useState(true);
   const [selectedTag, setSelectedTag] = useState<TaskTag>('Учёба');
 
   const last7Days = useMemo(() => getLastNDays(today, 7), [today]);
@@ -100,8 +100,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
               type="text"
               placeholder={
                 directToToday
-                  ? 'Поставить задачу в свободный слот сегодня...'
-                  : 'Быстро записать мысль или задачу...'
+                  ? 'Напр.: завтра в 16:00 стрижка или купить ватман...'
+                  : 'Сохранить идею во входящие без слота...'
               }
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
@@ -121,6 +121,17 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <div className="flex items-center gap-1">
               <button
                 type="button"
+                onClick={() => setDirectToToday(true)}
+                className={`px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
+                  directToToday
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--text-tertiary)]'
+                }`}
+              >
+                Авторазбор + iCloud
+              </button>
+              <button
+                type="button"
                 onClick={() => setDirectToToday(false)}
                 className={`px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
                   !directToToday
@@ -129,17 +140,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 }`}
               >
                 Во входящие
-              </button>
-              <button
-                type="button"
-                onClick={() => setDirectToToday(true)}
-                className={`px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
-                  directToToday
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                    : 'text-[var(--text-tertiary)]'
-                }`}
-              >
-                Сразу на сегодня
               </button>
             </div>
 

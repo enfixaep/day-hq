@@ -1,27 +1,30 @@
 /**
- * Штаб дня (Day HQ) — Автономный облачный мост Google Apps Script (24/7 без участия ноутбука!)
- * - 06:00 (Asia/Qyzylorda): умный утренний разбор Входящих (дедлайны, встречи со временем, гибкие слоты между парами) + сводка в Telegram
- * - Каждые 5 мин: пуш-напоминания за ~15 мин до начала каждого слота
- * - 21:30: вечерний чек-ин с inline-кнопками привычек в 1 тап
- * - 22:00: вечерний перенос невыполненных задач на свободные окна завтрашнего дня + итог в Telegram
- * - Двусторонний Telegram-бот (@your_dayhq_bot): /today, /plan, /habits, /inbox и мгновенный захват задач
+ * Штаб дня (Day HQ) — Автономный облачный мост Google Apps Script v8 (24/7 без ноутбука!)
+ * - Мгновенный ИИ-разбор (Gemini Flash) для текста и ГОЛОСОВЫХ сообщений в Telegram и быстрого ввода в PWA:
+ *   • События/встречи (стрижка, врач, поездки) -> в блок «По календарю» + прямая запись в iCloud Календарь (CalDAV)
+ *   • Гибкие задачи -> в ближайшее свободное окно >= 60 мин между парами + дублирование в iCloud Календарь
+ *   • Учебные сдачи -> во вкладку «Дедлайны» с разбивкой на подзадачи
+ *   • Заметки с префиксом «? » -> в «Входящие» без постановки в слот
+ * - Быстрые кнопки под каждым ответом в Telegram: На завтра / Во входящие / Удалить (удаляет и из iCloud!)
+ * - Облачные триггеры 24/7: 06:00 утренняя сводка, каждые 5 мин пуш за ~15 мин, 21:30 привычки, 22:00 перенос гибких задач
  */
 
 const STATE_FILE_ID = 'PASTE_YOUR_STATE_FILE_ID_HERE';
 const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
+const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
 
 function getServerConfig(skipCache) {
   const cache = CacheService.getScriptCache();
   if (!skipCache) {
-    const cached = cache.get('hq_srv_cfg_v1');
+    const cached = cache.get('hq_srv_cfg_v2');
     if (cached) return JSON.parse(cached);
   }
   const raw = DriveApp.getFileById(CONFIG_FILE_ID).getBlob().getDataAsString('UTF-8');
   const cfg = JSON.parse(raw);
-  cache.put('hq_srv_cfg_v1', JSON.stringify(cfg), 120);
+  cache.put('hq_srv_cfg_v2', JSON.stringify(cfg), 120);
   return cfg;
 }
 
@@ -93,7 +96,11 @@ function doPost(e) {
       const dedupKey = 'tg_upd_' + body.update_id;
       if (!cache.get(dedupKey)) {
         cache.put(dedupKey, '1', 21600);
-        handleTelegramUpdate(body, cfg);
+        try {
+          handleTelegramUpdate(body, cfg);
+        } catch (tgErr) {
+          Logger.log('Telegram handler error: ' + String(tgErr && tgErr.stack ? tgErr.stack : tgErr));
+        }
       }
       return HtmlService.createHtmlOutput('OK');
     }
@@ -101,28 +108,62 @@ function doPost(e) {
 
   // --- Ветка Б: Запросы от PWA и Apple Shortcuts ---
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(20000);
   try {
     if (!checkKey(body.key, cfg)) {
       return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
     }
     const current = readDriveState();
 
-    if (body.action === 'inbox.add') {
+    // Мгновенный умный разбор (из PWA или Apple Shortcuts) + прямая запись в iCloud Календарь
+    if (body.action === 'smart.add' || body.action === 'inbox.add') {
       const text = String(body.text || '').trim();
-      if (!text) return jsonResponse({ ok: false, error: 'Пустой текст задачи' });
-      const item = {
-        id: uid('inb-sc'),
-        text: text,
-        tag: detectTag(text),
-        createdAt: new Date().toISOString(),
-        source: 'shortcut',
-      };
-      current.inbox = [item].concat(Array.isArray(current.inbox) ? current.inbox : []);
-      current.revision = (current.revision || 1) + 1;
-      current.updatedAt = new Date().toISOString();
-      writeDriveState(current);
-      return jsonResponse({ ok: true, added: item, revision: current.revision });
+      if (!text) return jsonResponse({ ok: false, error: 'Пустой текст' });
+      const forceInbox = Boolean(body.forceInbox) || text.indexOf('? ') === 0;
+      const cleanText = text.indexOf('? ') === 0 ? text.slice(2).trim() : text;
+
+      if (forceInbox) {
+        const item = {
+          id: uid('inb'),
+          text: cleanText,
+          tag: detectTag(cleanText),
+          createdAt: new Date().toISOString(),
+          source: body.action === 'smart.add' ? 'pwa' : 'shortcut',
+        };
+        current.inbox = [item].concat(Array.isArray(current.inbox) ? current.inbox : []);
+        current.revision = (current.revision || 1) + 1;
+        current.updatedAt = new Date().toISOString();
+        writeDriveState(current);
+        return jsonResponse({ ok: true, mode: 'inbox', added: item, state: current });
+      }
+
+      const result = processIncomingInstant(current, cfg, cleanText, null, null, body.action === 'smart.add' ? 'PWA' : 'Shortcuts');
+      return jsonResponse({
+        ok: true,
+        mode: 'instant',
+        results: result.placed,
+        state: current,
+        revision: current.revision,
+      });
+    }
+
+    if (body.action === 'icloud.syncEvent' && body.event) {
+      const ev = body.event;
+      const putRes = icloudPutEvent(cfg, {
+        uid: ev.icloudUid || uid('dhq-ev'),
+        title: ev.title,
+        date: ev.date,
+        startTime: ev.startTime,
+        endTime: ev.endTime,
+        location: ev.location || '',
+        description: ev.description || 'Добавлено через Штаб дня',
+      });
+      return jsonResponse(putRes);
+    }
+
+    if (body.action === 'icloud.deleteEvent' && body.icloudUid) {
+      const delRes = icloudDeleteEvent(cfg, body.icloudUid);
+      return jsonResponse(delRes);
     }
 
     if (body.action === 'push' && body.state) {
@@ -180,7 +221,544 @@ function doPost(e) {
 }
 
 // ============================================================================
-// УСТАНОВКА ВЕБХУКА И ВСЕХ 4 ОБЛАЧНЫХ ТРИГГЕРОВ 24/7 (БЕЗ НОУТБУКА!)
+// ПРЯМАЯ ЗАПИСЬ И УДАЛЕНИЕ В ICLOUD КАЛЕНДАРЕ (CalDAV PUT / DELETE)
+// ============================================================================
+
+function localKaragandaToIcalUtc(dateIso, hhmm) {
+  const dp = String(dateIso).split('-');
+  const tp = String(hhmm).split(':');
+  const utcMs =
+    Date.UTC(Number(dp[0]), Number(dp[1]) - 1, Number(dp[2]), Number(tp[0]), Number(tp[1]), 0) -
+    TZ_OFFSET_MINS * 60000;
+  const d = new Date(utcMs);
+  function p2(n) {
+    return n < 10 ? '0' + n : '' + n;
+  }
+  return (
+    d.getUTCFullYear() +
+    p2(d.getUTCMonth() + 1) +
+    p2(d.getUTCDate()) +
+    'T' +
+    p2(d.getUTCHours()) +
+    p2(d.getUTCMinutes()) +
+    '00Z'
+  );
+}
+
+function escapeIcsText(s) {
+  return String(s || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r?\n/g, '\\n');
+}
+
+function icloudPutEvent(cfg, ev) {
+  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
+    return { ok: false, error: 'iCloud CalDAV не настроен' };
+  }
+  if (!ev || !ev.date || !ev.startTime || !ev.endTime) {
+    return { ok: false, error: 'Нет даты или времени события' };
+  }
+  const eventUid = ev.uid || uid('dhq');
+  const nowUtc = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const dtStart = localKaragandaToIcalUtc(ev.date, ev.startTime);
+  const dtEnd = localKaragandaToIcalUtc(ev.date, ev.endTime);
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Day HQ//iCloud CalDAV//RU',
+    'BEGIN:VEVENT',
+    'UID:' + eventUid + '@dayhq.app',
+    'DTSTAMP:' + nowUtc,
+    'DTSTART:' + dtStart,
+    'DTEND:' + dtEnd,
+    'SUMMARY:' + escapeIcsText(ev.title),
+    'DESCRIPTION:' + escapeIcsText(ev.description || 'Штаб дня'),
+  ];
+  if (ev.location) {
+    lines.push('LOCATION:' + escapeIcsText(ev.location));
+  }
+  lines.push(
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:' + escapeIcsText(ev.title),
+    'TRIGGER:-PT30M',
+    'END:VALARM',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:' + escapeIcsText(ev.title),
+    'TRIGGER:-PT15M',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR'
+  );
+
+  const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
+  const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
+  const authHeader = 'Basic ' + Utilities.base64Encode(cfg.icloudEmail + ':' + cfg.icloudAppPassword);
+
+  try {
+    const resp = UrlFetchApp.fetch(targetUrl, {
+      method: 'put',
+      contentType: 'text/calendar; charset=utf-8',
+      headers: { Authorization: authHeader },
+      payload: lines.join('\r\n'),
+      muteHttpExceptions: true,
+    });
+    const code = resp.getResponseCode();
+    if (code === 200 || code === 201 || code === 204) {
+      return { ok: true, icloudUid: eventUid, status: code };
+    }
+    return { ok: false, status: code, error: resp.getContentText('UTF-8').slice(0, 200) };
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) };
+  }
+}
+
+function icloudDeleteEvent(cfg, eventUid) {
+  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl || !eventUid) {
+    return { ok: false };
+  }
+  const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
+  const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
+  const authHeader = 'Basic ' + Utilities.base64Encode(cfg.icloudEmail + ':' + cfg.icloudAppPassword);
+  try {
+    const resp = UrlFetchApp.fetch(targetUrl, {
+      method: 'delete',
+      headers: { Authorization: authHeader },
+      muteHttpExceptions: true,
+    });
+    const code = resp.getResponseCode();
+    return { ok: code === 200 || code === 204 || code === 404, status: code };
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) };
+  }
+}
+
+// ============================================================================
+// ИИ-РАЗБОР ТЕКСТА И ГОЛОСОВЫХ ЧЕРЕЗ GEMINI FLASH (24/7 В ОБЛАКЕ)
+// ============================================================================
+
+function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary) {
+  if (!cfg || !cfg.geminiApiKey) return null;
+
+  const todayIso = fmtISO(nowDate);
+  const nowHHMM = fmtHHMM(nowDate);
+  const dowNames = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'];
+  const dowRu = dowNames[nowDate.getDay()];
+
+  const sysPrompt =
+    'Ты — личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
+    'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + '.\n' +
+    (busySummary ? 'Ближайшие занятые часы:\n' + busySummary + '\n' : '') +
+    'Разбери входящее сообщение (текст или голосовое) на 1 или несколько аккуратных элементов и верни СТРОГО JSON:\n' +
+    '{\n' +
+    '  "transcript": "точный расшифрованный текст (если было голосовое, иначе исходный текст)",\n' +
+    '  "items": [\n' +
+    '    {\n' +
+    '      "kind": "event" | "task" | "deadline" | "inbox",\n' +
+    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки и разговорный стиль, убери слова-маркеры даты/времени)",\n' +
+    '      "tag": "Учёба" | "Быт" | "Зал" | "Личное",\n' +
+    '      "date": "YYYY-MM-DD" или null,\n' +
+    '      "startTime": "HH:MM" или null,\n' +
+    '      "endTime": "HH:MM" или null,\n' +
+    '      "durationMins": 60,\n' +
+    '      "size": "S" | "M" | "L",\n' +
+    '      "location": "место или null",\n' +
+    '      "subtasks": ["подзадача 1", "подзадача 2"]\n' +
+    '    }\n' +
+    '  ]\n' +
+    '}\n' +
+    'Правила классификации:\n' +
+    '1. kind="event": записи, встречи, стрижка, врач, стоматолог, гости, поездки, консультации, звонки с фиксированным временем (это событие календаря, НЕ задача с галочкой). Если указано только начало (напр. "в 16 00"), поставь endTime через 60 мин.\n' +
+    '2. kind="deadline": учебные сдачи, проекты, курсовые, макеты, рефераты, экзамены с датой сдачи. Для M/L добавь 3-4 конкретных шага в subtasks.\n' +
+    '3. kind="task": гибкие дела/поручения с галочкой ("купить ватман", "вычертить разрез", "сходить в зал", "убраться"). Если время не названо — оставь startTime:null и endTime:null.\n' +
+    '4. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль/идею на потом без постановки в план.\n' +
+    '5. Если человек написал ночью (00:00–04:59) "завтра в 16:00", имей в виду ближайший день, а не через сутки.';
+
+  const parts = [{ text: sysPrompt }];
+  if (audioBase64 && audioMime) {
+    parts.push({
+      inline_data: {
+        mime_type: audioMime,
+        data: audioBase64,
+      },
+    });
+    parts.push({ text: 'Расшифруй голосовое сообщение на русском и верни JSON по схеме выше.' });
+  } else {
+    parts.push({ text: 'Сообщение пользователя: ' + String(text || '') });
+  }
+
+  const models =
+    Array.isArray(cfg.geminiModels) && cfg.geminiModels.length
+      ? cfg.geminiModels
+      : ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest'];
+
+  const bodyObj = {
+    contents: [{ role: 'user', parts: parts }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+    },
+  };
+
+  for (let i = 0; i < models.length; i++) {
+    const modelName = String(models[i]).replace(/^models\//, '');
+    const ep =
+      'https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(modelName) +
+      ':generateContent?key=' +
+      encodeURIComponent(cfg.geminiApiKey);
+    try {
+      const resp = UrlFetchApp.fetch(ep, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(bodyObj),
+        muteHttpExceptions: true,
+      });
+      if (resp.getResponseCode() !== 200) continue;
+      const data = JSON.parse(resp.getContentText('UTF-8'));
+      const rawOut =
+        data &&
+        data.candidates &&
+        data.candidates[0] &&
+        data.candidates[0].content &&
+        data.candidates[0].content.parts &&
+        data.candidates[0].content.parts[0] &&
+        data.candidates[0].content.parts[0].text;
+      if (!rawOut) continue;
+      const cleaned = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+      const parsed = JSON.parse(cleaned);
+      if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+        return parsed;
+      }
+    } catch (e) {
+      Logger.log('Gemini model ' + modelName + ' failed: ' + e);
+    }
+  }
+  return null;
+}
+
+function buildCompactBusySummary(state, lessons, nowDate) {
+  const lines = [];
+  for (let d = 0; d < 3; d++) {
+    const iso = fmtISO(addDaysDate(nowDate, d));
+    const evs = [];
+    (lessons || []).forEach(function (l) {
+      if (l.date === iso) evs.push(l.startTime + '-' + l.endTime + ' ' + l.title);
+    });
+    (state.customEvents || []).forEach(function (c) {
+      if (c.date === iso) evs.push(c.startTime + '-' + c.endTime + ' ' + c.title);
+    });
+    if (evs.length) {
+      lines.push(iso + ': ' + evs.slice(0, 6).join(', '));
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * МГНОВЕННОЕ распределение входящего текста или голосового:
+ * - event -> в customEvents («По календарю») + сдвиг гибких задач + сразу в iCloud Календарь
+ * - task -> в ближайшее свободное окно (сегодня/завтра) + дублирование в iCloud Календарь
+ * - deadline -> в deadlines с подзадачами
+ * - inbox -> в inbox (если явно идея на потом)
+ */
+function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel) {
+  const now = new Date();
+  const todayIso = fmtISO(now);
+  const icsInfo = getCombinedIcsLessons(state, false);
+  const lessons = icsInfo.lessons;
+  state.lessonsCache = lessons;
+  state.lessonsUpdatedAt = icsInfo.updatedAt;
+  state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
+  state.customEvents = Array.isArray(state.customEvents) ? state.customEvents : [];
+  state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
+  state.inbox = Array.isArray(state.inbox) ? state.inbox : [];
+
+  const busySummary = buildCompactBusySummary(state, lessons, now);
+  const aiRes = classifyWithGemini(cfg, text, audioBase64, audioMime, now, busySummary);
+
+  let transcript = text || '';
+  let items = [];
+  let usedAi = false;
+
+  if (aiRes && Array.isArray(aiRes.items) && aiRes.items.length > 0) {
+    usedAi = true;
+    transcript = aiRes.transcript || text || '';
+    items = aiRes.items;
+  } else if (text) {
+    const fb = parseRussianItem(text, now.toISOString(), now);
+    items = [
+      {
+        kind: fb.isDeadline ? 'deadline' : fb.startTime ? 'event' : 'task',
+        title: fb.title,
+        tag: fb.tag,
+        date: fb.date,
+        startTime: fb.startTime,
+        endTime: fb.endTime,
+        durationMins: 60,
+        size: fb.size,
+        location: null,
+        subtasks: [],
+      },
+    ];
+  } else {
+    return { usedAi: false, transcript: '', placed: [] };
+  }
+
+  const placed = [];
+
+  items.forEach(function (it) {
+    const kind = String(it.kind || 'task').toLowerCase();
+    const title = String(it.title || text || 'Дело').trim();
+    const tag = ['Учёба', 'Быт', 'Зал', 'Личное'].indexOf(it.tag) !== -1 ? it.tag : detectTag(title);
+    const dur = Math.max(30, Math.min(240, Number(it.durationMins) || 60));
+
+    // 1. Встреча / событие календаря
+    if (kind === 'event') {
+      let targetDay = it.date || todayIso;
+      let sTime = it.startTime;
+      let eTime = it.endTime;
+
+      if (!sTime) {
+        const free = findFreeSlotCloud(state, lessons, targetDay, dur);
+        if (free) {
+          sTime = free.startTime;
+          eTime = free.endTime;
+        } else {
+          targetDay = fmtISO(addDaysDate(parseIsoLocalDay(targetDay), 1));
+          const tom = findFreeSlotCloud(state, lessons, targetDay, dur) || { startTime: '10:00', endTime: fromMins(600 + dur) };
+          sTime = tom.startTime;
+          eTime = tom.endTime;
+        }
+      } else if (!eTime) {
+        const sm = toMins(sTime);
+        eTime = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
+      }
+
+      const evId = uid('cal');
+      const icloudRes = icloudPutEvent(cfg, {
+        uid: evId,
+        title: title,
+        date: targetDay,
+        startTime: sTime,
+        endTime: eTime,
+        location: it.location || '',
+        description: 'Событие (' + tag + ') · Штаб дня',
+      });
+
+      const newEv = {
+        id: evId,
+        title: title,
+        location: it.location || undefined,
+        date: targetDay,
+        startTime: sTime,
+        endTime: eTime,
+        source: 'manual',
+        icloudUid: icloudRes.ok ? icloudRes.icloudUid : undefined,
+      };
+      state.customEvents.push(newEv);
+
+      // Сдвигаем пересекающиеся гибкие задачи в соседние окна (+ обновляем их в iCloud!)
+      const pStart = toMins(sTime);
+      const pEnd = toMins(eTime);
+      const shifted = [];
+      if (pStart !== null && pEnd !== null) {
+        const colliding = [];
+        const kept = [];
+        state.tasks.forEach(function (t) {
+          if (t.date === targetDay && !t.done && t.startTime && t.endTime) {
+            const ts = toMins(t.startTime);
+            const te = toMins(t.endTime);
+            if (ts !== null && te !== null && !(te <= pStart - 5 || ts >= pEnd + 5)) {
+              colliding.push(t);
+              return;
+            }
+          }
+          kept.push(t);
+        });
+        state.tasks = kept;
+        colliding.forEach(function (ct) {
+          const cdur = Math.max(30, (toMins(ct.endTime) || 60) - (toMins(ct.startTime) || 0));
+          const mv = findFreeSlotCloud(state, lessons, targetDay, cdur);
+          if (mv) {
+            ct.startTime = mv.startTime;
+            ct.endTime = mv.endTime;
+          } else {
+            const nextD = fmtISO(addDaysDate(parseIsoLocalDay(targetDay), 1));
+            const tomSlot = findFreeSlotCloud(state, lessons, nextD, cdur);
+            ct.date = nextD;
+            if (tomSlot) {
+              ct.startTime = tomSlot.startTime;
+              ct.endTime = tomSlot.endTime;
+            }
+          }
+          if (ct.icloudUid) {
+            icloudPutEvent(cfg, {
+              uid: ct.icloudUid,
+              title: '▫️ ' + ct.title,
+              date: ct.date,
+              startTime: ct.startTime,
+              endTime: ct.endTime,
+              description: 'Слот задачи (' + ct.tag + ') · Штаб дня',
+            });
+          }
+          state.tasks.push(ct);
+          shifted.push(ct.title + ' → ' + ct.date + ' ' + ct.startTime);
+        });
+      }
+
+      placed.push({
+        kind: 'event',
+        id: evId,
+        title: title,
+        tag: tag,
+        date: targetDay,
+        startTime: sTime,
+        endTime: eTime,
+        icloudOk: icloudRes.ok,
+        shifted: shifted,
+      });
+      return;
+    }
+
+    // 2. Учебный дедлайн
+    if (kind === 'deadline') {
+      const due = it.date || fmtISO(addDaysDate(now, 5));
+      const size = ['S', 'M', 'L'].indexOf(it.size) !== -1 ? it.size : 'M';
+      const subs =
+        Array.isArray(it.subtasks) && it.subtasks.length
+          ? it.subtasks.slice(0, 5).map(function (st) {
+              return { id: uid('dsub'), title: String(st).trim(), done: false };
+            })
+          : generateDefaultSubtasksForDeadline(title, size);
+      const dlId = uid('ddl');
+      state.deadlines.push({
+        id: dlId,
+        title: title,
+        dueDate: due,
+        size: size,
+        done: false,
+        subtasks: subs,
+        createdAt: now.toISOString(),
+      });
+      state.deadlines.sort(function (a, b) {
+        return String(a.dueDate).localeCompare(String(b.dueDate));
+      });
+      placed.push({
+        kind: 'deadline',
+        id: dlId,
+        title: title,
+        dueDate: due,
+        size: size,
+        subtasksCount: subs.length,
+      });
+      return;
+    }
+
+    // 3. Явная парковка во входящие
+    if (kind === 'inbox') {
+      const inbId = uid('inb');
+      state.inbox = [
+        {
+          id: inbId,
+          text: title,
+          tag: tag,
+          createdAt: now.toISOString(),
+          source: 'shortcut',
+        },
+      ].concat(state.inbox);
+      placed.push({ kind: 'inbox', id: inbId, title: title, tag: tag });
+      return;
+    }
+
+    // 4. Гибкая задача -> ближайший свободный слот (сегодня или завтра) + дубль в iCloud Календарь
+    let taskDay = it.date || todayIso;
+    let tStart = it.startTime;
+    let tEnd = it.endTime;
+
+    if (!tStart) {
+      const free1 = findFreeSlotCloud(state, lessons, taskDay, dur);
+      if (free1) {
+        tStart = free1.startTime;
+        tEnd = free1.endTime;
+      } else {
+        taskDay = fmtISO(addDaysDate(parseIsoLocalDay(taskDay), 1));
+        const free2 = findFreeSlotCloud(state, lessons, taskDay, dur) || {
+          startTime: '10:00',
+          endTime: fromMins(600 + dur),
+        };
+        tStart = free2.startTime;
+        tEnd = free2.endTime;
+      }
+    } else if (!tEnd) {
+      const sm = toMins(tStart);
+      tEnd = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
+    }
+
+    const taskId = uid('tsk');
+    const icRes = icloudPutEvent(cfg, {
+      uid: taskId,
+      title: '▫️ ' + title,
+      date: taskDay,
+      startTime: tStart,
+      endTime: tEnd,
+      description: 'Слот задачи (' + tag + ') · Штаб дня',
+    });
+
+    const newTask = {
+      id: taskId,
+      title: title,
+      tag: tag,
+      date: taskDay,
+      startTime: tStart,
+      endTime: tEnd,
+      done: false,
+      subtasks: [],
+      icloudUid: icRes.ok ? icRes.icloudUid : undefined,
+      createdAt: now.toISOString(),
+    };
+    state.tasks.push(newTask);
+    placed.push({
+      kind: 'task',
+      id: taskId,
+      title: title,
+      tag: tag,
+      date: taskDay,
+      startTime: tStart,
+      endTime: tEnd,
+      icloudOk: icRes.ok,
+    });
+  });
+
+  state.revision = (state.revision || 1) + 1;
+  state.updatedAt = now.toISOString();
+
+  const logParts = placed.map(function (p) {
+    if (p.kind === 'event') return 'Календарь ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
+    if (p.kind === 'task') return 'Слот ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
+    if (p.kind === 'deadline') return 'Дедлайн ' + p.dueDate + ' «' + p.title + '»';
+    return 'Входящие «' + p.title + '»';
+  });
+
+  state.agentLogs = [
+    {
+      id: uid('alog'),
+      timestamp: now.toISOString(),
+      summary: (usedAi ? 'ИИ-разбор' : 'Авторазбор') + ' (' + (sourceLabel || 'Облако') + '): ' + placed.length + ' шт.',
+      details: logParts.join('; '),
+    },
+  ].concat((state.agentLogs || []).slice(0, 24));
+
+  writeDriveState(state);
+  return { usedAi: usedAi, transcript: transcript, placed: placed };
+}
+
+// ============================================================================
+// УСТАНОВКА ВЕБХУКА И ВСЕХ 4 ОБЛАЧНЫХ ТРИГГЕРОВ 24/7
 // ============================================================================
 
 function setupTelegramAndTriggers() {
@@ -196,18 +774,17 @@ function setupTelegramAndTriggers() {
   tgApi(cfg.telegramBotToken, 'setMyCommands', {
     commands: [
       { command: 'today', description: 'План и расписание на сегодня' },
-      { command: 'plan', description: 'Разобрать Входящие по слотам прямо сейчас' },
+      { command: 'plan', description: 'Разобрать остаток Входящих по слотам' },
       { command: 'habits', description: 'Отметить привычки кнопками' },
-      { command: 'inbox', description: 'Показать неразобранные входящие' },
+      { command: 'inbox', description: 'Показать идеи во Входящих' },
     ],
   });
 
-  // Удаляем старые триггеры перед пересозданием без дублей
   ScriptApp.getProjectTriggers().forEach(function (t) {
     ScriptApp.deleteTrigger(t);
   });
 
-  // 1) 06:00 каждое утро — автономный облачный разбор Входящих + отправка плана дня в Telegram
+  // 1) 06:00 каждое утро — короткая сводка дня + доразбор, если что-то оставалось
   ScriptApp.newTrigger('morningCloudTriageTrigger')
     .timeBased()
     .inTimezone(TIMEZONE)
@@ -216,7 +793,7 @@ function setupTelegramAndTriggers() {
     .everyDays(1)
     .create();
 
-  // 2) Каждые 5 минут — пуш за ~15 минут до начала каждого слота задачи
+  // 2) Каждые 5 минут — пуш за ~15 минут до начала слота или события
   ScriptApp.newTrigger('checkUpcomingSlotsTrigger').timeBased().everyMinutes(5).create();
 
   // 3) 21:30 каждый вечер — напоминание отметить привычки кнопками в 1 тап
@@ -228,7 +805,7 @@ function setupTelegramAndTriggers() {
     .everyDays(1)
     .create();
 
-  // 4) 22:00 каждый вечер — перенос невыполненных задач на завтра + вечерний итог в Telegram
+  // 4) 22:00 каждый вечер — перенос невыполненных ГИБКИХ задач на завтра (события календаря не трогаем!)
   ScriptApp.newTrigger('eveningCloudWrapTrigger')
     .timeBased()
     .inTimezone(TIMEZONE)
@@ -239,7 +816,7 @@ function setupTelegramAndTriggers() {
 }
 
 // ============================================================================
-// УМНЫЙ РУССКИЙ ПАРСЕР ВРЕМЕНИ, ДАТ, ДЕДЛАЙНОВ И ПЛАНИРОВЩИК СЛОТОВ В ОБЛАКЕ
+// РЕЗЕРВНЫЙ РУССКИЙ ПАРСЕР (ЕСЛИ GEMINI НЕДОСТУПЕН) И ПОИСК СВОБОДНЫХ ОКОН
 // ============================================================================
 
 const RU_MONTHS_PARSE = {
@@ -286,6 +863,7 @@ function detectTag(text) {
     low.indexOf('#личное') !== -1 ||
     low.indexOf('стриж') !== -1 ||
     low.indexOf('подстрич') !== -1 ||
+    low.indexOf('пострич') !== -1 ||
     low.indexOf('врач') !== -1 ||
     low.indexOf('стоматолог') !== -1 ||
     low.indexOf('встреч') !== -1 ||
@@ -302,10 +880,6 @@ function detectTag(text) {
   return 'Учёба';
 }
 
-/**
- * Извлекает из русской фразы дату, время (напр. "завтра в 16 00", "с 14 до 15:30", "к 30 декабря")
- * и признак дедлайна (сдача/курсовой/дедлайн/макет).
- */
 function parseRussianItem(rawText, createdAtIso, nowDate) {
   const text = String(rawText || '').trim();
   const low = text.toLowerCase();
@@ -336,7 +910,6 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
     targetDateIso = fmtISO(refDay);
   }
 
-  // Явная дата: "30 декабря" или "30.12"
   if (!targetDateIso) {
     const dmMatch = low.match(/(?:^|[\s,;(])(\d{1,2})\s+(январ[яе]|феврал[яе]|март[ае]?|апрел[яе]|ма[яе]|июн[яе]|июл[яе]|август[ае]?|сентябр[яе]|октябр[яе]|ноябр[яе]|декабр[яе])(?=$|[\s,;.!?)])/i);
     if (dmMatch) {
@@ -387,7 +960,6 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
     }
   }
 
-  // Время: "с 14:00 до 16:00" / "14:00-15:30" / "в 16 00" / "в 16:00" / "в 16.00" / "в 16"
   let startTime = null;
   let endTime = null;
 
@@ -523,14 +1095,14 @@ function findFreeSlotCloud(state, lessonsList, dayIso, durationMins) {
 function generateDefaultSubtasksForDeadline(title, size) {
   if (size === 'S') return [];
   const low = title.toLowerCase();
-  if (/\b(курсов|арх|план|разрез|фасад|коттедж|дом)\b/.test(low)) {
+  if (/(курсов|арх|план|разрез|фасад|коттедж|дом)/.test(low)) {
     return [
       { id: uid('dsub'), title: 'Собрать эскиз и проверить пропорции / оси', done: false },
       { id: uid('dsub'), title: 'Вычертить чистовые планы и разрез в AutoCAD / Revit', done: false },
       { id: uid('dsub'), title: 'Оформить подачу / лист в Illustrator', done: false },
     ];
   }
-  if (/\b(макет)\b/.test(low)) {
+  if (/(макет)/.test(low)) {
     return [
       { id: uid('dsub'), title: 'Подготовить развёртки и закупить картон/ватман', done: false },
       { id: uid('dsub'), title: 'Нарезка деталей по размерам', done: false },
@@ -545,12 +1117,12 @@ function generateDefaultSubtasksForDeadline(title, size) {
 }
 
 /**
- * Автономный облачный разбор Входящих (вызывается в 06:00 утра по триггеру И по команде /plan в Telegram).
+ * Утренняя сводка дня (06:00) + доразбор, если что-то всё же лежало во Входящих (или по /plan).
  */
 function runCloudTriageInternal(sendTelegramReport) {
   const cfg = getServerConfig(false);
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(20000);
   try {
     const state = readDriveState();
     const now = new Date();
@@ -560,160 +1132,35 @@ function runCloudTriageInternal(sendTelegramReport) {
     state.lessonsCache = lessons;
     state.lessonsUpdatedAt = icsInfo.updatedAt;
 
-    const inbox = Array.isArray(state.inbox) ? state.inbox : [];
-    state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
-    state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
-
-    const remainingInbox = [];
-    const addedTasks = [];
-    const addedDeadlines = [];
-    const MAX_DAILY_FLEX_TASKS = 5;
-
-    inbox.forEach(function (item) {
-      const parsed = parseRussianItem(item.text, item.createdAt, now);
-
-      // 1) Дедлайн / сдача
-      if (parsed.isDeadline) {
-        const due = parsed.date || fmtISO(addDaysDate(now, 5));
-        const dl = {
-          id: uid('ddl'),
-          title: parsed.title,
-          dueDate: due,
-          size: parsed.size,
-          done: false,
-          subtasks: generateDefaultSubtasksForDeadline(parsed.title, parsed.size),
-          createdAt: now.toISOString(),
-        };
-        state.deadlines.push(dl);
-        addedDeadlines.push(dl);
-        return;
-      }
-
-      // 2) Встреча или задача с явным временем (например "подстричься у Арины завтра в 16 00")
-      if (parsed.startTime && parsed.endTime) {
-        const targetDay = parsed.date || todayIso;
-        const pStart = toMins(parsed.startTime);
-        const pEnd = toMins(parsed.endTime);
-
-        const newTask = {
-          id: uid('tsk'),
-          title: parsed.title,
-          tag: parsed.tag,
-          date: targetDay,
-          startTime: parsed.startTime,
-          endTime: parsed.endTime,
-          done: false,
-          subtasks: [],
-          createdAt: now.toISOString(),
-        };
-
-        // Сдвигаем гибкие задачи, если они пересекались с этим временем
-        const colliding = [];
-        const kept = [];
-        state.tasks.forEach(function (t) {
-          if (t.date === targetDay && !t.done && t.startTime && t.endTime) {
-            const ts = toMins(t.startTime);
-            const te = toMins(t.endTime);
-            if (ts !== null && te !== null && !(te <= pStart - 5 || ts >= pEnd + 5)) {
-              colliding.push(t);
-              return;
-            }
-          }
-          kept.push(t);
-        });
-        kept.push(newTask);
-        state.tasks = kept;
-
-        colliding.forEach(function (ct) {
-          const dur = Math.max(30, (toMins(ct.endTime) || 60) - (toMins(ct.startTime) || 0));
-          const movedSlot = findFreeSlotCloud(state, lessons, targetDay, dur);
-          if (movedSlot) {
-            ct.startTime = movedSlot.startTime;
-            ct.endTime = movedSlot.endTime;
-          } else {
-            const nextD = fmtISO(addDaysDate(parseIsoLocalDay(targetDay), 1));
-            const tomSlot = findFreeSlotCloud(state, lessons, nextD, dur);
-            ct.date = nextD;
-            if (tomSlot) {
-              ct.startTime = tomSlot.startTime;
-              ct.endTime = tomSlot.endTime;
-            }
-          }
-          state.tasks.push(ct);
-        });
-
-        addedTasks.push(newTask);
-        return;
-      }
-
-      // 3) Обычная гибкая задача -> ставим на указанную дату или на сегодня в чистое окно >= 60 мин
-      const flexDay = parsed.date || todayIso;
-      const activeCountOnDay = state.tasks.filter(function (t) {
-        return t.date === flexDay && !t.done;
-      }).length;
-
-      if (activeCountOnDay < MAX_DAILY_FLEX_TASKS) {
-        const freeSlot = findFreeSlotCloud(state, lessons, flexDay, 60);
-        if (freeSlot) {
-          const flexTask = {
-            id: uid('tsk'),
-            title: parsed.title,
-            tag: parsed.tag,
-            date: flexDay,
-            startTime: freeSlot.startTime,
-            endTime: freeSlot.endTime,
-            done: false,
-            subtasks: [],
-            createdAt: now.toISOString(),
-          };
-          state.tasks.push(flexTask);
-          addedTasks.push(flexTask);
-          return;
-        }
-      }
-
-      remainingInbox.push(item);
-    });
-
-    state.deadlines.sort(function (a, b) {
-      return String(a.dueDate).localeCompare(String(b.dueDate));
-    });
-    state.inbox = remainingInbox;
-    state.revision = (state.revision || 1) + 1;
-    state.updatedAt = now.toISOString();
-
-    const summary =
-      'Облачный авторазбор (' +
-      todayIso +
-      '): слотов поставлено — ' +
-      addedTasks.length +
-      (addedDeadlines.length ? ', дедлайнов — ' + addedDeadlines.length : '');
-    const detailsParts = [];
-    addedTasks.forEach(function (t) {
-      detailsParts.push(t.date + ' ' + t.startTime + '–' + t.endTime + ' «' + t.title + '»');
-    });
-    addedDeadlines.forEach(function (d) {
-      detailsParts.push('Дедлайн ' + d.dueDate + ' «' + d.title + '»');
-    });
-
-    state.agentLogs = [
-      {
-        id: uid('alog'),
-        timestamp: now.toISOString(),
-        summary: summary,
-        details: detailsParts.length
-          ? detailsParts.join('; ')
-          : 'Новых входящих не было, расписание синхронизировано.',
-      },
-    ].concat((state.agentLogs || []).slice(0, 24));
-
-    writeDriveState(state);
+    const pendingInbox = (state.inbox || []).slice();
+    let triagedCount = 0;
+    if (pendingInbox.length > 0) {
+      state.inbox = [];
+      pendingInbox.forEach(function (item) {
+        const r = processIncomingInstant(state, cfg, item.text, null, null, 'Авторазбор');
+        triagedCount += (r.placed || []).length;
+      });
+    } else {
+      state.revision = (state.revision || 1) + 1;
+      state.updatedAt = now.toISOString();
+      writeDriveState(state);
+    }
 
     if (sendTelegramReport && cfg.telegramBotToken && cfg.telegramChatId) {
-      const todayLessons = lessons.filter(function (l) {
-        return l.date === todayIso;
-      });
-      const todayTasks = state.tasks
+      const todayCal = lessons
+        .filter(function (l) {
+          return l.date === todayIso;
+        })
+        .concat(
+          (state.customEvents || []).filter(function (c) {
+            return c.date === todayIso;
+          })
+        )
+        .sort(function (a, b) {
+          return String(a.startTime || '99:99').localeCompare(String(b.startTime || '99:99'));
+        });
+
+      const todayTasks = (state.tasks || [])
         .filter(function (t) {
           return t.date === todayIso && !t.done;
         })
@@ -722,25 +1169,20 @@ function runCloudTriageInternal(sendTelegramReport) {
         });
 
       const msgLines = ['☀️ *Штаб дня — план на ' + todayIso + '*'];
-      if (addedTasks.length || addedDeadlines.length) {
-        msgLines.push(
-          '_Разобрано из Входящих: задач — ' +
-            addedTasks.length +
-            (addedDeadlines.length ? ', дедлайнов — ' + addedDeadlines.length : '') +
-            '_'
-        );
+      if (triagedCount > 0) {
+        msgLines.push('_Доразобрано из Входящих: ' + triagedCount + '_');
       }
 
-      if (todayLessons.length) {
+      if (todayCal.length) {
         msgLines.push('\n*По календарю:*');
-        todayLessons.forEach(function (l) {
-          msgLines.push('• `' + l.startTime + '–' + l.endTime + '` ' + l.title);
+        todayCal.forEach(function (ev) {
+          msgLines.push('📅 `' + ev.startTime + '–' + ev.endTime + '` ' + ev.title);
         });
       }
 
       msgLines.push('\n*Слоты задач на сегодня:*');
       if (!todayTasks.length) {
-        msgLines.push('На сегодня активных слотов нет — день свободен.');
+        msgLines.push('Гибких задач на сегодня нет.');
       } else {
         todayTasks.forEach(function (t) {
           const timePart = t.startTime ? '`' + t.startTime + (t.endTime ? '–' + t.endTime : '') + '` ' : '';
@@ -748,18 +1190,17 @@ function runCloudTriageInternal(sendTelegramReport) {
         });
       }
 
-      const activeDls = state.deadlines.filter(function (d) {
+      const activeDls = (state.deadlines || []).filter(function (d) {
         return !d.done;
       });
       if (activeDls.length) {
-        const nearest = activeDls[0];
-        msgLines.push('\n📌 *Ближайшая сдача:* `' + nearest.dueDate + '` — ' + nearest.title);
+        msgLines.push('\n📌 *Ближайшая сдача:* `' + activeDls[0].dueDate + '` — ' + activeDls[0].title);
       }
 
       tgSend(cfg.telegramBotToken, cfg.telegramChatId, msgLines.join('\n'), null);
     }
 
-    return { addedTasks: addedTasks.length, addedDeadlines: addedDeadlines.length };
+    return { triagedCount: triagedCount };
   } finally {
     lock.releaseLock();
   }
@@ -770,12 +1211,13 @@ function morningCloudTriageTrigger() {
 }
 
 /**
- * Вечерний облачный перенос невыполненных слотов на завтра в 22:00 (24/7 без ноутбука!).
+ * Вечерний перенос в 22:00: переносит ТОЛЬКО невыполненные гибкие задачи (события календаря не трогает!)
+ * и обновляет их время в iCloud Календаре.
  */
 function eveningCloudWrapTrigger() {
   const cfg = getServerConfig(false);
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(20000);
   try {
     const state = readDriveState();
     const now = new Date();
@@ -799,6 +1241,16 @@ function eveningCloudWrapTrigger() {
         if (slot) {
           t.startTime = slot.startTime;
           t.endTime = slot.endTime;
+        }
+        if (t.icloudUid && t.startTime && t.endTime) {
+          icloudPutEvent(cfg, {
+            uid: t.icloudUid,
+            title: '▫️ ' + t.title,
+            date: t.date,
+            startTime: t.startTime,
+            endTime: t.endTime,
+            description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
+          });
         }
         moved.push(t);
       }
@@ -837,7 +1289,7 @@ function eveningCloudWrapTrigger() {
         '• Выполнено слотов сегодня: *' + doneTodayCount + '*',
         '• Привычки за день: *' + doneHabs + '/' + visHabs + '*',
         moved.length
-          ? '• Перенесено на завтра (' + tomorrowIso + '): *' + moved.length + '*'
+          ? '• Перенесено гибких задач на завтра (' + tomorrowIso + '): *' + moved.length + '*'
           : '• Хвостов на сегодня не осталось ✨',
         '• Всего слотов в плане на завтра: *' + tomorrowCount + '*',
       ];
@@ -849,7 +1301,7 @@ function eveningCloudWrapTrigger() {
 }
 
 // ============================================================================
-// TELEGRAM API & BOT HANDLER
+// TELEGRAM API, ГОЛОСОВЫЕ И МГНОВЕННЫЙ ОБРАБОТЧИК С КНОПКАМИ УПРАВЛЕНИЯ
 // ============================================================================
 
 function tgApi(token, method, payload) {
@@ -872,6 +1324,15 @@ function tgSend(token, chatId, text, replyMarkup) {
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
   return tgApi(token, 'sendMessage', payload);
+}
+
+function downloadTelegramFileBase64(token, fileId) {
+  const info = tgApi(token, 'getFile', { file_id: fileId });
+  if (!info || !info.ok || !info.result || !info.result.file_path) return null;
+  const fileUrl = 'https://api.telegram.org/file/bot' + token + '/' + info.result.file_path;
+  const resp = UrlFetchApp.fetch(fileUrl, { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) return null;
+  return Utilities.base64Encode(resp.getBlob().getBytes());
 }
 
 function buildHabitsKeyboard(state, todayIso) {
@@ -905,6 +1366,19 @@ function buildHabitsKeyboard(state, todayIso) {
   return { inline_keyboard: inline_keyboard };
 }
 
+function buildItemQuickActionsKeyboard(placedItem) {
+  if (!placedItem || !placedItem.id) return null;
+  const k = placedItem.kind === 'event' ? 'ev' : placedItem.kind === 'task' ? 'tk' : placedItem.kind === 'deadline' ? 'dl' : '';
+  if (!k) return null;
+  const row = [];
+  if (k === 'ev' || k === 'tk') {
+    row.push({ text: '📅 На завтра', callback_data: 'mvt:' + k + ':' + placedItem.id });
+    row.push({ text: '↩️ Во входящие', callback_data: 'inb:' + k + ':' + placedItem.id });
+  }
+  row.push({ text: '🗑 Удалить', callback_data: 'del:' + k + ':' + placedItem.id });
+  return { inline_keyboard: [row] };
+}
+
 function handleTelegramUpdate(upd, cfg) {
   const token = cfg.telegramBotToken;
   const allowedChat = cfg.telegramChatId ? String(cfg.telegramChatId) : '';
@@ -915,13 +1389,14 @@ function handleTelegramUpdate(upd, cfg) {
     if (allowedChat && chatId !== allowedChat) return;
 
     const data = String(cb.data || '');
-    if (data.indexOf('hab:') === 0) {
-      const habitId = data.slice(4);
-      const lock = LockService.getScriptLock();
-      lock.waitLock(10000);
-      try {
-        const state = readDriveState();
-        const todayIso = fmtISO(new Date());
+    const lock = LockService.getScriptLock();
+    lock.waitLock(15000);
+    try {
+      const state = readDriveState();
+      const todayIso = fmtISO(new Date());
+
+      if (data.indexOf('hab:') === 0) {
+        const habitId = data.slice(4);
         state.habitLogs = state.habitLogs || {};
         const cur = state.habitLogs[todayIso] || [];
         const idx = cur.indexOf(habitId);
@@ -937,21 +1412,143 @@ function handleTelegramUpdate(upd, cfg) {
           message_id: cb.message.message_id,
           reply_markup: buildHabitsKeyboard(state, todayIso),
         });
-        tgApi(token, 'answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: 'Сохранено в Штаб дня',
-        });
-      } finally {
-        lock.releaseLock();
+        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Сохранено' });
+        return;
       }
+
+      // Быстрые кнопки под добавленной записью: del / inb / mvt
+      const parts = data.split(':');
+      if (parts.length === 3 && (parts[0] === 'del' || parts[0] === 'inb' || parts[0] === 'mvt')) {
+        const act = parts[0];
+        const kind = parts[1];
+        const itemId = parts[2];
+
+        if (act === 'del' || act === 'inb') {
+          let titleRemoved = '';
+          let tagRemoved = 'Учёба';
+          let icUid = null;
+
+          if (kind === 'ev') {
+            state.customEvents = (state.customEvents || []).filter(function (e) {
+              if (e.id === itemId) {
+                titleRemoved = e.title;
+                icUid = e.icloudUid || e.id;
+                return false;
+              }
+              return true;
+            });
+          } else if (kind === 'tk') {
+            state.tasks = (state.tasks || []).filter(function (t) {
+              if (t.id === itemId) {
+                titleRemoved = t.title;
+                tagRemoved = t.tag || 'Учёба';
+                icUid = t.icloudUid || t.id;
+                return false;
+              }
+              return true;
+            });
+          } else if (kind === 'dl') {
+            state.deadlines = (state.deadlines || []).filter(function (d) {
+              if (d.id === itemId) {
+                titleRemoved = d.title;
+                return false;
+              }
+              return true;
+            });
+          }
+
+          if (icUid) icloudDeleteEvent(cfg, icUid);
+
+          if (act === 'inb' && titleRemoved) {
+            state.inbox = [
+              { id: uid('inb'), text: titleRemoved, tag: tagRemoved, createdAt: new Date().toISOString(), source: 'shortcut' },
+            ].concat(state.inbox || []);
+          }
+
+          state.revision = (state.revision || 1) + 1;
+          state.updatedAt = new Date().toISOString();
+          writeDriveState(state);
+
+          tgApi(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            text:
+              act === 'del'
+                ? '🗑 Удалено из Штаба дня и iCloud: «' + (titleRemoved || 'запись') + '»'
+                : '↩️ Перенесено во Входящие (и убрано из iCloud): «' + (titleRemoved || 'запись') + '»',
+          });
+          tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Готово' });
+          return;
+        }
+
+        if (act === 'mvt') {
+          const tomorrowIso = fmtISO(addDaysDate(new Date(), 1));
+          const lessons = getCombinedIcsLessons(state, false).lessons;
+          let movedLabel = '';
+          if (kind === 'ev') {
+            (state.customEvents || []).forEach(function (e) {
+              if (e.id === itemId) {
+                e.date = tomorrowIso;
+                if (e.icloudUid) {
+                  icloudPutEvent(cfg, {
+                    uid: e.icloudUid,
+                    title: e.title,
+                    date: e.date,
+                    startTime: e.startTime,
+                    endTime: e.endTime,
+                    location: e.location || '',
+                    description: 'Событие · Штаб дня',
+                  });
+                }
+                movedLabel = e.title + ' → ' + e.date + ' ' + e.startTime + '–' + e.endTime;
+              }
+            });
+          } else if (kind === 'tk') {
+            (state.tasks || []).forEach(function (t) {
+              if (t.id === itemId) {
+                const dur = Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0));
+                const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
+                t.date = tomorrowIso;
+                if (slot) {
+                  t.startTime = slot.startTime;
+                  t.endTime = slot.endTime;
+                }
+                if (t.icloudUid && t.startTime && t.endTime) {
+                  icloudPutEvent(cfg, {
+                    uid: t.icloudUid,
+                    title: '▫️ ' + t.title,
+                    date: t.date,
+                    startTime: t.startTime,
+                    endTime: t.endTime,
+                    description: 'Слот задачи · Штаб дня',
+                  });
+                }
+                movedLabel = t.title + ' → ' + t.date + ' ' + t.startTime + '–' + t.endTime;
+              }
+            });
+          }
+          state.revision = (state.revision || 1) + 1;
+          state.updatedAt = new Date().toISOString();
+          writeDriveState(state);
+          tgApi(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            text: '📅 Перенесено на завтра (и обновлено в iCloud):\n' + movedLabel,
+          });
+          tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Перенесено на завтра' });
+          return;
+        }
+      }
+    } finally {
+      lock.releaseLock();
     }
     return;
   }
 
   const msg = upd.message;
-  if (!msg || !msg.text) return;
+  if (!msg) return;
   const chatId = String(msg.chat.id);
-  const text = String(msg.text).trim();
+  const text = msg.text ? String(msg.text).trim() : '';
 
   if (text === '/id') {
     tgSend(token, chatId, 'Ваш `chat_id`: `' + chatId + '`', null);
@@ -969,9 +1566,18 @@ function handleTelegramUpdate(upd, cfg) {
 
   if (text === '/start' || text === '/today') {
     const state = readDriveState();
-    const lessons = getCombinedIcsLessons(state, false).lessons.filter(function (l) {
-      return l.date === todayIso;
-    });
+    const cal = getCombinedIcsLessons(state, false)
+      .lessons.filter(function (l) {
+        return l.date === todayIso;
+      })
+      .concat(
+        (state.customEvents || []).filter(function (c) {
+          return c.date === todayIso;
+        })
+      )
+      .sort(function (a, b) {
+        return String(a.startTime || '99:99').localeCompare(String(b.startTime || '99:99'));
+      });
     const tasks = (state.tasks || [])
       .filter(function (t) {
         return t.date === todayIso;
@@ -980,15 +1586,15 @@ function handleTelegramUpdate(upd, cfg) {
         return String(a.startTime || '99:99').localeCompare(String(b.startTime || '99:99'));
       });
     const lines = ['📋 *Штаб дня — ' + todayIso + '*'];
-    if (lessons.length) {
+    if (cal.length) {
       lines.push('\n*По календарю:*');
-      lessons.forEach(function (l) {
-        lines.push('• `' + l.startTime + '–' + l.endTime + '` ' + l.title);
+      cal.forEach(function (l) {
+        lines.push('📅 `' + l.startTime + '–' + l.endTime + '` ' + l.title);
       });
     }
     lines.push('\n*Слоты задач:*');
     if (!tasks.length) {
-      lines.push('На сегодня слотов пока нет.');
+      lines.push('На сегодня гибких слотов нет.');
     } else {
       tasks.forEach(function (t) {
         lines.push(
@@ -998,7 +1604,7 @@ function handleTelegramUpdate(upd, cfg) {
         );
       });
     }
-    lines.push('\nВходящих не разобрано: *' + (state.inbox || []).length + '* _(команда /plan разберёт их сразу)_');
+    lines.push('\n_Пиши текстом или отправляй голосовое — я сразу разложу и добавлю в iCloud Календарь._');
     tgSend(token, chatId, lines.join('\n'), null);
     return;
   }
@@ -1018,10 +1624,10 @@ function handleTelegramUpdate(upd, cfg) {
     const state = readDriveState();
     const inb = state.inbox || [];
     if (!inb.length) {
-      tgSend(token, chatId, 'Входящие чисты ✨', null);
+      tgSend(token, chatId, 'Входящие чисты ✨\n_(Чтобы сохранить идею без слота, начни сообщение с `? `)_', null);
       return;
     }
-    const lines = ['📥 *Входящие (' + inb.length + '):*\n_(Нажми /plan, чтобы разложить их по слотам прямо сейчас)_'];
+    const lines = ['📥 *Входящие (' + inb.length + '):*'];
     inb.slice(0, 15).forEach(function (i) {
       lines.push('• ' + i.text);
     });
@@ -1029,77 +1635,99 @@ function handleTelegramUpdate(upd, cfg) {
     return;
   }
 
-  const lock = LockService.getScriptLock();
-  lock.waitLock(10000);
-  try {
-    const state = readDriveState();
-    const now = new Date();
-    const directToday = text.indexOf('! ') === 0 || text.indexOf('/addtoday ') === 0;
-    const cleanInput = directToday ? text.replace(/^(! |\/addtoday )/, '').trim() : text;
-    if (!cleanInput) return;
+  // --- ГОЛОСОВОЕ ИЛИ ОБЫЧНОЕ ТЕКСТОВОЕ СООБЩЕНИЕ -> МГНОВЕННЫЙ ИИ-РАЗБОР + ICLOUD ---
+  let audioB64 = null;
+  let audioMime = null;
+  let inputText = text;
 
-    if (directToday) {
-      const parsed = parseRussianItem(cleanInput, now.toISOString(), now);
-      const lessons = getCombinedIcsLessons(state, false).lessons;
-      const targetDay = parsed.date || todayIso;
-      const slot =
-        parsed.startTime && parsed.endTime
-          ? { startTime: parsed.startTime, endTime: parsed.endTime }
-          : findFreeSlotCloud(state, lessons, targetDay, 60) || { startTime: '18:00', endTime: '19:00' };
+  if (msg.voice && msg.voice.file_id) {
+    tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' });
+    audioB64 = downloadTelegramFileBase64(token, msg.voice.file_id);
+    audioMime = msg.voice.mime_type || 'audio/ogg';
+    if (!audioB64) {
+      tgSend(token, chatId, '⚠️ Не удалось скачать голосовое сообщение. Попробуй ещё раз.', null);
+      return;
+    }
+  } else if (!inputText) {
+    return;
+  }
 
-      const task = {
-        id: uid('tsk-tg'),
-        title: parsed.title,
-        tag: parsed.tag,
-        date: targetDay,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-        done: false,
-        subtasks: [],
-        createdAt: now.toISOString(),
-      };
-      state.tasks = (state.tasks || []).concat([task]);
-      state.revision = (state.revision || 1) + 1;
-      state.updatedAt = now.toISOString();
-      writeDriveState(state);
-      tgSend(
-        token,
-        chatId,
-        '📌 Поставлено в слот `' +
-          targetDay +
-          ' ' +
-          slot.startTime +
-          '–' +
-          slot.endTime +
-          '` [' +
-          parsed.tag +
-          ']:\n' +
-          parsed.title,
-        null
-      );
-    } else {
+  // Явная парковка идеи без планирования через префикс "? "
+  if (!audioB64 && inputText.indexOf('? ') === 0) {
+    const lockInb = LockService.getScriptLock();
+    lockInb.waitLock(15000);
+    try {
+      const st = readDriveState();
+      const cleanIdea = inputText.slice(2).trim();
       const item = {
         id: uid('inb-tg'),
-        text: cleanInput,
-        tag: detectTag(cleanInput),
-        createdAt: now.toISOString(),
+        text: cleanIdea,
+        tag: detectTag(cleanIdea),
+        createdAt: new Date().toISOString(),
         source: 'shortcut',
       };
-      state.inbox = [item].concat(state.inbox || []);
-      state.revision = (state.revision || 1) + 1;
-      state.updatedAt = now.toISOString();
-      writeDriveState(state);
-      tgSend(
-        token,
-        chatId,
-        '📥 Во *Входящие* [' +
-          item.tag +
-          ']:\n' +
-          cleanInput +
-          '\n_(Разложится в 06:00 автоматически или сразу по команде /plan)_',
-        null
-      );
+      st.inbox = [item].concat(st.inbox || []);
+      st.revision = (st.revision || 1) + 1;
+      st.updatedAt = new Date().toISOString();
+      writeDriveState(st);
+      tgSend(token, chatId, '💭 Сохранено во *Входящие* (без слота):\n' + cleanIdea, null);
+    } finally {
+      lockInb.releaseLock();
     }
+    return;
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const state = readDriveState();
+    const res = processIncomingInstant(
+      state,
+      cfg,
+      inputText,
+      audioB64,
+      audioMime,
+      audioB64 ? 'Telegram-голос' : 'Telegram'
+    );
+
+    if (!res.placed || !res.placed.length) {
+      tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
+      return;
+    }
+
+    const replyLines = [];
+    if (audioB64 && res.transcript) {
+      replyLines.push('🎙 _«' + res.transcript + '»_\n');
+    }
+
+    res.placed.forEach(function (p) {
+      const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
+      if (p.kind === 'event') {
+        replyLines.push(
+          '📅 *В календарь* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
+            p.title
+        );
+        if (p.shifted && p.shifted.length) {
+          replyLines.push('_Сдвинуто:_ ' + p.shifted.join(', '));
+        }
+      } else if (p.kind === 'task') {
+        replyLines.push(
+          '📌 *Слот задачи* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
+            p.title
+        );
+      } else if (p.kind === 'deadline') {
+        replyLines.push(
+          '🎯 *Дедлайн* (`до ' + p.dueDate + '` · ' + p.size + ')\n' +
+            p.title +
+            (p.subtasksCount ? '\n_Разбито на ' + p.subtasksCount + ' шага_' : '')
+        );
+      } else {
+        replyLines.push('📥 *Во входящие:* ' + p.title);
+      }
+    });
+
+    const kb = res.placed.length === 1 ? buildItemQuickActionsKeyboard(res.placed[0]) : null;
+    tgSend(token, chatId, replyLines.join('\n\n'), kb);
   } finally {
     lock.releaseLock();
   }
@@ -1116,15 +1744,26 @@ function checkUpcomingSlotsTrigger() {
   const state = readDriveState();
   const props = PropertiesService.getScriptProperties();
 
+  const itemsToCheck = [];
   (state.tasks || []).forEach(function (t) {
-    if (t.date !== todayIso || t.done || !t.startTime) return;
-    const sp = String(t.startTime).split(':');
+    if (t.date === todayIso && !t.done && t.startTime) {
+      itemsToCheck.push({ id: t.id, title: t.title, startTime: t.startTime, endTime: t.endTime, label: t.tag || 'Задача' });
+    }
+  });
+  (state.customEvents || []).forEach(function (e) {
+    if (e.date === todayIso && e.startTime) {
+      itemsToCheck.push({ id: e.id, title: e.title, startTime: e.startTime, endTime: e.endTime, label: 'Календарь' });
+    }
+  });
+
+  itemsToCheck.forEach(function (item) {
+    const sp = String(item.startTime).split(':');
     if (sp.length < 2) return;
     const startMins = Number(sp[0]) * 60 + Number(sp[1]);
     const diff = startMins - nowMins;
 
     if (diff >= 10 && diff <= 18) {
-      const sentKey = 'rem_' + todayIso + '_' + t.id + '_' + t.startTime;
+      const sentKey = 'rem_' + todayIso + '_' + item.id + '_' + item.startTime;
       if (!props.getProperty(sentKey)) {
         props.setProperty(sentKey, '1');
         tgSend(
@@ -1133,12 +1772,12 @@ function checkUpcomingSlotsTrigger() {
           '⏰ *Через ' +
             diff +
             ' мин (' +
-            t.startTime +
-            (t.endTime ? '–' + t.endTime : '') +
+            item.startTime +
+            (item.endTime ? '–' + item.endTime : '') +
             ')*\n' +
-            t.title +
+            item.title +
             ' · _' +
-            (t.tag || 'Учёба') +
+            item.label +
             '_',
           null
         );
@@ -1159,7 +1798,7 @@ function eveningHabitsReminderTrigger() {
   const header =
     '🌙 *Вечерний чек-ин (21:30)*\n' +
     (openTasks.length
-      ? 'Открытых слотов на сегодня: *' +
+      ? 'Открытых гибких слотов на сегодня: *' +
         openTasks.length +
         '* (в 22:00 невыполненные перенесутся на завтра).\n\n'
       : 'Все слоты на сегодня закрыты! 👏\n\n') +

@@ -187,6 +187,32 @@ export interface RemoteSyncResponse {
   inbox?: HQState['inbox'];
   lessons?: LessonBlock[];
   lessonsUpdatedAt?: string;
+  mode?: 'instant' | 'inbox';
+}
+
+/**
+ * Sends raw Russian text to cloud Gemini Flash for instant classification
+ * (event -> Calendar + iCloud, task -> free slot + iCloud, deadline -> Deadlines).
+ */
+export async function smartAddCloudItem(
+  settings: CloudSettings,
+  text: string,
+  forceInbox = false
+): Promise<RemoteSyncResponse> {
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'smart.add',
+      key: settings.secretKey.trim(),
+      text,
+      forceInbox,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as RemoteSyncResponse;
 }
 
 /**

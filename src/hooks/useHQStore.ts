@@ -34,6 +34,7 @@ import {
   saveCloudSettings,
   saveLocalState,
   setLocalDirty,
+  smartAddCloudItem,
 } from '../lib/storage';
 
 function uid(prefix: string): string {
@@ -239,29 +240,84 @@ export function useHQStore() {
 
   // --- Task & Schedule Actions ---
   const addQuickItem = useCallback(
-    (text: string, toToday: boolean, tag: TaskTag = 'Учёба') => {
+    (text: string, autoPlace: boolean, tag: TaskTag = 'Учёба') => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const now = new Date().toISOString();
       const today = todayISO();
 
+      if (!autoPlace) {
+        mutate((prev) => ({
+          ...prev,
+          inbox: [
+            { id: uid('inb'), text: trimmed, tag, createdAt: now, source: 'pwa' },
+            ...prev.inbox,
+          ],
+        }));
+        return;
+      }
+
+      const cfg = settingsRef.current;
+      if (cfg.endpointUrl && cfg.secretKey && navigator.onLine) {
+        setSyncStatus('syncing');
+        setSyncError(null);
+        void smartAddCloudItem(cfg, trimmed, false)
+          .then((resp) => {
+            if (!resp.ok || !resp.state) {
+              throw new Error(resp.error || 'Не удалось разобрать');
+            }
+            const remote = normalizeState(resp.state);
+            setState(remote);
+            saveLocalState(remote);
+            setLocalDirty(false);
+            setSyncStatus('synced');
+            setLastSyncedAt(new Date().toISOString());
+          })
+          .catch(() => {
+            // Offline/network fallback: place locally using Russian NLP parser
+            mutate((prev) => {
+              const parsed = parseNaturalRussianTask(trimmed, now, tag);
+              const targetDate = parsed.date || today;
+              const allCal = getUnifiedCalendarEvents(prev);
+              const slot =
+                parsed.startTime && parsed.endTime
+                  ? { startTime: parsed.startTime, endTime: parsed.endTime }
+                  : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
+              return {
+                ...prev,
+                tasks: [
+                  ...prev.tasks,
+                  {
+                    id: uid('tsk'),
+                    title: parsed.title,
+                    tag: parsed.tag,
+                    date: targetDate,
+                    startTime: slot.startTime,
+                    endTime: slot.endTime,
+                    done: false,
+                    subtasks: [],
+                    createdAt: now,
+                  },
+                ],
+              };
+            });
+          });
+        return;
+      }
+
       mutate((prev) => {
-        if (!toToday) {
-          return {
-            ...prev,
-            inbox: [
-              { id: uid('inb'), text: trimmed, tag, createdAt: now, source: 'pwa' },
-              ...prev.inbox,
-            ],
-          };
-        }
+        const parsed = parseNaturalRussianTask(trimmed, now, tag);
+        const targetDate = parsed.date || today;
         const allCal = getUnifiedCalendarEvents(prev);
-        const slot = findSmartSlotForDay(today, allCal, prev.tasks, 60);
+        const slot =
+          parsed.startTime && parsed.endTime
+            ? { startTime: parsed.startTime, endTime: parsed.endTime }
+            : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
         const newTask: ScheduledTask = {
           id: uid('tsk'),
-          title: trimmed,
-          tag,
-          date: today,
+          title: parsed.title,
+          tag: parsed.tag,
+          date: targetDate,
           startTime: slot.startTime,
           endTime: slot.endTime,
           done: false,
