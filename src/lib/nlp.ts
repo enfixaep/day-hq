@@ -3,13 +3,20 @@ import { addDaysISO, minutesToTime, todayISO } from './dates';
 
 export function detectRussianTag(text: string, fallback: TaskTag = 'Учёба'): TaskTag {
   const low = text.toLowerCase();
-  if (/#зал\b/.test(low) || /трениров|спорт|бег/.test(low)) return 'Зал';
-  if (/#личное\b/.test(low) || /стриж|подстрич|врач|стоматолог|встреч|друз|кино/.test(low)) {
+  if (/(?:^|\s)#зал(?=$|\s)/i.test(low) || /трениров|спорт|бег/.test(low)) return 'Зал';
+  if (
+    /(?:^|\s)#личное(?=$|\s)/i.test(low) ||
+    /стриж|подстрич|врач|стоматолог|встреч|друз|кино/.test(low)
+  ) {
     return 'Личное';
   }
-  if (/#быт\b/.test(low) || /купить|магазин|уборк|аптек/.test(low)) return 'Быт';
+  if (/(?:^|\s)#быт(?=$|\s)/i.test(low) || /купить|магазин|уборк|аптек/.test(low)) return 'Быт';
   return fallback;
 }
+
+// Note: JS \b only works on ASCII [a-zA-Z0-9_], NEVER on Cyrillic! Always use (?:^|[\s,;(]) and (?=$|[\s,;.!?)])
+const B_START = '(?:^|[\\s,;(])';
+const B_END = '(?=$|[\\s,;.!?)])';
 
 export function parseNaturalRussianTask(
   rawText: string,
@@ -26,6 +33,10 @@ export function parseNaturalRussianTask(
   const low = text.toLowerCase();
   const today = todayISO();
 
+  const reTomorrow = new RegExp(`${B_START}завтра${B_END}`, 'i');
+  const reDayAfter = new RegExp(`${B_START}послезавтра${B_END}`, 'i');
+  const reToday = new RegExp(`${B_START}сегодня${B_END}`, 'i');
+
   let refIso = today;
   if (createdAtIso) {
     const cDt = new Date(createdAtIso);
@@ -34,24 +45,24 @@ export function parseNaturalRussianTask(
       const m = String(cDt.getMonth() + 1).padStart(2, '0');
       const d = String(cDt.getDate()).padStart(2, '0');
       refIso = `${y}-${m}-${d}`;
-      if (cDt.getHours() < 5 && /\bзавтра\b/i.test(low)) {
+      if (cDt.getHours() < 5 && reTomorrow.test(low)) {
         refIso = addDaysISO(refIso, -1);
       }
     }
   }
 
   let date: string | undefined;
-  if (/\bпослезавтра\b/i.test(low)) date = addDaysISO(refIso, 2);
-  else if (/\bзавтра\b/i.test(low)) date = addDaysISO(refIso, 1);
-  else if (/\bсегодня\b/i.test(low)) date = refIso;
+  if (reDayAfter.test(low)) date = addDaysISO(refIso, 2);
+  else if (reTomorrow.test(low)) date = addDaysISO(refIso, 1);
+  else if (reToday.test(low)) date = refIso;
 
   let startTime: string | undefined;
   let endTime: string | undefined;
 
   const rangeMatch = low.match(
-    /(?:с\s*)?(\d{1,2})(?:[:.\s](\d{2}))?\s*(?:до|[-–—])\s*(\d{1,2})(?:[:.\s](\d{2}))?\b/
+    /(?:(?:^|\s)с\s+)?(\d{1,2})(?:[:.\s](\d{2}))?\s*(?:до|[-–—])\s*(\d{1,2})(?:[:.\s](\d{2}))?(?=$|[\s,;.!?)])/
   );
-  if (rangeMatch && (low.includes('с ') || low.includes(':'))) {
+  if (rangeMatch && (/(?:^|\s)с\s+\d/.test(low) || low.includes(':'))) {
     const h1 = Number(rangeMatch[1]);
     const m1 = rangeMatch[2] ? Number(rangeMatch[2]) : 0;
     const h2 = Number(rangeMatch[3]);
@@ -63,7 +74,9 @@ export function parseNaturalRussianTask(
   }
 
   if (!startTime) {
-    const atMatch = low.match(/\bв\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас[ао]?в)?)?\b/);
+    const atMatch = low.match(
+      /(?:^|[\s,;(])в\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/i
+    );
     if (atMatch) {
       const hh = Number(atMatch[1]);
       const mm = atMatch[2] ? Number(atMatch[2]) : 0;
@@ -75,8 +88,12 @@ export function parseNaturalRussianTask(
   }
 
   let cleanTitle = text
-    .replace(/#(учёба|учеба|зал|быт|личное)\b/gi, '')
-    .replace(/\s+\b(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}(?:[:.\s]\d{2})?\b/gi, '')
+    .replace(/(?:^|\s)#(?:учёба|учеба|зал|быт|личное)(?=$|\s)/gi, ' ')
+    .replace(
+      /(?:^|\s)(?:сегодня|завтра|послезавтра)\s+в\s+\d{1,2}(?:[:.\s]\d{2})?(?=$|[\s,;.!?)])/gi,
+      ' '
+    )
+    .replace(/(?:^|\s)в\s+\d{1,2}(?:[:.\s]\d{2})(?=$|[\s,;.!?)])/gi, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (!cleanTitle) cleanTitle = text;

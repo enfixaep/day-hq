@@ -6,6 +6,7 @@ import {
   findSmartSlotForDay,
   getUnifiedCalendarEvents,
 } from '../dates';
+import { parseNaturalRussianTask } from '../nlp';
 
 describe('RFC 5545 iCloud .ics parser', () => {
   it('expands weekly RRULE classes and respects EXDATE cancellations', () => {
@@ -111,5 +112,17 @@ describe('Smart free-window slot scheduler', () => {
     const windows = computeFreeWindowsForDay('2026-12-26', unified, [], 60);
     // Between 10:30 (+20m -> 10:50 -> 11:00) and 14:00 (-20m -> 13:40 -> 13:30) => 11:00..13:30 free window!
     expect(windows.some((w) => w.startTime === '11:00' && w.endTime === '13:30')).toBe(true);
+  });
+
+  it('parses Cyrillic natural-language time and late-night tomorrow accurately without JS \\b bug', () => {
+    const res = parseNaturalRussianTask(
+      'подстричься у арины завтра в 16 00',
+      '2026-12-25T01:57:26+05:00'
+    );
+    expect(res.tag).toBe('Личное');
+    expect(res.date).toBe('2026-12-25');
+    expect(res.startTime).toBe('16:00');
+    expect(res.endTime).toBe('17:00');
+    expect(res.title).toBe('Подстричься у арины');
   });
 });
