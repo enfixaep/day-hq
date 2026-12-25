@@ -54,6 +54,7 @@ interface DeadlinesViewProps {
     subtasksText?: string;
   }) => void;
   onToggleSubtask: (deadlineId: string, subtaskId: string) => void;
+  onScheduleSubtask: (deadlineId: string, subtaskId: string) => void;
   onToggleDone: (deadlineId: string) => void;
   onDelete: (deadlineId: string) => void;
 }
@@ -64,6 +65,7 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
   deadlines,
   onAddDeadline,
   onToggleSubtask,
+  onScheduleSubtask,
   onToggleDone,
   onDelete,
 }) => {
@@ -300,31 +302,44 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                         </p>
                       ) : (
                         dl.subtasks.map((st) => (
-                          <button
+                          <div
                             key={st.id}
-                            type="button"
-                            onClick={() => onToggleSubtask(dl.id, st.id)}
-                            className="w-full flex items-center gap-2.5 py-1.5 px-2 rounded-xl hover:bg-[var(--bg-subtle)]/60 text-left"
+                            className="w-full flex items-center justify-between gap-2 py-1 px-1.5 rounded-xl hover:bg-[var(--bg-subtle)]/60"
                           >
-                            <span
-                              className={`h-4.5 w-4.5 rounded-md border flex items-center justify-center shrink-0 ${
-                                st.done
-                                  ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                                  : 'border-[var(--border-strong)]'
-                              }`}
+                            <button
+                              type="button"
+                              onClick={() => onToggleSubtask(dl.id, st.id)}
+                              className="flex-1 min-w-0 flex items-center gap-2.5 py-0.5 text-left"
                             >
-                              {st.done && <Check className="w-3 h-3 stroke-[2.5]" />}
-                            </span>
-                            <span
-                              className={`text-[13.5px] ${
-                                st.done
-                                  ? 'line-through text-[var(--text-tertiary)]'
-                                  : 'text-[var(--text)]'
-                              }`}
-                            >
-                              {st.title}
-                            </span>
-                          </button>
+                              <span
+                                className={`h-4.5 w-4.5 rounded-md border flex items-center justify-center shrink-0 ${
+                                  st.done
+                                    ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                                    : 'border-[var(--border-strong)]'
+                                }`}
+                              >
+                                {st.done && <Check className="w-3 h-3 stroke-[2.5]" />}
+                              </span>
+                              <span
+                                className={`text-[13.5px] ${
+                                  st.done
+                                    ? 'line-through text-[var(--text-tertiary)]'
+                                    : 'text-[var(--text)]'
+                                }`}
+                              >
+                                {st.title}
+                              </span>
+                            </button>
+                            {!st.done && !dl.done && (
+                              <button
+                                type="button"
+                                onClick={() => onScheduleSubtask(dl.id, st.id)}
+                                className="h-7 px-2 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11.5px] font-medium shrink-0 active:scale-95"
+                              >
+                                + В слот
+                              </button>
+                            )}
+                          </div>
                         ))
                       )}
                       <div className="pt-1 flex justify-end">

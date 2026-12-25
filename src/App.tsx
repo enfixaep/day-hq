@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { CalendarDays, CalendarRange, CheckCircle2, Inbox, RefreshCw, Settings } from 'lucide-react';
-import { ScheduledTask } from './types';
+import { LessonBlock, ScheduledTask } from './types';
 import { formatRussianHeaderDate, todayISO } from './lib/dates';
 import { useHQStore } from './hooks/useHQStore';
 import { TodayView } from './components/TodayView';
@@ -8,6 +8,7 @@ import { ScheduleView } from './components/ScheduleView';
 import { DeadlinesView } from './components/DeadlinesView';
 import { InboxSyncView } from './components/InboxSyncView';
 import { TaskSheet } from './components/TaskSheet';
+import { EventSheet } from './components/EventSheet';
 import { SettingsSheet } from './components/SettingsSheet';
 
 type ActiveTab = 'today' | 'schedule' | 'deadlines' | 'inbox';
@@ -16,6 +17,7 @@ export const App: React.FC = () => {
   const store = useHQStore();
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const today = todayISO();
@@ -23,6 +25,8 @@ export const App: React.FC = () => {
 
   const activeTask: ScheduledTask | null =
     store.state.tasks.find((t) => t.id === selectedTaskId) || null;
+  const activeEvent: LessonBlock | null =
+    (store.state.customEvents || []).find((e) => e.id === selectedEventId) || null;
 
   const hasCloudConfig = Boolean(store.settings.endpointUrl && store.settings.secretKey);
 
@@ -100,6 +104,7 @@ export const App: React.FC = () => {
             onToggleTask={store.toggleTask}
             onDeferTask={store.deferTask}
             onSelectTask={(t) => setSelectedTaskId(t.id)}
+            onSelectEvent={(ev) => setSelectedEventId(ev.id)}
             onToggleHabit={store.toggleHabitToday}
             onOpenHabitSettings={() => setSettingsOpen(true)}
             onOpenScheduleTab={() => setActiveTab('schedule')}
@@ -111,6 +116,7 @@ export const App: React.FC = () => {
             calendarEvents={store.calendarEvents}
             tasks={store.state.tasks}
             onSelectTask={(t) => setSelectedTaskId(t.id)}
+            onSelectEvent={(ev) => setSelectedEventId(ev.id)}
             onToggleTask={store.toggleTask}
             onAddTaskAtSlot={store.addTaskAtSlot}
             onAddCustomEvent={store.addCustomScheduleEvent}
@@ -125,6 +131,7 @@ export const App: React.FC = () => {
             deadlines={store.state.deadlines}
             onAddDeadline={store.addDeadline}
             onToggleSubtask={store.toggleDeadlineSubtask}
+            onScheduleSubtask={store.scheduleDeadlineSubtask}
             onToggleDone={store.toggleDeadlineDone}
             onDelete={store.deleteDeadline}
           />
@@ -204,6 +211,34 @@ export const App: React.FC = () => {
         </div>
       </nav>
 
+      {/* Floating Undo / Info Toast */}
+      {store.toast && (
+        <div className="fixed bottom-20 inset-x-0 z-50 px-4 pointer-events-none flex justify-center">
+          <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] px-4 py-2.5 shadow-lg flex items-center justify-between gap-3 text-[13px]">
+            <span className="truncate">{store.toast.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {store.toast.canUndo && (
+                <button
+                  type="button"
+                  onClick={store.undoLast}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)]/18 font-semibold text-[12.5px] active:scale-95"
+                >
+                  Отменить
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={store.dismissToast}
+                aria-label="Закрыть"
+                className="opacity-70 hover:opacity-100 text-[12px] px-1"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Sheets */}
       <TaskSheet
         task={activeTask}
@@ -213,6 +248,13 @@ export const App: React.FC = () => {
         onDefer={store.deferTask}
         onDelete={store.deleteTask}
         onFocusCompleted={store.completeFocusSession}
+      />
+
+      <EventSheet
+        event={activeEvent}
+        onClose={() => setSelectedEventId(null)}
+        onUpdate={store.updateCustomScheduleEvent}
+        onDelete={store.deleteCustomScheduleEvent}
       />
 
       <SettingsSheet

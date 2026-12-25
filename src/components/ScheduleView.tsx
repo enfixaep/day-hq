@@ -44,6 +44,7 @@ interface ScheduleViewProps {
   calendarEvents: LessonBlock[];
   tasks: ScheduledTask[];
   onSelectTask: (task: ScheduledTask) => void;
+  onSelectEvent: (event: LessonBlock) => void;
   onToggleTask: (taskId: string) => void;
   onAddTaskAtSlot: (payload: {
     title: string;
@@ -71,6 +72,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   calendarEvents,
   tasks,
   onSelectTask,
+  onSelectEvent,
   onToggleTask,
   onAddTaskAtSlot,
   onAddCustomEvent,
@@ -341,7 +343,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       {event.startTime}–{event.endTime}
                     </div>
                     <div className="h-8 w-[3px] rounded-full bg-[var(--accent)] shrink-0" />
-                    <div className="flex-1 min-w-0">
+                    <div
+                      onClick={() => {
+                        if (event.source === 'manual') onSelectEvent(event);
+                      }}
+                      className={`flex-1 min-w-0 ${event.source === 'manual' ? 'cursor-pointer' : ''}`}
+                    >
                       <div className="flex items-center gap-1.5 mb-0.5">
                         <span
                           className={`px-1.5 py-0.2 rounded text-[10.5px] font-medium ${badge.cls}`}

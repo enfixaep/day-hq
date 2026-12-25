@@ -36,6 +36,7 @@ export interface ScheduledTask {
   subtasks: Subtask[];
   deadlineId?: string;
   gcalEventId?: string;
+  icloudUid?: string;
   createdAt: string;
 }
 
@@ -79,6 +80,7 @@ export interface LessonBlock {
   endTime: string;
   source?: CalendarSource;
   gcalEventId?: string;
+  icloudUid?: string;
 }
 
 export interface AgentLogEntry {

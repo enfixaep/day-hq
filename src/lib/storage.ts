@@ -216,6 +216,60 @@ export async function smartAddCloudItem(
 }
 
 /**
+ * Background fire-and-forget sync of a single event/task directly into iCloud CalDAV.
+ */
+export async function syncEventToICloud(
+  settings: CloudSettings,
+  event: {
+    icloudUid: string;
+    title: string;
+    date: string;
+    startTime: string;
+    endTime: string;
+    location?: string;
+    description?: string;
+  }
+): Promise<void> {
+  if (!settings.endpointUrl || !settings.secretKey || !navigator.onLine) return;
+  try {
+    await fetch(settings.endpointUrl.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'icloud.syncEvent',
+        key: settings.secretKey.trim(),
+        event,
+      }),
+    });
+  } catch {
+    // non-blocking background iCloud sync
+  }
+}
+
+/**
+ * Background delete of an event/task from iCloud CalDAV.
+ */
+export async function deleteEventFromICloud(
+  settings: CloudSettings,
+  icloudUid: string
+): Promise<void> {
+  if (!settings.endpointUrl || !settings.secretKey || !navigator.onLine || !icloudUid) return;
+  try {
+    await fetch(settings.endpointUrl.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'icloud.deleteEvent',
+        key: settings.secretKey.trim(),
+        icloudUid,
+      }),
+    });
+  } catch {
+    // non-blocking background iCloud delete
+  }
+}
+
+/**
  * Fetches latest cloud state + server-parsed iCloud .ics schedule from Google Apps Script.
  */
 export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {

@@ -6,11 +6,13 @@ import {
   ChevronRight,
   Lock,
   MapPin,
+  Pencil,
   Plus,
   SlidersHorizontal,
 } from 'lucide-react';
 import { CalendarSource, HabitConfig, LessonBlock, ScheduledTask, TaskTag } from '../types';
 import { getLastNDays, timeToMinutes, todayISO } from '../lib/dates';
+import { NowBanner } from './NowBanner';
 
 const TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
 
@@ -36,6 +38,7 @@ interface TodayViewProps {
   onToggleTask: (taskId: string) => void;
   onDeferTask: (taskId: string, target: 'tomorrow' | 'inbox') => void;
   onSelectTask: (task: ScheduledTask) => void;
+  onSelectEvent: (event: LessonBlock) => void;
   onToggleHabit: (habitId: string) => void;
   onOpenHabitSettings: () => void;
   onOpenScheduleTab: () => void;
@@ -50,6 +53,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onToggleTask,
   onDeferTask,
   onSelectTask,
+  onSelectEvent,
   onToggleHabit,
   onOpenHabitSettings,
   onOpenScheduleTab,
@@ -163,6 +167,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </form>
       </section>
 
+      {/* 1.5 Live Now / Next Countdown Banner (Structured-style) */}
+      <NowBanner calendarEvents={calendarEvents} tasks={tasks} />
+
       {/* 2. Dedicated Calendar Schedule Section ("По календарю сегодня") */}
       <section>
         <div className="flex items-center justify-between mb-2 px-0.5">
@@ -197,29 +204,48 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </button>
         ) : (
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] divide-y divide-[var(--border)]">
-            {todayCalendar.map((ev) => (
-              <div key={ev.id} className="px-3.5 py-2.5 flex items-center gap-3">
-                <div className="w-[86px] shrink-0 text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
-                  {ev.startTime}–{ev.endTime}
-                </div>
-                <div className="h-6 w-[2.5px] rounded-full bg-[var(--accent)] shrink-0" />
-                <div className="flex-1 min-w-0">
-                  <div className="text-[14px] font-medium text-[var(--text)] truncate">
-                    {ev.title}
+            {todayCalendar.map((ev) => {
+              const editable = ev.source === 'manual';
+              const RowTag = editable ? 'button' : 'div';
+              return (
+                <RowTag
+                  key={ev.id}
+                  {...(editable
+                    ? {
+                        type: 'button' as const,
+                        onClick: () => onSelectEvent(ev),
+                      }
+                    : {})}
+                  className={`w-full px-3.5 py-2.5 flex items-center gap-3 text-left ${
+                    editable ? 'active:bg-[var(--bg-subtle)]/70 transition-colors' : ''
+                  }`}
+                >
+                  <div className="w-[86px] shrink-0 text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                    {ev.startTime}–{ev.endTime}
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)] mt-0.5">
-                    <span>{SOURCE_LABEL[ev.source || 'icloud']}</span>
-                    {ev.location && (
-                      <span className="flex items-center gap-0.5 truncate">
-                        <MapPin className="w-2.5 h-2.5 shrink-0" />
-                        {ev.location}
-                      </span>
-                    )}
+                  <div className="h-6 w-[2.5px] rounded-full bg-[var(--accent)] shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] font-medium text-[var(--text)] truncate">
+                      {ev.title}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                      <span>{SOURCE_LABEL[ev.source || 'icloud']}</span>
+                      {ev.location && (
+                        <span className="flex items-center gap-0.5 truncate">
+                          <MapPin className="w-2.5 h-2.5 shrink-0" />
+                          {ev.location}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <Lock className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 opacity-50" />
-              </div>
-            ))}
+                  {editable ? (
+                    <Pencil className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 opacity-70" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0 opacity-50" />
+                  )}
+                </RowTag>
+              );
+            })}
           </div>
         )}
       </section>

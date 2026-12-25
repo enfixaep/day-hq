@@ -23,6 +23,7 @@ import {
 import { parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
 import {
+  deleteEventFromICloud,
   isLocalDirty,
   loadCloudSettings,
   loadLocalStateSync,
@@ -35,6 +36,7 @@ import {
   saveLocalState,
   setLocalDirty,
   smartAddCloudItem,
+  syncEventToICloud,
 } from '../lib/storage';
 
 function uid(prefix: string): string {
@@ -49,12 +51,59 @@ export function useHQStore() {
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const pushTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const undoSnapshotRef = useRef<{
+    state: HQState;
+    restoreICloud?: {
+      icloudUid: string;
+      title: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      location?: string;
+      description?: string;
+    };
+  } | null>(null);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      undoPayload?: {
+        state: HQState;
+        restoreICloud?: {
+          icloudUid: string;
+          title: string;
+          date: string;
+          startTime: string;
+          endTime: string;
+          location?: string;
+          description?: string;
+        };
+      }
+    ) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      undoSnapshotRef.current = undoPayload ?? null;
+      setToast({ message, canUndo: Boolean(undoPayload) });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        undoSnapshotRef.current = null;
+      }, 5000);
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast(null);
+    undoSnapshotRef.current = null;
+  }, []);
 
   // Unified calendar events across iCloud .ics + Google Calendar + manual schedule blocks
   const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
@@ -343,12 +392,13 @@ export function useHQStore() {
     }) => {
       const trimmed = payload.title.trim();
       if (!trimmed) return;
+      const taskId = uid('tsk');
       mutate((prev) => ({
         ...prev,
         tasks: [
           ...prev.tasks,
           {
-            id: uid('tsk'),
+            id: taskId,
             title: trimmed,
             tag: payload.tag,
             date: payload.date,
@@ -356,16 +406,25 @@ export function useHQStore() {
             endTime: payload.endTime,
             done: false,
             subtasks: [],
+            icloudUid: taskId,
             createdAt: new Date().toISOString(),
           },
         ],
       }));
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: taskId,
+        title: `▫️ ${trimmed}`,
+        date: payload.date,
+        startTime: payload.startTime,
+        endTime: payload.endTime,
+        description: `Слот задачи (${payload.tag}) · Штаб дня`,
+      });
     },
     [mutate]
   );
 
   /**
-   * Adds a fixed calendar/schedule event on `date` and automatically shifts any colliding flexible task slots!
+   * Adds a fixed calendar/schedule event on `date`, syncs to iCloud, and automatically shifts colliding flexible tasks.
    */
   const addCustomScheduleEvent = useCallback(
     (payload: {
@@ -377,15 +436,18 @@ export function useHQStore() {
     }) => {
       const trimmed = payload.title.trim();
       if (!trimmed) return;
+      const evId = uid('cal');
+      const shiftedToSync: ScheduledTask[] = [];
       mutate((prev) => {
         const newEv: LessonBlock = {
-          id: uid('cal'),
+          id: evId,
           title: trimmed,
           location: payload.location?.trim() || undefined,
           date: payload.date,
           startTime: payload.startTime,
           endTime: payload.endTime,
           source: 'manual',
+          icloudUid: evId,
         };
         const nextCustom = [...(prev.customEvents || []), newEv];
         const evStart = timeToMinutes(payload.startTime);
@@ -416,11 +478,13 @@ export function useHQStore() {
           const dur = Math.max(30, te - ts);
           const slot = findSmartSlotForDay(payload.date, allCal, keptTasks, dur);
           const sMins = timeToMinutes(slot.startTime) ?? 1200;
-          keptTasks.push({
+          const updatedCt: ScheduledTask = {
             ...ct,
             startTime: slot.startTime,
             endTime: minutesToTime(sMins + dur),
-          });
+          };
+          keptTasks.push(updatedCt);
+          shiftedToSync.push(updatedCt);
         }
 
         return {
@@ -429,18 +493,89 @@ export function useHQStore() {
           tasks: keptTasks,
         };
       });
+
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: evId,
+        title: trimmed,
+        date: payload.date,
+        startTime: payload.startTime,
+        endTime: payload.endTime,
+        location: payload.location?.trim() || '',
+        description: 'Событие · Штаб дня',
+      });
+      shiftedToSync.forEach((st) => {
+        if (st.startTime && st.endTime) {
+          void syncEventToICloud(settingsRef.current, {
+            icloudUid: st.icloudUid || st.id,
+            title: `▫️ ${st.title}`,
+            date: st.date,
+            startTime: st.startTime,
+            endTime: st.endTime,
+            description: `Слот задачи (${st.tag}) · Штаб дня`,
+          });
+        }
+      });
     },
     [mutate]
   );
 
+  const updateCustomScheduleEvent = useCallback(
+    (
+      eventId: string,
+      patch: Partial<Pick<LessonBlock, 'title' | 'date' | 'startTime' | 'endTime' | 'location'>>
+    ) => {
+      const existing = (stateRef.current.customEvents || []).find((e) => e.id === eventId);
+      if (!existing) return;
+      const merged: LessonBlock = {
+        ...existing,
+        ...patch,
+        title: (patch.title ?? existing.title).trim() || existing.title,
+        location: patch.location !== undefined ? patch.location.trim() || undefined : existing.location,
+        icloudUid: existing.icloudUid || existing.id,
+      };
+      mutate((prev) => ({
+        ...prev,
+        customEvents: (prev.customEvents || []).map((e) => (e.id === eventId ? merged : e)),
+      }));
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: merged.icloudUid || merged.id,
+        title: merged.title,
+        date: merged.date,
+        startTime: merged.startTime,
+        endTime: merged.endTime,
+        location: merged.location || '',
+        description: 'Событие · Штаб дня',
+      });
+      showToast('Событие обновлено и синхронизировано с iCloud');
+    },
+    [mutate, showToast]
+  );
+
   const deleteCustomScheduleEvent = useCallback(
     (eventId: string) => {
+      const prevSnap = stateRef.current;
+      const target = (prevSnap.customEvents || []).find((e) => e.id === eventId);
+      if (!target) return;
+      const icUid = target.icloudUid || target.id;
       mutate((prev) => ({
         ...prev,
         customEvents: (prev.customEvents || []).filter((e) => e.id !== eventId),
       }));
+      void deleteEventFromICloud(settingsRef.current, icUid);
+      showToast(`Удалено: «${target.title}»`, {
+        state: prevSnap,
+        restoreICloud: {
+          icloudUid: icUid,
+          title: target.title,
+          date: target.date,
+          startTime: target.startTime,
+          endTime: target.endTime,
+          location: target.location,
+          description: 'Событие · Штаб дня',
+        },
+      });
     },
-    [mutate]
+    [mutate, showToast]
   );
 
   const toggleTask = useCallback(
@@ -459,54 +594,202 @@ export function useHQStore() {
 
   const deferTask = useCallback(
     (taskId: string, target: 'tomorrow' | 'inbox') => {
+      const prevSnap = stateRef.current;
+      const existing = prevSnap.tasks.find((t) => t.id === taskId);
+      if (!existing) return;
       const tomorrow = addDaysISO(todayISO(), 1);
       const now = new Date().toISOString();
-      mutate((prev) => {
-        const task = prev.tasks.find((t) => t.id === taskId);
-        if (!task) return prev;
-        if (target === 'inbox') {
-          return {
-            ...prev,
-            tasks: prev.tasks.filter((t) => t.id !== taskId),
-            inbox: [
-              { id: uid('inb'), text: task.title, tag: task.tag, createdAt: now, source: 'pwa' },
-              ...prev.inbox,
-            ],
-          };
-        }
-        const allCal = getUnifiedCalendarEvents(prev);
-        const slot = findSmartSlotForDay(tomorrow, allCal, prev.tasks, 60);
-        return {
+      const icUid = existing.icloudUid || existing.id;
+
+      if (target === 'inbox') {
+        mutate((prev) => ({
           ...prev,
-          tasks: prev.tasks.map((t) =>
-            t.id === taskId
-              ? { ...t, date: tomorrow, startTime: slot.startTime, endTime: slot.endTime }
-              : t
-          ),
-        };
+          tasks: prev.tasks.filter((t) => t.id !== taskId),
+          inbox: [
+            { id: uid('inb'), text: existing.title, tag: existing.tag, createdAt: now, source: 'pwa' },
+            ...prev.inbox,
+          ],
+        }));
+        void deleteEventFromICloud(settingsRef.current, icUid);
+        showToast(`Во входящие: «${existing.title}»`, {
+          state: prevSnap,
+          restoreICloud:
+            existing.startTime && existing.endTime
+              ? {
+                  icloudUid: icUid,
+                  title: `▫️ ${existing.title}`,
+                  date: existing.date,
+                  startTime: existing.startTime,
+                  endTime: existing.endTime,
+                  description: `Слот задачи (${existing.tag}) · Штаб дня`,
+                }
+              : undefined,
+        });
+        return;
+      }
+
+      const allCal = getUnifiedCalendarEvents(prevSnap);
+      const slot = findSmartSlotForDay(tomorrow, allCal, prevSnap.tasks, 60);
+      mutate((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) =>
+          t.id === taskId
+            ? { ...t, date: tomorrow, startTime: slot.startTime, endTime: slot.endTime, icloudUid: icUid }
+            : t
+        ),
+      }));
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: icUid,
+        title: `▫️ ${existing.title}`,
+        date: tomorrow,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        description: `Слот задачи (${existing.tag}) · Штаб дня`,
+      });
+      showToast(`Перенесено на завтра (${slot.startTime}): «${existing.title}»`, {
+        state: prevSnap,
+        restoreICloud:
+          existing.startTime && existing.endTime
+            ? {
+                icloudUid: icUid,
+                title: `▫️ ${existing.title}`,
+                date: existing.date,
+                startTime: existing.startTime,
+                endTime: existing.endTime,
+                description: `Слот задачи (${existing.tag}) · Штаб дня`,
+              }
+            : undefined,
       });
     },
-    [mutate]
+    [mutate, showToast]
   );
 
   const updateTask = useCallback(
     (taskId: string, patch: Partial<ScheduledTask>) => {
+      const existing = stateRef.current.tasks.find((t) => t.id === taskId);
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, ...patch } : t)),
       }));
+      if (
+        existing &&
+        (patch.title !== undefined ||
+          patch.date !== undefined ||
+          patch.startTime !== undefined ||
+          patch.endTime !== undefined)
+      ) {
+        const nextTitle = patch.title ?? existing.title;
+        const nextDate = patch.date ?? existing.date;
+        const nextStart = patch.startTime ?? existing.startTime;
+        const nextEnd = patch.endTime ?? existing.endTime;
+        if (nextStart && nextEnd) {
+          void syncEventToICloud(settingsRef.current, {
+            icloudUid: existing.icloudUid || existing.id,
+            title: `▫️ ${nextTitle}`,
+            date: nextDate,
+            startTime: nextStart,
+            endTime: nextEnd,
+            description: `Слот задачи (${patch.tag ?? existing.tag}) · Штаб дня`,
+          });
+        }
+      }
     },
     [mutate]
   );
 
   const deleteTask = useCallback(
     (taskId: string) => {
+      const prevSnap = stateRef.current;
+      const target = prevSnap.tasks.find((t) => t.id === taskId);
+      if (!target) return;
+      const icUid = target.icloudUid || target.id;
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.filter((t) => t.id !== taskId),
       }));
+      void deleteEventFromICloud(settingsRef.current, icUid);
+      showToast(`Удалена задача: «${target.title}»`, {
+        state: prevSnap,
+        restoreICloud:
+          target.startTime && target.endTime
+            ? {
+                icloudUid: icUid,
+                title: `▫️ ${target.title}`,
+                date: target.date,
+                startTime: target.startTime,
+                endTime: target.endTime,
+                description: `Слот задачи (${target.tag}) · Штаб дня`,
+              }
+            : undefined,
+      });
     },
-    [mutate]
+    [mutate, showToast]
+  );
+
+  const undoLast = useCallback(() => {
+    const snap = undoSnapshotRef.current;
+    if (!snap) return;
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    undoSnapshotRef.current = null;
+    setToast(null);
+    mutate(() => snap.state);
+    if (snap.restoreICloud) {
+      void syncEventToICloud(settingsRef.current, snap.restoreICloud);
+    }
+  }, [mutate]);
+
+  const scheduleDeadlineSubtask = useCallback(
+    (deadlineId: string, subtaskId: string) => {
+      const dl = stateRef.current.deadlines.find((d) => d.id === deadlineId);
+      const sub = dl?.subtasks.find((s) => s.id === subtaskId);
+      if (!dl || !sub) return;
+
+      const today = todayISO();
+      const tomorrow = addDaysISO(today, 1);
+      const allCal = getUnifiedCalendarEvents(stateRef.current);
+      const nowMins = new Date().getHours() * 60 + new Date().getMinutes();
+
+      let targetDay = today;
+      let slot = findSmartSlotForDay(today, allCal, stateRef.current.tasks, 60);
+      const slotStartM = timeToMinutes(slot.startTime) ?? 1380;
+      if (slotStartM < nowMins + 10 || slotStartM >= 22 * 60) {
+        targetDay = tomorrow;
+        slot = findSmartSlotForDay(tomorrow, allCal, stateRef.current.tasks, 60);
+      }
+
+      const taskId = uid('tsk');
+      const taskTitle = `${sub.title} (${dl.title})`;
+      mutate((prev) => ({
+        ...prev,
+        tasks: [
+          ...prev.tasks,
+          {
+            id: taskId,
+            title: taskTitle,
+            tag: 'Учёба',
+            date: targetDay,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            done: false,
+            subtasks: [],
+            deadlineId: dl.id,
+            icloudUid: taskId,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }));
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: taskId,
+        title: `▫️ ${taskTitle}`,
+        date: targetDay,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        description: `Этап дедлайна (Учёба) · Штаб дня`,
+      });
+      const dayLabel = targetDay === today ? 'сегодня' : 'завтра';
+      showToast(`В слот (${dayLabel} ${slot.startTime}–${slot.endTime}) + iCloud`);
+    },
+    [mutate, showToast]
   );
 
   const promoteInboxToToday = useCallback(
@@ -794,15 +1077,20 @@ export function useHQStore() {
     syncStatus,
     lastSyncedAt,
     syncError,
+    toast,
+    undoLast,
+    dismissToast,
     syncNow,
     addQuickItem,
     addTaskAtSlot,
     addCustomScheduleEvent,
+    updateCustomScheduleEvent,
     deleteCustomScheduleEvent,
     toggleTask,
     deferTask,
     updateTask,
     deleteTask,
+    scheduleDeadlineSubtask,
     promoteInboxToToday,
     removeInboxItem,
     toggleHabitToday,
