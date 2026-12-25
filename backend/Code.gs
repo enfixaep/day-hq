@@ -1,28 +1,29 @@
 /**
- * РЁС‚Р°Р± РґРЅСЏ (Day HQ) вЂ” РћР±Р»Р°С‡РЅС‹Р№ РјРѕСЃС‚ Google Apps Script + Telegram-Р±РѕС‚ 24/7
- * 1. Р§РёС‚Р°РµС‚ Рё Р°С‚РѕРјР°СЂРЅРѕ РѕР±РЅРѕРІР»СЏРµС‚ hq-state.json РЅР° Google Р”РёСЃРєРµ
- * 2. РќР° СЃС‚РѕСЂРѕРЅРµ СЃРµСЂРІРµСЂР° РїР°СЂСЃРёС‚ iCloud .ics (webcal://) Р±РµР· РѕС€РёР±РѕРє CORS (РєСЌС€ 15 РјРёРЅ)
- * 3. РџСЂРёРЅРёРјР°РµС‚ РІРµР±С…СѓРєРё РёР· Apple Shortcuts (action: "inbox.add")
- * 4. Р”РІСѓСЃС‚РѕСЂРѕРЅРЅРёР№ Telegram-Р±РѕС‚ (СЂР°Р±РѕС‚Р°РµС‚ 24/7 РІ РѕР±Р»Р°РєРµ Google, РґР°Р¶Рµ РєРѕРіРґР° РџРљ РІС‹РєР»СЋС‡РµРЅ!):
- *    - Р›СЋР±РѕРµ СЃРѕРѕР±С‰РµРЅРёРµ Р±РѕС‚Сѓ -> РјРіРЅРѕРІРµРЅРЅРѕ РїР°РґР°РµС‚ РІРѕ В«Р’С…РѕРґСЏС‰РёРµВ» PWA (СЃ РїСЂРµС„РёРєСЃРѕРј "! " -> СЃСЂР°Р·Сѓ РІ СЃР»РѕС‚ РЅР° РЎРµРіРѕРґРЅСЏ)
- *    - /today Рё /habits -> РїР»Р°РЅ РґРЅСЏ Рё РёРЅС‚РµСЂР°РєС‚РёРІРЅС‹Рµ inline-РєРЅРѕРїРєРё РѕС‚РјРµС‚РєРё РїСЂРёРІС‹С‡РµРє РїСЂСЏРјРѕ РІ Telegram
- *    - РђРІС‚Рѕ-РЅР°РїРѕРјРёРЅР°Р»РєРё Р·Р° ~15 РјРёРЅСѓС‚ РґРѕ РЅР°С‡Р°Р»Р° РєР°Р¶РґРѕРіРѕ СЃР»РѕС‚Р° Р·Р°РґР°С‡Рё
- *    - Р’РµС‡РµСЂРЅСЏСЏ РЅР°РїРѕРјРёРЅР°Р»РєР° РІ 21:30 РѕС‚РјРµС‚РёС‚СЊ РїСЂРёРІС‹С‡РєРё (СЃ РєРЅРѕРїРєР°РјРё РІ 1 С‚Р°Рї)
+ * Штаб дня (Day HQ) — Автономный облачный мост Google Apps Script (24/7 без участия ноутбука!)
+ * - 06:00 (Asia/Qyzylorda): умный утренний разбор Входящих (дедлайны, встречи со временем, гибкие слоты между парами) + сводка в Telegram
+ * - Каждые 5 мин: пуш-напоминания за ~15 мин до начала каждого слота
+ * - 21:30: вечерний чек-ин с inline-кнопками привычек в 1 тап
+ * - 22:00: вечерний перенос невыполненных задач на свободные окна завтрашнего дня + итог в Telegram
+ * - Двусторонний Telegram-бот (@your_dayhq_bot): /today, /plan, /habits, /inbox и мгновенный захват задач
  */
 
-// 1. ID С„Р°Р№Р»Р° hq-state.json РЅР° Google Р”РёСЃРєРµ:
-const STATE_FILE_ID = 'YOUR_GOOGLE_DRIVE_STATE_FILE_ID';
+const STATE_FILE_ID = 'PASTE_YOUR_STATE_FILE_ID_HERE';
+const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 
-// 2. Р’Р°С€ СЃРµРєСЂРµС‚РЅС‹Р№ РїР°СЂРѕР»СЊ/РєР»СЋС‡ РґР»СЏ PWA РЅР° iPhone Рё Apple Shortcuts:
-const SECRET_KEY = 'CHANGE_ME_TO_YOUR_SECRET_PIN';
+const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
+const ICS_CACHE_SECONDS = 900;     // 15 минут
 
-// 3. РќР°СЃС‚СЂРѕР№РєРё Telegram-Р±РѕС‚Р° (РѕС‚ @BotFather):
-const TELEGRAM_BOT_TOKEN = ''; // РЅР°РїСЂРёРјРµСЂ: '123456789:AAH...'
-const TELEGRAM_CHAT_ID = '';   // РІР°С€ С‡РёСЃР»РѕРІРѕР№ chat_id (РЅР°РїРёС€РёС‚Рµ Р±РѕС‚Сѓ /id РїРѕСЃР»Рµ РґРµРїР»РѕСЏ, С‡С‚РѕР±С‹ СѓР·РЅР°С‚СЊ РµРіРѕ, Р·Р°С‚РµРј РІРїРёС€РёС‚Рµ СЃСЋРґР°)
-const WEB_APP_URL = '';        // URL СЌС‚РѕРіРѕ РІРµР±-РїСЂРёР»РѕР¶РµРЅРёСЏ (.../exec) вЂ” РЅСѓР¶РµРЅ С‚РѕР»СЊРєРѕ РґР»СЏ С„СѓРЅРєС†РёРё setupTelegramAndTriggers()
-
-const TIMEZONE = 'Asia/Qyzylorda'; // РљР°СЂР°РіР°РЅРґР° (UTC+5)
-const ICS_CACHE_SECONDS = 900;     // 15 РјРёРЅСѓС‚
+function getServerConfig(skipCache) {
+  const cache = CacheService.getScriptCache();
+  if (!skipCache) {
+    const cached = cache.get('hq_srv_cfg_v1');
+    if (cached) return JSON.parse(cached);
+  }
+  const raw = DriveApp.getFileById(CONFIG_FILE_ID).getBlob().getDataAsString('UTF-8');
+  const cfg = JSON.parse(raw);
+  cache.put('hq_srv_cfg_v1', JSON.stringify(cfg), 120);
+  return cfg;
+}
 
 function jsonResponse(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
@@ -30,11 +31,13 @@ function jsonResponse(obj) {
   );
 }
 
-function checkKey(provided) {
-  if (!SECRET_KEY || SECRET_KEY === 'CHANGE_ME_TO_YOUR_SECRET_PIN') {
-    throw new Error('РЎРЅР°С‡Р°Р»Р° Р·Р°РјРµРЅРёС‚Рµ SECRET_KEY РІ Code.gs РЅР° СЃРІРѕР№ РїР°СЂРѕР»СЊ/РєР»СЋС‡.');
-  }
-  return typeof provided === 'string' && provided.trim() === SECRET_KEY;
+function checkKey(provided, cfg) {
+  return (
+    cfg &&
+    cfg.secretKey &&
+    typeof provided === 'string' &&
+    provided.trim() === String(cfg.secretKey).trim()
+  );
 }
 
 function readDriveState() {
@@ -47,14 +50,19 @@ function writeDriveState(state) {
   file.setContent(JSON.stringify(state, null, 2));
 }
 
+function uid(prefix) {
+  return prefix + '-' + new Date().getTime().toString(36) + '-' + Math.random().toString(36).slice(2, 5);
+}
+
 function doGet(e) {
   try {
+    const cfg = getServerConfig(false);
     const params = (e && e.parameter) || {};
-    if (!checkKey(params.key)) {
-      return jsonResponse({ ok: false, error: 'РќРµРІРµСЂРЅС‹Р№ СЃРµРєСЂРµС‚РЅС‹Р№ РєР»СЋС‡' });
+    if (!checkKey(params.key, cfg)) {
+      return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
     }
     const state = readDriveState();
-    const icsInfo = getLessonsFromIcs(state.icsUrl, false);
+    const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
       state: state,
@@ -67,6 +75,7 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  const cfg = getServerConfig(false);
   const params = (e && e.parameter) || {};
   const rawBody = (e && e.postData && e.postData.contents) || '{}';
   let body = {};
@@ -76,32 +85,36 @@ function doPost(e) {
     return jsonResponse({ ok: false, error: 'Invalid JSON' });
   }
 
-  // --- Р’РµС‚РєР° Рђ: Р’РµР±С…СѓРє РѕС‚ Telegram (update_id РїСЂРёСЃСѓС‚СЃС‚РІСѓРµС‚) ---
-  if (typeof body.update_id === 'number' && TELEGRAM_BOT_TOKEN) {
-    const expectedTgSecret = Utilities.base64EncodeWebSafe(TELEGRAM_BOT_TOKEN).slice(0, 20);
+  // --- Ветка А: Вебхук от Telegram (прямой HTTP 200 без 302 редиректа + дедупликация update_id) ---
+  if (typeof body.update_id === 'number' && cfg.telegramBotToken) {
+    const expectedTgSecret = Utilities.base64EncodeWebSafe(cfg.telegramBotToken).slice(0, 20);
     if (params.tg === expectedTgSecret) {
-      handleTelegramUpdate(body);
-      return jsonResponse({ ok: true });
+      const cache = CacheService.getScriptCache();
+      const dedupKey = 'tg_upd_' + body.update_id;
+      if (!cache.get(dedupKey)) {
+        cache.put(dedupKey, '1', 21600);
+        handleTelegramUpdate(body, cfg);
+      }
+      return HtmlService.createHtmlOutput('OK');
     }
   }
 
-  // --- Р’РµС‚РєР° Р‘: Р—Р°РїСЂРѕСЃС‹ РѕС‚ PWA Рё Apple Shortcuts ---
+  // --- Ветка Б: Запросы от PWA и Apple Shortcuts ---
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    if (!checkKey(body.key)) {
-      return jsonResponse({ ok: false, error: 'РќРµРІРµСЂРЅС‹Р№ СЃРµРєСЂРµС‚РЅС‹Р№ РєР»СЋС‡' });
+    if (!checkKey(body.key, cfg)) {
+      return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
     }
     const current = readDriveState();
 
-    // 1. Р’РµР±С…СѓРє Apple Shortcuts
     if (body.action === 'inbox.add') {
       const text = String(body.text || '').trim();
-      if (!text) return jsonResponse({ ok: false, error: 'РџСѓСЃС‚РѕР№ С‚РµРєСЃС‚ Р·Р°РґР°С‡Рё' });
+      if (!text) return jsonResponse({ ok: false, error: 'Пустой текст задачи' });
       const item = {
-        id: 'inb-sc-' + new Date().getTime().toString(36),
+        id: uid('inb-sc'),
         text: text,
-        tag: body.tag || 'Р‘С‹С‚',
+        tag: detectTag(text),
         createdAt: new Date().toISOString(),
         source: 'shortcut',
       };
@@ -112,28 +125,39 @@ function doPost(e) {
       return jsonResponse({ ok: true, added: item, revision: current.revision });
     }
 
-    // 2. РЎРёРЅС…СЂРѕРЅРёР·Р°С†РёСЏ СЃРѕСЃС‚РѕСЏРЅРёСЏ РёР· PWA
     if (body.action === 'push' && body.state) {
       const incoming = body.state;
-      const urlChanged = (incoming.icsUrl || '') !== (current.icsUrl || '');
+      const urlChanged =
+        (incoming.icsUrl || '') !== (current.icsUrl || '') ||
+        (incoming.extraIcsUrl || '') !== (current.extraIcsUrl || '');
 
       const incomingIds = {};
       (incoming.inbox || []).forEach(function (i) {
         incomingIds[i.id] = true;
       });
+      const dismissedMap = {};
+      (body.dismissedInboxIds || []).forEach(function (id) {
+        dismissedMap[id] = true;
+      });
       const preservedServerInbox = (current.inbox || []).filter(function (srvItem) {
         return (
           !incomingIds[srvItem.id] &&
-          (srvItem.source === 'shortcut' || srvItem.source === 'agent') &&
-          srvItem.createdAt > (incoming.updatedAt || '')
+          !dismissedMap[srvItem.id] &&
+          (srvItem.source === 'shortcut' || srvItem.source === 'agent')
         );
       });
+
+      if (!Array.isArray(incoming.gcalEventsCache) || incoming.gcalEventsCache.length === 0) {
+        if (Array.isArray(current.gcalEventsCache) && current.gcalEventsCache.length > 0) {
+          incoming.gcalEventsCache = current.gcalEventsCache;
+        }
+      }
 
       incoming.inbox = preservedServerInbox.concat(incoming.inbox || []);
       incoming.revision = Math.max((current.revision || 1) + 1, incoming.revision || 1);
       incoming.updatedAt = new Date().toISOString();
 
-      const icsInfo = getLessonsFromIcs(incoming.icsUrl, urlChanged);
+      const icsInfo = getCombinedIcsLessons(incoming, urlChanged);
       incoming.lessonsCache = icsInfo.lessons;
       incoming.lessonsUpdatedAt = icsInfo.updatedAt;
 
@@ -141,12 +165,13 @@ function doPost(e) {
       return jsonResponse({
         ok: true,
         revision: incoming.revision,
+        inbox: incoming.inbox,
         lessons: icsInfo.lessons,
         lessonsUpdatedAt: icsInfo.updatedAt,
       });
     }
 
-    return jsonResponse({ ok: false, error: 'РќРµРёР·РІРµСЃС‚РЅРѕРµ РґРµР№СЃС‚РІРёРµ' });
+    return jsonResponse({ ok: false, error: 'Неизвестное действие' });
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err.message || err) });
   } finally {
@@ -155,42 +180,46 @@ function doPost(e) {
 }
 
 // ============================================================================
-// TELEGRAM BOT & 24/7 REMINDER TRIGGERS
+// УСТАНОВКА ВЕБХУКА И ВСЕХ 4 ОБЛАЧНЫХ ТРИГГЕРОВ 24/7 (БЕЗ НОУТБУКА!)
 // ============================================================================
 
-/**
- * Р—Р°РїСѓСЃС‚РёС‚Рµ СЌС‚Сѓ С„СѓРЅРєС†РёСЋ РћР”РРќ Р РђР— РІСЂСѓС‡РЅСѓСЋ РІ СЂРµРґР°РєС‚РѕСЂРµ Apps Script (Р’С‹РїРѕР»РЅРёС‚СЊ -> setupTelegramAndTriggers)
- * РїРѕСЃР»Рµ С‚РѕРіРѕ, РєР°Рє Р·Р°РїРѕР»РЅРёС‚Рµ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID Рё WEB_APP_URL.
- */
 function setupTelegramAndTriggers() {
-  if (!TELEGRAM_BOT_TOKEN || !WEB_APP_URL) {
-    throw new Error('Р—Р°РїРѕР»РЅРёС‚Рµ TELEGRAM_BOT_TOKEN Рё WEB_APP_URL РІРІРµСЂС…Сѓ Code.gs РїРµСЂРµРґ Р·Р°РїСѓСЃРєРѕРј.');
+  const cfg = getServerConfig(true);
+  const webUrl = cfg.webAppUrl || ScriptApp.getService().getUrl();
+  if (!cfg.telegramBotToken || !webUrl) {
+    throw new Error('В hq-server-config.json должны быть заполнены telegramBotToken и webAppUrl.');
   }
-  const tgSecret = Utilities.base64EncodeWebSafe(TELEGRAM_BOT_TOKEN).slice(0, 20);
-  const hookUrl = WEB_APP_URL.trim() + '?tg=' + encodeURIComponent(tgSecret);
+  const tgSecret = Utilities.base64EncodeWebSafe(cfg.telegramBotToken).slice(0, 20);
+  const hookUrl = String(webUrl).trim() + '?tg=' + encodeURIComponent(tgSecret);
 
-  tgApi('setWebhook', { url: hookUrl });
-  tgApi('setMyCommands', {
+  tgApi(cfg.telegramBotToken, 'setWebhook', { url: hookUrl });
+  tgApi(cfg.telegramBotToken, 'setMyCommands', {
     commands: [
-      { command: 'today', description: 'РџР»Р°РЅ Рё РїР°СЂС‹ РЅР° СЃРµРіРѕРґРЅСЏ' },
-      { command: 'habits', description: 'РћС‚РјРµС‚РёС‚СЊ РїСЂРёРІС‹С‡РєРё РєРЅРѕРїРєР°РјРё' },
-      { command: 'inbox', description: 'РџРѕРєР°Р·Р°С‚СЊ РЅРµСЂР°Р·РѕР±СЂР°РЅРЅС‹Рµ РІС…РѕРґСЏС‰РёРµ' },
-      { command: 'id', description: 'РџРѕРєР°Р·Р°С‚СЊ РјРѕР№ chat_id' },
+      { command: 'today', description: 'План и расписание на сегодня' },
+      { command: 'plan', description: 'Разобрать Входящие по слотам прямо сейчас' },
+      { command: 'habits', description: 'Отметить привычки кнопками' },
+      { command: 'inbox', description: 'Показать неразобранные входящие' },
     ],
   });
 
-  // РџРµСЂРµСЃРѕР·РґР°С‘Рј С‚СЂРёРіРіРµСЂС‹ Р±РµР· РґСѓР±Р»РµР№
+  // Удаляем старые триггеры перед пересозданием без дублей
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    const fn = t.getHandlerFunction();
-    if (fn === 'checkUpcomingSlotsTrigger' || fn === 'eveningHabitsReminderTrigger' || fn === 'morningSummaryFallbackTrigger') {
-      ScriptApp.deleteTrigger(t);
-    }
+    ScriptApp.deleteTrigger(t);
   });
 
-  // 1) РљР°Р¶РґС‹Рµ 5 РјРёРЅСѓС‚ вЂ” РїСЂРѕРІРµСЂРєР° СЃР»РѕС‚РѕРІ, РґРѕ РєРѕС‚РѕСЂС‹С… РѕСЃС‚Р°Р»РѕСЃСЊ ~15 РјРёРЅСѓС‚
+  // 1) 06:00 каждое утро — автономный облачный разбор Входящих + отправка плана дня в Telegram
+  ScriptApp.newTrigger('morningCloudTriageTrigger')
+    .timeBased()
+    .inTimezone(TIMEZONE)
+    .atHour(6)
+    .nearMinute(0)
+    .everyDays(1)
+    .create();
+
+  // 2) Каждые 5 минут — пуш за ~15 минут до начала каждого слота задачи
   ScriptApp.newTrigger('checkUpcomingSlotsTrigger').timeBased().everyMinutes(5).create();
 
-  // 2) РљР°Р¶РґС‹Р№ РІРµС‡РµСЂ РІ 21:30 вЂ” РјСЏРіРєРѕРµ РЅР°РїРѕРјРёРЅР°РЅРёРµ СЃ РєРЅРѕРїРєР°РјРё РїСЂРёРІС‹С‡РµРє
+  // 3) 21:30 каждый вечер — напоминание отметить привычки кнопками в 1 тап
   ScriptApp.newTrigger('eveningHabitsReminderTrigger')
     .timeBased()
     .inTimezone(TIMEZONE)
@@ -199,21 +228,633 @@ function setupTelegramAndTriggers() {
     .everyDays(1)
     .create();
 
-  if (TELEGRAM_CHAT_ID) {
-    tgSend(
-      TELEGRAM_CHAT_ID,
-      'вњ… *РЁС‚Р°Р± РґРЅСЏ РїРѕРґРєР»СЋС‡С‘РЅ Рє Telegram!*\n\n' +
-        'вЂў РџСЂРѕСЃС‚Рѕ РЅР°РїРёС€Рё СЃСЋРґР° Р»СЋР±СѓСЋ РјС‹СЃР»СЊ вЂ” РѕРЅР° СЃСЂР°Р·Сѓ СѓР»РµС‚РёС‚ РІРѕ *Р’С…РѕРґСЏС‰РёРµ* PWA.\n' +
-        'вЂў РќР°С‡РЅРё СЃРѕРѕР±С‰РµРЅРёРµ СЃ `! ` (РЅР°РїСЂРёРјРµСЂ, `! РџСЂРѕРІРµСЂРёС‚СЊ С‡РµСЂС‚С‘Р¶`) вЂ” Р·Р°РґР°С‡Р° СЃСЂР°Р·Сѓ РІСЃС‚Р°РЅРµС‚ РІ СЃРІРѕР±РѕРґРЅС‹Р№ СЃР»РѕС‚ *РЎРµРіРѕРґРЅСЏ*.\n' +
-        'вЂў Р—Р° 15 РјРёРЅ РґРѕ РєР°Р¶РґРѕРіРѕ СЃР»РѕС‚Р° РїСЂРёРґС‘С‚ РЅР°РїРѕРјРёРЅР°РЅРёРµ, Р° РІ 21:30 вЂ” РєРЅРѕРїРєРё РїСЂРёРІС‹С‡РµРє.',
-      null
-    );
+  // 4) 22:00 каждый вечер — перенос невыполненных задач на завтра + вечерний итог в Telegram
+  ScriptApp.newTrigger('eveningCloudWrapTrigger')
+    .timeBased()
+    .inTimezone(TIMEZONE)
+    .atHour(22)
+    .nearMinute(0)
+    .everyDays(1)
+    .create();
+}
+
+// ============================================================================
+// УМНЫЙ РУССКИЙ ПАРСЕР ВРЕМЕНИ, ДАТ, ДЕДЛАЙНОВ И ПЛАНИРОВЩИК СЛОТОВ В ОБЛАКЕ
+// ============================================================================
+
+const RU_MONTHS_PARSE = {
+  'январ': 0, 'феврал': 1, 'март': 2, 'апрел': 3, 'ма': 4, 'июн': 5,
+  'июл': 6, 'август': 7, 'сентябр': 8, 'октябр': 9, 'ноябр': 10, 'декабр': 11
+};
+
+const RU_DOW_PARSE = [
+  { re: /(?:^|[\s,;(])в\s+воскресень[ея](?=$|[\s,;.!?)])/i, dow: 0 },
+  { re: /(?:^|[\s,;(])в\s+понедельник(?=$|[\s,;.!?)])/i, dow: 1 },
+  { re: /(?:^|[\s,;(])во?\s+вторник(?=$|[\s,;.!?)])/i, dow: 2 },
+  { re: /(?:^|[\s,;(])в\s+сред[уы](?=$|[\s,;.!?)])/i, dow: 3 },
+  { re: /(?:^|[\s,;(])в\s+четверг(?=$|[\s,;.!?)])/i, dow: 4 },
+  { re: /(?:^|[\s,;(])в\s+пятниц[уы](?=$|[\s,;.!?)])/i, dow: 5 },
+  { re: /(?:^|[\s,;(])в\s+суббот[уы](?=$|[\s,;.!?)])/i, dow: 6 },
+];
+
+function toMins(hhmm) {
+  if (!hhmm || String(hhmm).indexOf(':') === -1) return null;
+  const p = String(hhmm).split(':');
+  return Number(p[0]) * 60 + Number(p[1]);
+}
+
+function fromMins(m) {
+  const c = Math.max(0, Math.min(23 * 60 + 59, Math.round(m)));
+  const h = Math.floor(c / 60);
+  const mn = c % 60;
+  return (h < 10 ? '0' + h : '' + h) + ':' + (mn < 10 ? '0' + mn : '' + mn);
+}
+
+function addDaysDate(baseDate, days) {
+  return new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + days, 12, 0, 0);
+}
+
+function parseIsoLocalDay(isoStr) {
+  const p = String(isoStr).split('-');
+  return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]), 12, 0, 0);
+}
+
+function detectTag(text) {
+  const low = String(text || '').toLowerCase();
+  if (low.indexOf('#зал') !== -1 || low.indexOf('трениров') !== -1 || low.indexOf('спорт') !== -1) return 'Зал';
+  if (
+    low.indexOf('#личное') !== -1 ||
+    low.indexOf('стриж') !== -1 ||
+    low.indexOf('подстрич') !== -1 ||
+    low.indexOf('врач') !== -1 ||
+    low.indexOf('стоматолог') !== -1 ||
+    low.indexOf('встреч') !== -1 ||
+    low.indexOf('друз') !== -1 ||
+    low.indexOf('кино') !== -1
+  ) return 'Личное';
+  if (
+    low.indexOf('#быт') !== -1 ||
+    low.indexOf('купить') !== -1 ||
+    low.indexOf('магазин') !== -1 ||
+    low.indexOf('уборк') !== -1 ||
+    low.indexOf('аптек') !== -1
+  ) return 'Быт';
+  return 'Учёба';
+}
+
+/**
+ * Извлекает из русской фразы дату, время (напр. "завтра в 16 00", "с 14 до 15:30", "к 30 декабря")
+ * и признак дедлайна (сдача/курсовой/дедлайн/макет).
+ */
+function parseRussianItem(rawText, createdAtIso, nowDate) {
+  const text = String(rawText || '').trim();
+  const low = text.toLowerCase();
+
+  const reTomorrow = /(?:^|[\s,;(])завтра(?=$|[\s,;.!?)])/i;
+  const reDayAfter = /(?:^|[\s,;(])послезавтра(?=$|[\s,;.!?)])/i;
+  const reToday = /(?:^|[\s,;(])сегодня(?=$|[\s,;.!?)])/i;
+
+  let refDay = parseIsoLocalDay(fmtISO(nowDate));
+  if (createdAtIso) {
+    const cDt = new Date(createdAtIso);
+    if (!isNaN(cDt.getTime())) {
+      const cHour = Number(Utilities.formatDate(cDt, TIMEZONE, 'H'));
+      const cIso = fmtISO(cDt);
+      refDay = parseIsoLocalDay(cIso);
+      if (cHour < 5 && reTomorrow.test(low)) {
+        refDay = addDaysDate(refDay, -1);
+      }
+    }
+  }
+
+  let targetDateIso = null;
+  if (reDayAfter.test(low)) {
+    targetDateIso = fmtISO(addDaysDate(refDay, 2));
+  } else if (reTomorrow.test(low)) {
+    targetDateIso = fmtISO(addDaysDate(refDay, 1));
+  } else if (reToday.test(low)) {
+    targetDateIso = fmtISO(refDay);
+  }
+
+  // Явная дата: "30 декабря" или "30.12"
+  if (!targetDateIso) {
+    const dmMatch = low.match(/(?:^|[\s,;(])(\d{1,2})\s+(январ[яе]|феврал[яе]|март[ае]?|апрел[яе]|ма[яе]|июн[яе]|июл[яе]|август[ае]?|сентябр[яе]|октябр[яе]|ноябр[яе]|декабр[яе])(?=$|[\s,;.!?)])/i);
+    if (dmMatch) {
+      const dayNum = Number(dmMatch[1]);
+      const mWord = dmMatch[2].toLowerCase();
+      let monthIdx = -1;
+      Object.keys(RU_MONTHS_PARSE).forEach(function (stem) {
+        if (mWord.indexOf(stem) === 0) monthIdx = RU_MONTHS_PARSE[stem];
+      });
+      if (monthIdx !== -1) {
+        let yr = nowDate.getFullYear();
+        let cand = new Date(yr, monthIdx, dayNum, 12, 0, 0);
+        if (cand.getTime() < nowDate.getTime() - 7 * 86400000) {
+          cand = new Date(yr + 1, monthIdx, dayNum, 12, 0, 0);
+        }
+        targetDateIso = fmtISO(cand);
+      }
+    }
+  }
+
+  if (!targetDateIso) {
+    const numDate = low.match(/\b(\d{1,2})\.(\d{2})(?:\.(\d{2,4}))?\b/);
+    if (numDate) {
+      const dd = Number(numDate[1]);
+      const mm = Number(numDate[2]) - 1;
+      let yy = numDate[3] ? Number(numDate[3]) : nowDate.getFullYear();
+      if (yy < 100) yy += 2000;
+      if (mm >= 0 && mm <= 11 && dd >= 1 && dd <= 31) {
+        let cand = new Date(yy, mm, dd, 12, 0, 0);
+        if (!numDate[3] && cand.getTime() < nowDate.getTime() - 7 * 86400000) {
+          cand = new Date(yy + 1, mm, dd, 12, 0, 0);
+        }
+        targetDateIso = fmtISO(cand);
+      }
+    }
+  }
+
+  if (!targetDateIso) {
+    for (let i = 0; i < RU_DOW_PARSE.length; i++) {
+      if (RU_DOW_PARSE[i].re.test(low)) {
+        const wantDow = RU_DOW_PARSE[i].dow;
+        const base = parseIsoLocalDay(fmtISO(nowDate));
+        let diff = (wantDow - base.getDay() + 7) % 7;
+        if (diff === 0) diff = 7;
+        targetDateIso = fmtISO(addDaysDate(base, diff));
+        break;
+      }
+    }
+  }
+
+  // Время: "с 14:00 до 16:00" / "14:00-15:30" / "в 16 00" / "в 16:00" / "в 16.00" / "в 16"
+  let startTime = null;
+  let endTime = null;
+
+  const rangeMatch = low.match(/(?:(?:^|\s)с\s+)?(\d{1,2})(?:[:.\s](\d{2}))?\s*(?:до|[-–—])\s*(\d{1,2})(?:[:.\s](\d{2}))?(?=$|[\s,;.!?)])/);
+  if (rangeMatch && (/(?:^|\s)с\s+\d/.test(low) || low.indexOf(':') !== -1)) {
+    const h1 = Number(rangeMatch[1]);
+    const m1 = rangeMatch[2] ? Number(rangeMatch[2]) : 0;
+    const h2 = Number(rangeMatch[3]);
+    const m2 = rangeMatch[4] ? Number(rangeMatch[4]) : 0;
+    if (h1 >= 0 && h1 <= 23 && h2 >= 0 && h2 <= 23 && h2 * 60 + m2 > h1 * 60 + m1) {
+      startTime = fromMins(h1 * 60 + m1);
+      endTime = fromMins(h2 * 60 + m2);
+    }
+  }
+
+  if (!startTime) {
+    const atMatch = low.match(/(?:^|[\s,;(])в\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/i);
+    if (atMatch) {
+      const hh = Number(atMatch[1]);
+      const mm = atMatch[2] ? Number(atMatch[2]) : 0;
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        startTime = fromMins(hh * 60 + mm);
+        endTime = fromMins(Math.min(23 * 60 + 59, hh * 60 + mm + 60));
+      }
+    }
+  }
+
+  const isDeadline =
+    !startTime &&
+    (/(?:^|[\s,;(])(дедлайн|сдать|сдача|защита|курсов|подача)/i.test(low) ||
+      (/(?:^|[\s,;(])(к|до)\s+\d{1,2}(?=\s|\.)/i.test(low) && Boolean(targetDateIso)));
+
+  let size = 'M';
+  if (/(курсов|подача|макет|проект|планшет|серия)/i.test(low)) size = 'L';
+  else if (/(реферат|тест|мелк|правк)/i.test(low)) size = 'S';
+
+  let cleanTitle = text
+    .replace(/(?:^|\s)#(учёба|учеба|зал|быт|личное)(?=$|\s)/gi, ' ')
+    .replace(/(?:^|\s)(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}(?:[:.\s]\d{2})?(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)в\s+\d{1,2}(?:[:.\s]\d{2})(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/^\s*(дедлайн\s*[:—-]?\s*)/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleanTitle) cleanTitle = text;
+  cleanTitle = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
+
+  return {
+    title: cleanTitle,
+    tag: detectTag(text),
+    date: targetDateIso,
+    startTime: startTime,
+    endTime: endTime,
+    isDeadline: isDeadline,
+    size: size,
+  };
+}
+
+function getAllBlockedBlocksForDay(state, lessonsList, dayIso) {
+  const taskGcalIds = {};
+  (state.tasks || []).forEach(function (t) {
+    if (t.gcalEventId) taskGcalIds[t.gcalEventId] = true;
+  });
+
+  const blocks = [];
+  const LESSON_BUF = 25;
+  const TASK_BUF = 10;
+
+  [lessonsList || [], state.gcalEventsCache || [], state.customEvents || []].forEach(function (arr) {
+    arr.forEach(function (ev) {
+      if (ev.date !== dayIso) return;
+      if (ev.gcalEventId && taskGcalIds[ev.gcalEventId]) return;
+      const s = toMins(ev.startTime);
+      const e = toMins(ev.endTime);
+      if (s !== null && e !== null) {
+        blocks.push([Math.max(0, s - LESSON_BUF), e + LESSON_BUF]);
+      }
+    });
+  });
+
+  (state.tasks || []).forEach(function (t) {
+    if (t.date !== dayIso || t.done) return;
+    const s = toMins(t.startTime);
+    const e = toMins(t.endTime);
+    if (s !== null && e !== null) {
+      blocks.push([s, e + TASK_BUF]);
+    }
+  });
+
+  blocks.sort(function (a, b) {
+    return a[0] - b[0];
+  });
+
+  const merged = [];
+  blocks.forEach(function (iv) {
+    if (!merged.length || iv[0] > merged[merged.length - 1][1]) {
+      merged.push([iv[0], iv[1]]);
+    } else {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+    }
+  });
+  return merged;
+}
+
+function findFreeSlotCloud(state, lessonsList, dayIso, durationMins) {
+  const dur = durationMins || 60;
+  const now = new Date();
+  const todayIso = fmtISO(now);
+  let earliest = 9 * 60;
+  if (dayIso === todayIso) {
+    const nowParts = fmtHHMM(now).split(':');
+    const curM = Number(nowParts[0]) * 60 + Number(nowParts[1]) + 15;
+    if (curM > earliest) earliest = Math.ceil(curM / 15) * 15;
+  }
+
+  const merged = getAllBlockedBlocksForDay(state, lessonsList, dayIso);
+  let cand = earliest;
+  for (let i = 0; i < merged.length; i++) {
+    const bStart = merged[i][0];
+    const bEnd = merged[i][1];
+    if (cand + dur <= bStart) {
+      return { startTime: fromMins(cand), endTime: fromMins(cand + dur) };
+    }
+    if (cand < bEnd) {
+      cand = Math.ceil(bEnd / 15) * 15;
+    }
+  }
+  if (cand + dur <= 22 * 60 + 30) {
+    return { startTime: fromMins(cand), endTime: fromMins(cand + dur) };
+  }
+  return null;
+}
+
+function generateDefaultSubtasksForDeadline(title, size) {
+  if (size === 'S') return [];
+  const low = title.toLowerCase();
+  if (/\b(курсов|арх|план|разрез|фасад|коттедж|дом)\b/.test(low)) {
+    return [
+      { id: uid('dsub'), title: 'Собрать эскиз и проверить пропорции / оси', done: false },
+      { id: uid('dsub'), title: 'Вычертить чистовые планы и разрез в AutoCAD / Revit', done: false },
+      { id: uid('dsub'), title: 'Оформить подачу / лист в Illustrator', done: false },
+    ];
+  }
+  if (/\b(макет)\b/.test(low)) {
+    return [
+      { id: uid('dsub'), title: 'Подготовить развёртки и закупить картон/ватман', done: false },
+      { id: uid('dsub'), title: 'Нарезка деталей по размерам', done: false },
+      { id: uid('dsub'), title: 'Склейка макета и фотофиксация', done: false },
+    ];
+  }
+  return [
+    { id: uid('dsub'), title: 'Собрать материалы и структуру', done: false },
+    { id: uid('dsub'), title: 'Выполнить основную часть работы', done: false },
+    { id: uid('dsub'), title: 'Финальная проверка перед сдачей', done: false },
+  ];
+}
+
+/**
+ * Автономный облачный разбор Входящих (вызывается в 06:00 утра по триггеру И по команде /plan в Telegram).
+ */
+function runCloudTriageInternal(sendTelegramReport) {
+  const cfg = getServerConfig(false);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const state = readDriveState();
+    const now = new Date();
+    const todayIso = fmtISO(now);
+    const icsInfo = getCombinedIcsLessons(state, false);
+    const lessons = icsInfo.lessons;
+    state.lessonsCache = lessons;
+    state.lessonsUpdatedAt = icsInfo.updatedAt;
+
+    const inbox = Array.isArray(state.inbox) ? state.inbox : [];
+    state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
+    state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
+
+    const remainingInbox = [];
+    const addedTasks = [];
+    const addedDeadlines = [];
+    const MAX_DAILY_FLEX_TASKS = 5;
+
+    inbox.forEach(function (item) {
+      const parsed = parseRussianItem(item.text, item.createdAt, now);
+
+      // 1) Дедлайн / сдача
+      if (parsed.isDeadline) {
+        const due = parsed.date || fmtISO(addDaysDate(now, 5));
+        const dl = {
+          id: uid('ddl'),
+          title: parsed.title,
+          dueDate: due,
+          size: parsed.size,
+          done: false,
+          subtasks: generateDefaultSubtasksForDeadline(parsed.title, parsed.size),
+          createdAt: now.toISOString(),
+        };
+        state.deadlines.push(dl);
+        addedDeadlines.push(dl);
+        return;
+      }
+
+      // 2) Встреча или задача с явным временем (например "подстричься у Арины завтра в 16 00")
+      if (parsed.startTime && parsed.endTime) {
+        const targetDay = parsed.date || todayIso;
+        const pStart = toMins(parsed.startTime);
+        const pEnd = toMins(parsed.endTime);
+
+        const newTask = {
+          id: uid('tsk'),
+          title: parsed.title,
+          tag: parsed.tag,
+          date: targetDay,
+          startTime: parsed.startTime,
+          endTime: parsed.endTime,
+          done: false,
+          subtasks: [],
+          createdAt: now.toISOString(),
+        };
+
+        // Сдвигаем гибкие задачи, если они пересекались с этим временем
+        const colliding = [];
+        const kept = [];
+        state.tasks.forEach(function (t) {
+          if (t.date === targetDay && !t.done && t.startTime && t.endTime) {
+            const ts = toMins(t.startTime);
+            const te = toMins(t.endTime);
+            if (ts !== null && te !== null && !(te <= pStart - 5 || ts >= pEnd + 5)) {
+              colliding.push(t);
+              return;
+            }
+          }
+          kept.push(t);
+        });
+        kept.push(newTask);
+        state.tasks = kept;
+
+        colliding.forEach(function (ct) {
+          const dur = Math.max(30, (toMins(ct.endTime) || 60) - (toMins(ct.startTime) || 0));
+          const movedSlot = findFreeSlotCloud(state, lessons, targetDay, dur);
+          if (movedSlot) {
+            ct.startTime = movedSlot.startTime;
+            ct.endTime = movedSlot.endTime;
+          } else {
+            const nextD = fmtISO(addDaysDate(parseIsoLocalDay(targetDay), 1));
+            const tomSlot = findFreeSlotCloud(state, lessons, nextD, dur);
+            ct.date = nextD;
+            if (tomSlot) {
+              ct.startTime = tomSlot.startTime;
+              ct.endTime = tomSlot.endTime;
+            }
+          }
+          state.tasks.push(ct);
+        });
+
+        addedTasks.push(newTask);
+        return;
+      }
+
+      // 3) Обычная гибкая задача -> ставим на указанную дату или на сегодня в чистое окно >= 60 мин
+      const flexDay = parsed.date || todayIso;
+      const activeCountOnDay = state.tasks.filter(function (t) {
+        return t.date === flexDay && !t.done;
+      }).length;
+
+      if (activeCountOnDay < MAX_DAILY_FLEX_TASKS) {
+        const freeSlot = findFreeSlotCloud(state, lessons, flexDay, 60);
+        if (freeSlot) {
+          const flexTask = {
+            id: uid('tsk'),
+            title: parsed.title,
+            tag: parsed.tag,
+            date: flexDay,
+            startTime: freeSlot.startTime,
+            endTime: freeSlot.endTime,
+            done: false,
+            subtasks: [],
+            createdAt: now.toISOString(),
+          };
+          state.tasks.push(flexTask);
+          addedTasks.push(flexTask);
+          return;
+        }
+      }
+
+      remainingInbox.push(item);
+    });
+
+    state.deadlines.sort(function (a, b) {
+      return String(a.dueDate).localeCompare(String(b.dueDate));
+    });
+    state.inbox = remainingInbox;
+    state.revision = (state.revision || 1) + 1;
+    state.updatedAt = now.toISOString();
+
+    const summary =
+      'Облачный авторазбор (' +
+      todayIso +
+      '): слотов поставлено — ' +
+      addedTasks.length +
+      (addedDeadlines.length ? ', дедлайнов — ' + addedDeadlines.length : '');
+    const detailsParts = [];
+    addedTasks.forEach(function (t) {
+      detailsParts.push(t.date + ' ' + t.startTime + '–' + t.endTime + ' «' + t.title + '»');
+    });
+    addedDeadlines.forEach(function (d) {
+      detailsParts.push('Дедлайн ' + d.dueDate + ' «' + d.title + '»');
+    });
+
+    state.agentLogs = [
+      {
+        id: uid('alog'),
+        timestamp: now.toISOString(),
+        summary: summary,
+        details: detailsParts.length
+          ? detailsParts.join('; ')
+          : 'Новых входящих не было, расписание синхронизировано.',
+      },
+    ].concat((state.agentLogs || []).slice(0, 24));
+
+    writeDriveState(state);
+
+    if (sendTelegramReport && cfg.telegramBotToken && cfg.telegramChatId) {
+      const todayLessons = lessons.filter(function (l) {
+        return l.date === todayIso;
+      });
+      const todayTasks = state.tasks
+        .filter(function (t) {
+          return t.date === todayIso && !t.done;
+        })
+        .sort(function (a, b) {
+          return String(a.startTime || '99:99').localeCompare(String(b.startTime || '99:99'));
+        });
+
+      const msgLines = ['☀️ *Штаб дня — план на ' + todayIso + '*'];
+      if (addedTasks.length || addedDeadlines.length) {
+        msgLines.push(
+          '_Разобрано из Входящих: задач — ' +
+            addedTasks.length +
+            (addedDeadlines.length ? ', дедлайнов — ' + addedDeadlines.length : '') +
+            '_'
+        );
+      }
+
+      if (todayLessons.length) {
+        msgLines.push('\n*По календарю:*');
+        todayLessons.forEach(function (l) {
+          msgLines.push('• `' + l.startTime + '–' + l.endTime + '` ' + l.title);
+        });
+      }
+
+      msgLines.push('\n*Слоты задач на сегодня:*');
+      if (!todayTasks.length) {
+        msgLines.push('На сегодня активных слотов нет — день свободен.');
+      } else {
+        todayTasks.forEach(function (t) {
+          const timePart = t.startTime ? '`' + t.startTime + (t.endTime ? '–' + t.endTime : '') + '` ' : '';
+          msgLines.push('▫️ ' + timePart + t.title + ' _(' + (t.tag || 'Учёба') + ')_');
+        });
+      }
+
+      const activeDls = state.deadlines.filter(function (d) {
+        return !d.done;
+      });
+      if (activeDls.length) {
+        const nearest = activeDls[0];
+        msgLines.push('\n📌 *Ближайшая сдача:* `' + nearest.dueDate + '` — ' + nearest.title);
+      }
+
+      tgSend(cfg.telegramBotToken, cfg.telegramChatId, msgLines.join('\n'), null);
+    }
+
+    return { addedTasks: addedTasks.length, addedDeadlines: addedDeadlines.length };
+  } finally {
+    lock.releaseLock();
   }
 }
 
-function tgApi(method, payload) {
-  if (!TELEGRAM_BOT_TOKEN) return null;
-  const url = 'https://api.telegram.org/bot' + TELEGRAM_BOT_TOKEN + '/' + method;
+function morningCloudTriageTrigger() {
+  runCloudTriageInternal(true);
+}
+
+/**
+ * Вечерний облачный перенос невыполненных слотов на завтра в 22:00 (24/7 без ноутбука!).
+ */
+function eveningCloudWrapTrigger() {
+  const cfg = getServerConfig(false);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const state = readDriveState();
+    const now = new Date();
+    const todayIso = fmtISO(now);
+    const tomorrowIso = fmtISO(addDaysDate(now, 1));
+    const lessons = getCombinedIcsLessons(state, false).lessons;
+
+    const moved = [];
+    const doneTodayCount = (state.tasks || []).filter(function (t) {
+      return t.date === todayIso && t.done;
+    }).length;
+
+    (state.tasks || []).forEach(function (t) {
+      if (t.date === todayIso && !t.done) {
+        const dur =
+          t.startTime && t.endTime
+            ? Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0))
+            : 60;
+        t.date = tomorrowIso;
+        const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
+        if (slot) {
+          t.startTime = slot.startTime;
+          t.endTime = slot.endTime;
+        }
+        moved.push(t);
+      }
+    });
+
+    state.revision = (state.revision || 1) + 1;
+    state.updatedAt = now.toISOString();
+    state.agentLogs = [
+      {
+        id: uid('alog'),
+        timestamp: now.toISOString(),
+        summary: 'Вечерний итог (' + todayIso + '): перенесено на завтра — ' + moved.length,
+        details: moved.length
+          ? moved
+              .map(function (m) {
+                return (m.startTime || '--') + ' «' + m.title + '»';
+              })
+              .join('; ')
+          : 'Все слоты дня закрыты без хвостов.',
+      },
+    ].concat((state.agentLogs || []).slice(0, 24));
+
+    writeDriveState(state);
+
+    if (cfg.telegramBotToken && cfg.telegramChatId) {
+      const doneHabs = ((state.habitLogs && state.habitLogs[todayIso]) || []).length;
+      const visHabs = (state.habits || []).filter(function (h) {
+        return !h.hidden;
+      }).length;
+      const tomorrowCount = (state.tasks || []).filter(function (t) {
+        return t.date === tomorrowIso && !t.done;
+      }).length;
+
+      const lines = [
+        '🌙 *Вечерний итог (' + todayIso + ')*',
+        '• Выполнено слотов сегодня: *' + doneTodayCount + '*',
+        '• Привычки за день: *' + doneHabs + '/' + visHabs + '*',
+        moved.length
+          ? '• Перенесено на завтра (' + tomorrowIso + '): *' + moved.length + '*'
+          : '• Хвостов на сегодня не осталось ✨',
+        '• Всего слотов в плане на завтра: *' + tomorrowCount + '*',
+      ];
+      tgSend(cfg.telegramBotToken, cfg.telegramChatId, lines.join('\n'), null);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ============================================================================
+// TELEGRAM API & BOT HANDLER
+// ============================================================================
+
+function tgApi(token, method, payload) {
+  if (!token) return null;
+  const url = 'https://api.telegram.org/bot' + token + '/' + method;
   const resp = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
@@ -223,14 +864,14 @@ function tgApi(method, payload) {
   return JSON.parse(resp.getContentText('UTF-8'));
 }
 
-function tgSend(chatId, text, replyMarkup) {
+function tgSend(token, chatId, text, replyMarkup) {
   const payload = {
     chat_id: chatId,
     text: text,
     parse_mode: 'Markdown',
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
-  return tgApi('sendMessage', payload);
+  return tgApi(token, 'sendMessage', payload);
 }
 
 function buildHabitsKeyboard(state, todayIso) {
@@ -239,7 +880,6 @@ function buildHabitsKeyboard(state, todayIso) {
     return !h.hidden;
   });
 
-  // РЎС‡РёС‚Р°РµРј РїСЂРѕРіСЂРµСЃСЃ Р·Р° РїРѕСЃР»РµРґРЅРёРµ 7 РґРЅРµР№
   const now = new Date();
   const last7 = [];
   for (let i = 0; i < 7; i++) {
@@ -253,10 +893,11 @@ function buildHabitsKeyboard(state, todayIso) {
       const arr = (state.habitLogs && state.habitLogs[d]) || [];
       if (arr.indexOf(h.id) !== -1) c7++;
     });
-    const suffix = h.frequency === 'weekly' ? ' (' + c7 + '/' + h.targetPerWeek + ')' : ' (' + c7 + '/7)';
+    const suffix =
+      h.frequency === 'weekly' ? ' (' + c7 + '/' + h.targetPerWeek + ')' : ' (' + c7 + '/7)';
     return [
       {
-        text: (isDone ? 'вњ… ' : 'в¬њ ') + h.title + suffix,
+        text: (isDone ? '✅ ' : '⬜ ') + h.title + suffix,
         callback_data: 'hab:' + h.id,
       },
     ];
@@ -264,20 +905,14 @@ function buildHabitsKeyboard(state, todayIso) {
   return { inline_keyboard: inline_keyboard };
 }
 
-function detectTag(text) {
-  const low = text.toLowerCase();
-  if (low.indexOf('#Р·Р°Р»') !== -1 || low.indexOf('С‚СЂРµРЅРёСЂРѕРІ') !== -1) return 'Р—Р°Р»';
-  if (low.indexOf('#Р»РёС‡РЅРѕРµ') !== -1) return 'Р›РёС‡РЅРѕРµ';
-  if (low.indexOf('#Р±С‹С‚') !== -1 || low.indexOf('РєСѓРїРёС‚СЊ') !== -1) return 'Р‘С‹С‚';
-  return 'РЈС‡С‘Р±Р°';
-}
+function handleTelegramUpdate(upd, cfg) {
+  const token = cfg.telegramBotToken;
+  const allowedChat = cfg.telegramChatId ? String(cfg.telegramChatId) : '';
 
-function handleTelegramUpdate(upd) {
-  // 1) РќР°Р¶Р°С‚РёРµ inline-РєРЅРѕРїРєРё РїСЂРёРІС‹С‡РєРё
   if (upd.callback_query) {
     const cb = upd.callback_query;
     const chatId = String(cb.message.chat.id);
-    if (TELEGRAM_CHAT_ID && chatId !== String(TELEGRAM_CHAT_ID)) return;
+    if (allowedChat && chatId !== allowedChat) return;
 
     const data = String(cb.data || '');
     if (data.indexOf('hab:') === 0) {
@@ -297,12 +932,15 @@ function handleTelegramUpdate(upd) {
         state.updatedAt = new Date().toISOString();
         writeDriveState(state);
 
-        tgApi('editMessageReplyMarkup', {
+        tgApi(token, 'editMessageReplyMarkup', {
           chat_id: chatId,
           message_id: cb.message.message_id,
           reply_markup: buildHabitsKeyboard(state, todayIso),
         });
-        tgApi('answerCallbackQuery', { callback_query_id: cb.id, text: 'РЎРѕС…СЂР°РЅРµРЅРѕ РІ РЁС‚Р°Р± РґРЅСЏ' });
+        tgApi(token, 'answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Сохранено в Штаб дня',
+        });
       } finally {
         lock.releaseLock();
       }
@@ -310,54 +948,69 @@ function handleTelegramUpdate(upd) {
     return;
   }
 
-  // 2) РћР±С‹С‡РЅРѕРµ С‚РµРєСЃС‚РѕРІРѕРµ СЃРѕРѕР±С‰РµРЅРёРµ / РєРѕРјР°РЅРґР°
   const msg = upd.message;
   if (!msg || !msg.text) return;
   const chatId = String(msg.chat.id);
   const text = String(msg.text).trim();
 
-  if (text === '/id' || (!TELEGRAM_CHAT_ID && text === '/start')) {
-    tgSend(chatId, 'Р’Р°С€ `TELEGRAM_CHAT_ID`: `' + chatId + '`\nР’РїРёС€РёС‚Рµ РµРіРѕ РІ `Code.gs` Рё Р·Р°РїСѓСЃС‚РёС‚Рµ `setupTelegramAndTriggers()`.', null);
+  if (text === '/id') {
+    tgSend(token, chatId, 'Ваш `chat_id`: `' + chatId + '`', null);
     return;
   }
 
-  if (TELEGRAM_CHAT_ID && chatId !== String(TELEGRAM_CHAT_ID)) {
-    return; // Р—Р°С‰РёС‚Р°: С‡СѓР¶РёРµ Р°РєРєР°СѓРЅС‚С‹ РёРіРЅРѕСЂРёСЂСѓСЋС‚СЃСЏ
-  }
+  if (allowedChat && chatId !== allowedChat) return;
 
   const todayIso = fmtISO(new Date());
 
+  if (text === '/plan' || text === '/triage') {
+    runCloudTriageInternal(true);
+    return;
+  }
+
   if (text === '/start' || text === '/today') {
     const state = readDriveState();
-    const lessons = getLessonsFromIcs(state.icsUrl, false).lessons.filter(function (l) {
+    const lessons = getCombinedIcsLessons(state, false).lessons.filter(function (l) {
       return l.date === todayIso;
     });
-    const tasks = (state.tasks || []).filter(function (t) {
-      return t.date === todayIso;
-    });
-    const lines = ['рџ“‹ *РЁС‚Р°Р± РґРЅСЏ вЂ” ' + todayIso + '*'];
+    const tasks = (state.tasks || [])
+      .filter(function (t) {
+        return t.date === todayIso;
+      })
+      .sort(function (a, b) {
+        return String(a.startTime || '99:99').localeCompare(String(b.startTime || '99:99'));
+      });
+    const lines = ['📋 *Штаб дня — ' + todayIso + '*'];
     if (lessons.length) {
-      lines.push('\n*РџР°СЂС‹:*');
+      lines.push('\n*По календарю:*');
       lessons.forEach(function (l) {
-        lines.push('вЂў `' + l.startTime + 'вЂ“' + l.endTime + '` ' + l.title);
+        lines.push('• `' + l.startTime + '–' + l.endTime + '` ' + l.title);
       });
     }
-    lines.push('\n*РЎР»РѕС‚С‹ Р·Р°РґР°С‡:*');
+    lines.push('\n*Слоты задач:*');
     if (!tasks.length) {
-      lines.push('РќР° СЃРµРіРѕРґРЅСЏ СЃР»РѕС‚РѕРІ РїРѕРєР° РЅРµС‚.');
+      lines.push('На сегодня слотов пока нет.');
     } else {
       tasks.forEach(function (t) {
-        lines.push((t.done ? 'вњ… ' : 'в¬њ ') + (t.startTime ? '`' + t.startTime + '` ' : '') + t.title);
+        lines.push(
+          (t.done ? '✅ ' : '⬜ ') +
+            (t.startTime ? '`' + t.startTime + (t.endTime ? '–' + t.endTime : '') + '` ' : '') +
+            t.title
+        );
       });
     }
-    lines.push('\nР’С…РѕРґСЏС‰РёС… РЅРµ СЂР°Р·РѕР±СЂР°РЅРѕ: *' + ((state.inbox || []).length) + '*');
-    tgSend(chatId, lines.join('\n'), null);
+    lines.push('\nВходящих не разобрано: *' + (state.inbox || []).length + '* _(команда /plan разберёт их сразу)_');
+    tgSend(token, chatId, lines.join('\n'), null);
     return;
   }
 
   if (text === '/habits') {
     const state = readDriveState();
-    tgSend(chatId, 'рџЋЇ *РџСЂРёРІС‹С‡РєРё РЅР° СЃРµРіРѕРґРЅСЏ (' + todayIso + ')*\nРќР°Р¶РјРё РєРЅРѕРїРєСѓ, С‡С‚РѕР±С‹ РѕС‚РјРµС‚РёС‚СЊ:', buildHabitsKeyboard(state, todayIso));
+    tgSend(
+      token,
+      chatId,
+      '🎯 *Привычки на сегодня (' + todayIso + ')*\nНажми кнопку, чтобы отметить:',
+      buildHabitsKeyboard(state, todayIso)
+    );
     return;
   }
 
@@ -365,70 +1018,99 @@ function handleTelegramUpdate(upd) {
     const state = readDriveState();
     const inb = state.inbox || [];
     if (!inb.length) {
-      tgSend(chatId, 'Р’С…РѕРґСЏС‰РёРµ С‡РёСЃС‚С‹ вњЁ', null);
+      tgSend(token, chatId, 'Входящие чисты ✨', null);
       return;
     }
-    const lines = ['рџ“Ґ *Р’С…РѕРґСЏС‰РёРµ (' + inb.length + '):*'];
+    const lines = ['📥 *Входящие (' + inb.length + '):*\n_(Нажми /plan, чтобы разложить их по слотам прямо сейчас)_'];
     inb.slice(0, 15).forEach(function (i) {
-      lines.push('вЂў ' + i.text);
+      lines.push('• ' + i.text);
     });
-    tgSend(chatId, lines.join('\n'), null);
+    tgSend(token, chatId, lines.join('\n'), null);
     return;
   }
 
-  // Р—Р°РїРёСЃСЊ РЅРѕРІРѕР№ Р·Р°РґР°С‡Рё РёР· С‚РµРєСЃС‚Р°
   const lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
     const state = readDriveState();
+    const now = new Date();
     const directToday = text.indexOf('! ') === 0 || text.indexOf('/addtoday ') === 0;
-    const cleanText = directToday ? text.replace(/^(! |\/addtoday )/, '').trim() : text;
-    if (!cleanText) return;
-    const tag = detectTag(cleanText);
+    const cleanInput = directToday ? text.replace(/^(! |\/addtoday )/, '').trim() : text;
+    if (!cleanInput) return;
 
     if (directToday) {
+      const parsed = parseRussianItem(cleanInput, now.toISOString(), now);
+      const lessons = getCombinedIcsLessons(state, false).lessons;
+      const targetDay = parsed.date || todayIso;
+      const slot =
+        parsed.startTime && parsed.endTime
+          ? { startTime: parsed.startTime, endTime: parsed.endTime }
+          : findFreeSlotCloud(state, lessons, targetDay, 60) || { startTime: '18:00', endTime: '19:00' };
+
       const task = {
-        id: 'tsk-tg-' + new Date().getTime().toString(36),
-        title: cleanText,
-        tag: tag,
-        date: todayIso,
+        id: uid('tsk-tg'),
+        title: parsed.title,
+        tag: parsed.tag,
+        date: targetDay,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
         done: false,
         subtasks: [],
-        createdAt: new Date().toISOString(),
+        createdAt: now.toISOString(),
       };
       state.tasks = (state.tasks || []).concat([task]);
       state.revision = (state.revision || 1) + 1;
-      state.updatedAt = new Date().toISOString();
+      state.updatedAt = now.toISOString();
       writeDriveState(state);
-      tgSend(chatId, 'рџ“Њ РџРѕСЃС‚Р°РІР»РµРЅРѕ РЅР° *РЎРµРіРѕРґРЅСЏ* [' + tag + ']:\n' + cleanText, null);
+      tgSend(
+        token,
+        chatId,
+        '📌 Поставлено в слот `' +
+          targetDay +
+          ' ' +
+          slot.startTime +
+          '–' +
+          slot.endTime +
+          '` [' +
+          parsed.tag +
+          ']:\n' +
+          parsed.title,
+        null
+      );
     } else {
       const item = {
-        id: 'inb-tg-' + new Date().getTime().toString(36),
-        text: cleanText,
-        tag: tag,
-        createdAt: new Date().toISOString(),
+        id: uid('inb-tg'),
+        text: cleanInput,
+        tag: detectTag(cleanInput),
+        createdAt: now.toISOString(),
         source: 'shortcut',
       };
       state.inbox = [item].concat(state.inbox || []);
       state.revision = (state.revision || 1) + 1;
-      state.updatedAt = new Date().toISOString();
+      state.updatedAt = now.toISOString();
       writeDriveState(state);
-      tgSend(chatId, 'рџ“Ґ Р’Рѕ *Р’С…РѕРґСЏС‰РёРµ* [' + tag + ']:\n' + cleanText, null);
+      tgSend(
+        token,
+        chatId,
+        '📥 Во *Входящие* [' +
+          item.tag +
+          ']:\n' +
+          cleanInput +
+          '\n_(Разложится в 06:00 автоматически или сразу по команде /plan)_',
+        null
+      );
     }
   } finally {
     lock.releaseLock();
   }
 }
 
-/**
- * РўСЂРёРіРіРµСЂ РєР°Р¶РґС‹Рµ 5 РјРёРЅСѓС‚: РїСЂРёСЃС‹Р»Р°РµС‚ РїСѓС€ Р·Р° 10вЂ“18 РјРёРЅСѓС‚ РґРѕ РЅР°С‡Р°Р»Р° Р·Р°РїР»Р°РЅРёСЂРѕРІР°РЅРЅРѕРіРѕ СЃР»РѕС‚Р° Р·Р°РґР°С‡Рё.
- */
 function checkUpcomingSlotsTrigger() {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const cfg = getServerConfig(false);
+  if (!cfg.telegramBotToken || !cfg.telegramChatId) return;
   const now = new Date();
   const todayIso = fmtISO(now);
-  const nowHHMM = fmtHHMM(now);
-  const partsNow = nowHHMM.split(':');
+  const partsNow = fmtHHMM(now).split(':');
   const nowMins = Number(partsNow[0]) * 60 + Number(partsNow[1]);
 
   const state = readDriveState();
@@ -446,9 +1128,18 @@ function checkUpcomingSlotsTrigger() {
       if (!props.getProperty(sentKey)) {
         props.setProperty(sentKey, '1');
         tgSend(
-          TELEGRAM_CHAT_ID,
-          'вЏ° *Р§РµСЂРµР· ' + diff + ' РјРёРЅ (' + t.startTime + (t.endTime ? 'вЂ“' + t.endTime : '') + ')*\n' +
-            t.title + ' В· _' + (t.tag || 'РЈС‡С‘Р±Р°') + '_',
+          cfg.telegramBotToken,
+          cfg.telegramChatId,
+          '⏰ *Через ' +
+            diff +
+            ' мин (' +
+            t.startTime +
+            (t.endTime ? '–' + t.endTime : '') +
+            ')*\n' +
+            t.title +
+            ' · _' +
+            (t.tag || 'Учёба') +
+            '_',
           null
         );
       }
@@ -456,11 +1147,9 @@ function checkUpcomingSlotsTrigger() {
   });
 }
 
-/**
- * РўСЂРёРіРіРµСЂ РІ 21:30: РјСЏРіРєРѕРµ РЅР°РїРѕРјРёРЅР°РЅРёРµ РѕС‚РјРµС‚РёС‚СЊ РїСЂРёРІС‹С‡РєРё Рё Р·Р°РєСЂС‹С‚СЊ РґРµРЅСЊ РїРµСЂРµРґ РІРµС‡РµСЂРЅРёРј РїРµСЂРµРЅРѕСЃРѕРј РІ 22:00.
- */
 function eveningHabitsReminderTrigger() {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const cfg = getServerConfig(false);
+  if (!cfg.telegramBotToken || !cfg.telegramChatId) return;
   const state = readDriveState();
   const todayIso = fmtISO(new Date());
   const openTasks = (state.tasks || []).filter(function (t) {
@@ -468,26 +1157,41 @@ function eveningHabitsReminderTrigger() {
   });
 
   const header =
-    'рџЊ™ *Р’РµС‡РµСЂРЅРёР№ С‡РµРє-РёРЅ (21:30)*\n' +
+    '🌙 *Вечерний чек-ин (21:30)*\n' +
     (openTasks.length
-      ? 'РћС‚РєСЂС‹С‚С‹С… СЃР»РѕС‚РѕРІ РЅР° СЃРµРіРѕРґРЅСЏ: *' + openTasks.length + '* (РІ 22:00 РЅРµРІС‹РїРѕР»РЅРµРЅРЅС‹Рµ РїРµСЂРµРЅРµСЃСѓС‚СЃСЏ РЅР° Р·Р°РІС‚СЂР°).\n\n'
-      : 'Р’СЃРµ СЃР»РѕС‚С‹ РЅР° СЃРµРіРѕРґРЅСЏ Р·Р°РєСЂС‹С‚С‹! рџ‘Џ\n\n') +
-    'РћС‚РјРµС‚СЊ РїСЂРёРІС‹С‡РєРё Р·Р° РґРµРЅСЊ РѕРґРЅРёРј РЅР°Р¶Р°С‚РёРµРј:';
+      ? 'Открытых слотов на сегодня: *' +
+        openTasks.length +
+        '* (в 22:00 невыполненные перенесутся на завтра).\n\n'
+      : 'Все слоты на сегодня закрыты! 👏\n\n') +
+    'Отметь привычки за день одним нажатием:';
 
-  tgSend(TELEGRAM_CHAT_ID, header, buildHabitsKeyboard(state, todayIso));
+  tgSend(cfg.telegramBotToken, cfg.telegramChatId, header, buildHabitsKeyboard(state, todayIso));
 }
 
 // ============================================================================
-// РџРђР РЎР•Р  Р РђРЎРџРРЎРђРќРРЇ РџРђР  iCloud (.ics)
+// ПАРСЕР КАЛЕНДАРЕЙ iCloud / Google (.ics)
 // ============================================================================
 
-function getLessonsFromIcs(icsUrl, forceRefresh) {
+function getCombinedIcsLessons(state, forceRefresh) {
+  const l1 = getLessonsFromIcs(state.icsUrl, forceRefresh, 'icloud').lessons;
+  const l2 = state.extraIcsUrl
+    ? getLessonsFromIcs(state.extraIcsUrl, forceRefresh, 'gcal').lessons
+    : [];
+  const all = l1.concat(l2);
+  all.sort(function (a, b) {
+    return a.date === b.date ? a.startTime.localeCompare(b.startTime) : a.date.localeCompare(b.date);
+  });
+  return { lessons: all, updatedAt: new Date().toISOString() };
+}
+
+function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
   if (!icsUrl || typeof icsUrl !== 'string' || !icsUrl.trim()) {
     return { lessons: [], updatedAt: new Date().toISOString() };
   }
+  const src = sourceTag || 'icloud';
   const cleanUrl = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
   const cache = CacheService.getScriptCache();
-  const cacheKey = 'ics_v1_' + Utilities.base64EncodeWebSafe(cleanUrl).slice(0, 80);
+  const cacheKey = 'ics_v2_' + src + '_' + Utilities.base64EncodeWebSafe(cleanUrl).slice(0, 70);
 
   if (!forceRefresh) {
     const cached = cache.get(cacheKey);
@@ -496,10 +1200,13 @@ function getLessonsFromIcs(icsUrl, forceRefresh) {
 
   const resp = UrlFetchApp.fetch(cleanUrl, { muteHttpExceptions: true, followRedirects: true });
   if (resp.getResponseCode() >= 400) {
-    throw new Error('РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ .ics: HTTP ' + resp.getResponseCode());
+    throw new Error('Не удалось загрузить .ics: HTTP ' + resp.getResponseCode());
   }
   const icsText = resp.getContentText('UTF-8');
-  const lessons = parseIcs16Days(icsText);
+  const lessons = parseIcs16Days(icsText).map(function (item) {
+    item.source = src;
+    return item;
+  });
   const payload = { lessons: lessons, updatedAt: new Date().toISOString() };
   cache.put(cacheKey, JSON.stringify(payload), ICS_CACHE_SECONDS);
   return payload;
@@ -540,7 +1247,7 @@ function parseIcs16Days(icsText) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line === 'BEGIN:VEVENT') {
-      cur = { uid: '', summary: 'РџР°СЂР°', location: '', dtstart: '', dtend: '', rrule: '', exdates: [] };
+      cur = { uid: '', summary: 'Пара', location: '', dtstart: '', dtend: '', rrule: '', exdates: [] };
       continue;
     }
     if (line === 'END:VEVENT') {
