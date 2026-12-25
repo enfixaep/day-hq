@@ -97,7 +97,14 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
   const handleSaveCloud = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveCalendarUrls(icsInput, extraIcsInput);
+    const urlsChanged =
+      icsInput.trim() !== (icsUrl || '').trim() ||
+      extraIcsInput.trim() !== (extraIcsUrl || '').trim();
+    const isNewAuth = !settings.secretKey && Boolean(keyInput.trim());
+
+    if (urlsChanged && !isNewAuth) {
+      onSaveCalendarUrls(icsInput, extraIcsInput);
+    }
     onUpdateCloudSettings({
       endpointUrl: endpointInput.trim(),
       secretKey: keyInput.trim(),

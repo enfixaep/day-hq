@@ -157,7 +157,7 @@ export function useHQStore() {
   );
 
   const syncNow = useCallback(
-    async (overrideSettings?: CloudSettings) => {
+    async (overrideSettings?: CloudSettings, pullOnly = false) => {
       const cfg = overrideSettings ?? settingsRef.current;
       if (!cfg.endpointUrl || !cfg.secretKey) {
         setSyncStatus('local');
@@ -170,7 +170,7 @@ export function useHQStore() {
       setSyncStatus('syncing');
       setSyncError(null);
       try {
-        if (isLocalDirty()) {
+        if (!pullOnly && isLocalDirty() && stateRef.current.revision > 2) {
           await flushPush(stateRef.current, cfg);
         }
         const resp = await pullCloudState(cfg);
@@ -184,7 +184,7 @@ export function useHQStore() {
             lessonsCache: resp.lessons ?? remote.lessonsCache,
             lessonsUpdatedAt: resp.lessonsUpdatedAt ?? remote.lessonsUpdatedAt,
           };
-          if (!isLocalDirty() || merged.revision >= stateRef.current.revision) {
+          if (pullOnly || !isLocalDirty() || merged.revision >= stateRef.current.revision) {
             setState(merged);
             saveLocalState(merged);
             setLocalDirty(false);
@@ -760,12 +760,17 @@ export function useHQStore() {
       setSettings((prev) => {
         const next: CloudSettings = { ...prev, ...patch };
         saveCloudSettings(next);
-        if (
-          (patch.endpointUrl !== undefined || patch.secretKey !== undefined) &&
-          next.endpointUrl &&
-          next.secretKey
-        ) {
-          void syncNow(next);
+        const keyChanged =
+          patch.secretKey !== undefined && patch.secretKey.trim() !== prev.secretKey.trim();
+        const urlChanged =
+          patch.endpointUrl !== undefined && patch.endpointUrl.trim() !== prev.endpointUrl.trim();
+        if ((keyChanged || urlChanged) && next.endpointUrl && next.secretKey) {
+          if (pushTimerRef.current) {
+            window.clearTimeout(pushTimerRef.current);
+            pushTimerRef.current = null;
+          }
+          setLocalDirty(false);
+          void syncNow(next, true);
         } else if (!next.endpointUrl || !next.secretKey) {
           setSyncStatus('local');
         }

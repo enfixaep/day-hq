@@ -338,10 +338,48 @@ function icloudDeleteEvent(cfg, eventUid) {
 }
 
 // ============================================================================
-// ИИ-РАЗБОР ТЕКСТА И ГОЛОСОВЫХ ЧЕРЕЗ GEMINI FLASH (24/7 В ОБЛАКЕ)
+// ИИ-РАЗБОР ТЕКСТА И ГОЛОСОВЫХ ЧЕРЕЗ GEMINI FLASH (CREATE / UPDATE / DELETE)
 // ============================================================================
 
-function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary) {
+function normalizeCompareTitle(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-zа-я0-9\s]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function titlesLookSame(a, b) {
+  const na = normalizeCompareTitle(a);
+  const nb = normalizeCompareTitle(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na.length >= 6 && nb.length >= 6 && (na.indexOf(nb) !== -1 || nb.indexOf(na) !== -1)) return true;
+  return false;
+}
+
+function buildExistingItemsContext(state, todayIso) {
+  const lines = [];
+  (state.customEvents || []).forEach(function (e) {
+    if (e.date >= todayIso) {
+      lines.push('[id=' + e.id + '] kind=event ' + e.date + ' ' + e.startTime + '-' + e.endTime + ' "' + e.title + '"');
+    }
+  });
+  (state.tasks || []).forEach(function (t) {
+    if (!t.done && t.date >= todayIso) {
+      lines.push('[id=' + t.id + '] kind=task ' + t.date + ' ' + (t.startTime || '') + '-' + (t.endTime || '') + ' "' + t.title + '"');
+    }
+  });
+  (state.deadlines || []).forEach(function (d) {
+    if (!d.done) {
+      lines.push('[id=' + d.id + '] kind=deadline до ' + d.dueDate + ' "' + d.title + '"');
+    }
+  });
+  return lines.slice(-25).join('\n');
+}
+
+function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText) {
   if (!cfg || !cfg.geminiApiKey) return null;
 
   const todayIso = fmtISO(nowDate);
@@ -352,14 +390,19 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
   const sysPrompt =
     'Ты — личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
     'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + '.\n' +
-    (busySummary ? 'Ближайшие занятые часы:\n' + busySummary + '\n' : '') +
-    'Разбери входящее сообщение (текст или голосовое) на 1 или несколько аккуратных элементов и верни СТРОГО JSON:\n' +
+    (busySummary ? 'Ближайшие пары и занятые часы:\n' + busySummary + '\n' : '') +
+    (existingContext ? 'УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ ПОЛЬЗОВАТЕЛЯ (используй их id для правок и удаления!):\n' + existingContext + '\n' : '') +
+    (lastItemText ? 'ТОЛЬКО ЧТО ДОБАВЛЕНО/ИЗМЕНЕНО (если пользователь говорит "ой, не до 20 а до 21", "поменяй", "исправь", "перенеси", "отмени" — это про эту запись!):\n' + lastItemText + '\n' : '') +
+    (replyText ? 'Пользователь ОТВЕТИЛ (reply) на сообщение бота:\n' + replyText + '\n' : '') +
+    'Разбери входящее сообщение (текст или голосовое) на 1 или несколько действий и верни СТРОГО JSON:\n' +
     '{\n' +
     '  "transcript": "точный расшифрованный текст (если было голосовое, иначе исходный текст)",\n' +
     '  "items": [\n' +
     '    {\n' +
+    '      "op": "create" | "update" | "delete",\n' +
+    '      "targetId": "точный id из списка УЖЕ СУЩЕСТВУЮЩИХ ЗАПИСЕЙ для update/delete, иначе null",\n' +
     '      "kind": "event" | "task" | "deadline" | "inbox",\n' +
-    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки и разговорный стиль, убери слова-маркеры даты/времени)",\n' +
+    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки, убери маркеры даты/времени)",\n' +
     '      "tag": "Учёба" | "Быт" | "Зал" | "Личное",\n' +
     '      "date": "YYYY-MM-DD" или null,\n' +
     '      "startTime": "HH:MM" или null,\n' +
@@ -371,12 +414,14 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
     '    }\n' +
     '  ]\n' +
     '}\n' +
-    'Правила классификации:\n' +
-    '1. kind="event": записи, встречи, стрижка, врач, стоматолог, гости, поездки, консультации, звонки с фиксированным временем (это событие календаря, НЕ задача с галочкой). Если указано только начало (напр. "в 16 00"), поставь endTime через 60 мин.\n' +
-    '2. kind="deadline": учебные сдачи, проекты, курсовые, макеты, рефераты, экзамены с датой сдачи. Для M/L добавь 3-4 конкретных шага в subtasks.\n' +
-    '3. kind="task": гибкие дела/поручения с галочкой ("купить ватман", "вычертить разрез", "сходить в зал", "убраться"). Если время не названо — оставь startTime:null и endTime:null.\n' +
-    '4. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль/идею на потом без постановки в план.\n' +
-    '5. Если человек написал ночью (00:00–04:59) "завтра в 16:00", имей в виду ближайший день, а не через сутки.';
+    'КРИТИЧЕСКИЕ ПРАВИЛА:\n' +
+    '1. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: Если пользователь уточняет время/длительность/дату/название уже существующего события или задачи (например: "не до 20, а до 21", "перенеси прогулку на 20:00", "ой, постричься в 17", "поменяй время", "не с пацанами, а с Артёмом") — ОБЯЗАТЕЛЬНО ставь op="update" и точный targetId этой записи! НИКОГДА не создавай дубль.\n' +
+    '2. УДАЛЕНИЕ: Если пользователь говорит "удали", "отмени", "убери", "не пойду на..." про существующую запись — ставь op="delete" и её targetId.\n' +
+    '3. kind="event": записи, встречи, прогулки, стрижка, врач, гости, поездки, консультации с фиксированным временем (это календарь, НЕ задача с галочкой). Если указано только начало — ставь endTime через 60 мин.\n' +
+    '4. kind="deadline": учебные сдачи, проекты, курсовые, макеты, рефераты, экзамены с датой сдачи. Для M/L добавь 3-4 шага в subtasks.\n' +
+    '5. kind="task": гибкие дела с галочкой ("купить ватман", "вычертить разрез", "сходить в зал"). Если время не названо — оставь startTime:null и endTime:null.\n' +
+    '6. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль на потом без постановки в план.\n' +
+    '7. При op="update" сохраняй нетронутые поля (title, date, startTime) такими же, как в существующей записи, меняя только то, что исправил пользователь.';
 
   const parts = [{ text: sysPrompt }];
   if (audioBase64 && audioMime) {
@@ -466,7 +511,7 @@ function buildCompactBusySummary(state, lessons, nowDate) {
  * - deadline -> в deadlines с подзадачами
  * - inbox -> в inbox (если явно идея на потом)
  */
-function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel) {
+function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel, replyText) {
   const now = new Date();
   const todayIso = fmtISO(now);
   const icsInfo = getCombinedIcsLessons(state, false);
@@ -478,8 +523,21 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
   state.inbox = Array.isArray(state.inbox) ? state.inbox : [];
 
+  const cache = CacheService.getScriptCache();
+  const lastItemRaw = cache.get('last_hq_item_v1') || '';
   const busySummary = buildCompactBusySummary(state, lessons, now);
-  const aiRes = classifyWithGemini(cfg, text, audioBase64, audioMime, now, busySummary);
+  const existingContext = buildExistingItemsContext(state, todayIso);
+  const aiRes = classifyWithGemini(
+    cfg,
+    text,
+    audioBase64,
+    audioMime,
+    now,
+    busySummary,
+    existingContext,
+    lastItemRaw,
+    replyText || ''
+  );
 
   let transcript = text || '';
   let items = [];
@@ -493,6 +551,8 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     const fb = parseRussianItem(text, now.toISOString(), now);
     items = [
       {
+        op: 'create',
+        targetId: null,
         kind: fb.isDeadline ? 'deadline' : fb.startTime ? 'event' : 'task',
         title: fb.title,
         tag: fb.tag,
@@ -512,12 +572,174 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   const placed = [];
 
   items.forEach(function (it) {
+    let op = String(it.op || 'create').toLowerCase();
+    let targetId = it.targetId ? String(it.targetId).trim() : null;
     const kind = String(it.kind || 'task').toLowerCase();
     const title = String(it.title || text || 'Дело').trim();
     const tag = ['Учёба', 'Быт', 'Зал', 'Личное'].indexOf(it.tag) !== -1 ? it.tag : detectTag(title);
     const dur = Math.max(30, Math.min(240, Number(it.durationMins) || 60));
 
-    // 1. Встреча / событие календаря
+    // --- ОПЕРАЦИЯ DELETE: удаляем из state и iCloud ---
+    if (op === 'delete' && targetId) {
+      let removedTitle = title;
+      let icUid = null;
+      let found = false;
+
+      state.customEvents = state.customEvents.filter(function (e) {
+        if (e.id === targetId) {
+          removedTitle = e.title;
+          icUid = e.icloudUid || e.id;
+          found = true;
+          return false;
+        }
+        return true;
+      });
+      if (!found) {
+        state.tasks = state.tasks.filter(function (t) {
+          if (t.id === targetId) {
+            removedTitle = t.title;
+            icUid = t.icloudUid || t.id;
+            found = true;
+            return false;
+          }
+          return true;
+        });
+      }
+      if (!found) {
+        state.deadlines = state.deadlines.filter(function (d) {
+          if (d.id === targetId) {
+            removedTitle = d.title;
+            found = true;
+            return false;
+          }
+          return true;
+        });
+      }
+      if (icUid) icloudDeleteEvent(cfg, icUid);
+      placed.push({ op: 'delete', kind: kind, id: targetId, title: removedTitle, icloudOk: Boolean(icUid) });
+      return;
+    }
+
+    // --- СТРАХОВКА ОТ ДУБЛЕЙ: если create совпадает по названию и дате с существующей записью -> делаем update! ---
+    if (op === 'create' && (kind === 'event' || kind === 'task')) {
+      const checkDay = it.date || todayIso;
+      for (let ci = 0; ci < state.customEvents.length; ci++) {
+        const ce = state.customEvents[ci];
+        if (ce.date === checkDay && titlesLookSame(ce.title, title)) {
+          op = 'update';
+          targetId = ce.id;
+          break;
+        }
+      }
+      if (op === 'create') {
+        for (let ti = 0; ti < state.tasks.length; ti++) {
+          const tk = state.tasks[ti];
+          if (!tk.done && tk.date === checkDay && titlesLookSame(tk.title, title)) {
+            op = 'update';
+            targetId = tk.id;
+            break;
+          }
+        }
+      }
+    }
+
+    // --- ОПЕРАЦИЯ UPDATE: обновляем запись на месте и перезаписываем тот же icloudUid в iCloud! ---
+    if (op === 'update' && targetId) {
+      let existingEv = null;
+      let existingTask = null;
+      let existingDl = null;
+      state.customEvents.forEach(function (e) { if (e.id === targetId) existingEv = e; });
+      state.tasks.forEach(function (t) { if (t.id === targetId) existingTask = t; });
+      state.deadlines.forEach(function (d) { if (d.id === targetId) existingDl = d; });
+
+      if (existingEv) {
+        const oldRange = existingEv.date + ' ' + existingEv.startTime + '–' + existingEv.endTime;
+        existingEv.title = title || existingEv.title;
+        existingEv.date = it.date || existingEv.date;
+        existingEv.startTime = it.startTime || existingEv.startTime;
+        if (it.endTime) {
+          existingEv.endTime = it.endTime;
+        } else if (it.startTime) {
+          const sm = toMins(existingEv.startTime);
+          existingEv.endTime = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
+        }
+        if (it.location) existingEv.location = it.location;
+        const icUid = existingEv.icloudUid || existingEv.id;
+        const icRes = icloudPutEvent(cfg, {
+          uid: icUid,
+          title: existingEv.title,
+          date: existingEv.date,
+          startTime: existingEv.startTime,
+          endTime: existingEv.endTime,
+          location: existingEv.location || '',
+          description: 'Событие (' + tag + ') · Штаб дня',
+        });
+        if (icRes.ok) existingEv.icloudUid = icRes.icloudUid;
+        placed.push({
+          op: 'update',
+          kind: 'event',
+          id: existingEv.id,
+          title: existingEv.title,
+          tag: tag,
+          date: existingEv.date,
+          startTime: existingEv.startTime,
+          endTime: existingEv.endTime,
+          oldRange: oldRange,
+          icloudOk: icRes.ok,
+        });
+        return;
+      }
+
+      if (existingTask) {
+        const oldRange = existingTask.date + ' ' + (existingTask.startTime || '') + '–' + (existingTask.endTime || '');
+        existingTask.title = title || existingTask.title;
+        existingTask.tag = tag || existingTask.tag;
+        existingTask.date = it.date || existingTask.date;
+        if (it.startTime) {
+          existingTask.startTime = it.startTime;
+          existingTask.endTime = it.endTime || fromMins(Math.min(23 * 60 + 55, (toMins(it.startTime) || 600) + dur));
+        }
+        const icUid = existingTask.icloudUid || existingTask.id;
+        const icRes = icloudPutEvent(cfg, {
+          uid: icUid,
+          title: '▫️ ' + existingTask.title,
+          date: existingTask.date,
+          startTime: existingTask.startTime,
+          endTime: existingTask.endTime,
+          description: 'Слот задачи (' + existingTask.tag + ') · Штаб дня',
+        });
+        if (icRes.ok) existingTask.icloudUid = icRes.icloudUid;
+        placed.push({
+          op: 'update',
+          kind: 'task',
+          id: existingTask.id,
+          title: existingTask.title,
+          tag: existingTask.tag,
+          date: existingTask.date,
+          startTime: existingTask.startTime,
+          endTime: existingTask.endTime,
+          oldRange: oldRange,
+          icloudOk: icRes.ok,
+        });
+        return;
+      }
+
+      if (existingDl) {
+        existingDl.title = title || existingDl.title;
+        if (it.date) existingDl.dueDate = it.date;
+        placed.push({
+          op: 'update',
+          kind: 'deadline',
+          id: existingDl.id,
+          title: existingDl.title,
+          dueDate: existingDl.dueDate,
+          size: existingDl.size,
+        });
+        return;
+      }
+    }
+
+    // 1. Встреча / событие календаря (create)
     if (kind === 'event') {
       let targetDay = it.date || todayIso;
       let sTime = it.startTime;
@@ -737,10 +959,25 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   state.revision = (state.revision || 1) + 1;
   state.updatedAt = now.toISOString();
 
+  // Сохраняем последний созданный/обновлённый элемент в кэш на 20 мин для голосовых правок вдогонку
+  if (placed.length > 0) {
+    const lastP = placed[placed.length - 1];
+    if (lastP.op !== 'delete' && lastP.id) {
+      const memLine =
+        '[id=' + lastP.id + '] kind=' + lastP.kind + ' ' +
+        (lastP.date || lastP.dueDate || '') + ' ' +
+        (lastP.startTime ? lastP.startTime + '-' + (lastP.endTime || '') + ' ' : '') +
+        '"' + lastP.title + '"';
+      cache.put('last_hq_item_v1', memLine, 1200);
+    }
+  }
+
   const logParts = placed.map(function (p) {
-    if (p.kind === 'event') return 'Календарь ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
-    if (p.kind === 'task') return 'Слот ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
-    if (p.kind === 'deadline') return 'Дедлайн ' + p.dueDate + ' «' + p.title + '»';
+    const pref = p.op === 'update' ? 'Обновлено: ' : p.op === 'delete' ? 'Удалено: ' : '';
+    if (p.op === 'delete') return pref + '«' + p.title + '»';
+    if (p.kind === 'event') return pref + 'Календарь ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
+    if (p.kind === 'task') return pref + 'Слот ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
+    if (p.kind === 'deadline') return pref + 'Дедлайн ' + p.dueDate + ' «' + p.title + '»';
     return 'Входящие «' + p.title + '»';
   });
 
@@ -1681,13 +1918,16 @@ function handleTelegramUpdate(upd, cfg) {
   lock.waitLock(20000);
   try {
     const state = readDriveState();
+    const replyContext =
+      msg.reply_to_message && msg.reply_to_message.text ? String(msg.reply_to_message.text).slice(0, 250) : '';
     const res = processIncomingInstant(
       state,
       cfg,
       inputText,
       audioB64,
       audioMime,
-      audioB64 ? 'Telegram-голос' : 'Telegram'
+      audioB64 ? 'Telegram-голос' : 'Telegram',
+      replyContext
     );
 
     if (!res.placed || !res.placed.length) {
@@ -1702,7 +1942,21 @@ function handleTelegramUpdate(upd, cfg) {
 
     res.placed.forEach(function (p) {
       const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
-      if (p.kind === 'event') {
+      if (p.op === 'delete') {
+        replyLines.push('🗑 *Удалено*' + icBadge + ':\n' + p.title);
+      } else if (p.op === 'update' && p.kind === 'event') {
+        replyLines.push(
+          '✏️ *Обновлено в календаре* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
+            p.title
+        );
+      } else if (p.op === 'update' && p.kind === 'task') {
+        replyLines.push(
+          '✏️ *Обновлён слот* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
+            p.title
+        );
+      } else if (p.op === 'update' && p.kind === 'deadline') {
+        replyLines.push('✏️ *Обновлён дедлайн* (`до ' + p.dueDate + '`)\n' + p.title);
+      } else if (p.kind === 'event') {
         replyLines.push(
           '📅 *В календарь* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
             p.title
@@ -1726,7 +1980,10 @@ function handleTelegramUpdate(upd, cfg) {
       }
     });
 
-    const kb = res.placed.length === 1 ? buildItemQuickActionsKeyboard(res.placed[0]) : null;
+    const kb =
+      res.placed.length === 1 && res.placed[0].op !== 'delete'
+        ? buildItemQuickActionsKeyboard(res.placed[0])
+        : null;
     tgSend(token, chatId, replyLines.join('\n\n'), kb);
   } finally {
     lock.releaseLock();
