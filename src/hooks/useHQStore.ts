@@ -21,6 +21,7 @@ import {
   todayISO,
 } from '../lib/dates';
 import { parseICSLessons } from '../lib/ics';
+import { parseNaturalRussianTask } from '../lib/nlp';
 import {
   isLocalDirty,
   loadCloudSettings,
@@ -460,13 +461,18 @@ export function useHQStore() {
       mutate((prev) => {
         const item = prev.inbox.find((i) => i.id === inboxId);
         if (!item) return prev;
+        const parsed = parseNaturalRussianTask(item.text, item.createdAt, item.tag || 'Учёба');
+        const targetDate = parsed.date || today;
         const allCal = getUnifiedCalendarEvents(prev);
-        const slot = findSmartSlotForDay(today, allCal, prev.tasks, 60);
+        const slot =
+          parsed.startTime && parsed.endTime
+            ? { startTime: parsed.startTime, endTime: parsed.endTime }
+            : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
         const newTask: ScheduledTask = {
           id: uid('tsk'),
-          title: item.text,
-          tag: item.tag || 'Учёба',
-          date: today,
+          title: parsed.title,
+          tag: parsed.tag,
+          date: targetDate,
           startTime: slot.startTime,
           endTime: slot.endTime,
           done: false,
