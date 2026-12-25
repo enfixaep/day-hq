@@ -318,6 +318,8 @@ export interface DayWorkload {
   date: string;
   lessonHours: number;
   lessonCount: number;
+  eventHours: number;
+  eventCount: number;
   taskHours: number;
   deadlinePressureHours: number;
   totalHours: number;
@@ -359,7 +361,10 @@ export function compute14DayWorkload(
   }
 
   return days.map((date) => {
-    const dayLessons = lessons.filter((l) => l.date === date);
+    const dayAllCal = lessons.filter((l) => l.date === date);
+    const dayLessons = dayAllCal.filter((l) => !l.source || l.source === 'icloud');
+    const dayEvents = dayAllCal.filter((l) => l.source === 'manual' || l.source === 'gcal');
+
     let lessonMins = 0;
     for (const l of dayLessons) {
       const s = timeToMinutes(l.startTime);
@@ -367,6 +372,14 @@ export function compute14DayWorkload(
       lessonMins += s !== null && e !== null && e > s ? e - s : 90;
     }
     const lessonHours = lessonMins / 60;
+
+    let eventMins = 0;
+    for (const ev of dayEvents) {
+      const s = timeToMinutes(ev.startTime);
+      const e = timeToMinutes(ev.endTime);
+      eventMins += s !== null && e !== null && e > s ? e - s : 60;
+    }
+    const eventHours = eventMins / 60;
 
     const dayTasks = tasks.filter((t) => t.date === date && !t.done);
     let taskMins = 0;
@@ -377,7 +390,7 @@ export function compute14DayWorkload(
     }
     const taskHours = taskMins / 60;
     const deadlinePressureHours = pressureMap[date] || 0;
-    const totalHours = Number((lessonHours + taskHours + deadlinePressureHours).toFixed(1));
+    const totalHours = Number((lessonHours + eventHours + taskHours + deadlinePressureHours).toFixed(1));
 
     let level: DayWorkload['level'] = 'calm';
     if (totalHours >= 8.5) level = 'overload';
@@ -388,6 +401,8 @@ export function compute14DayWorkload(
       date,
       lessonHours: Number(lessonHours.toFixed(1)),
       lessonCount: dayLessons.length,
+      eventHours: Number(eventHours.toFixed(1)),
+      eventCount: dayEvents.length,
       taskHours: Number(taskHours.toFixed(1)),
       deadlinePressureHours: Number(deadlinePressureHours.toFixed(1)),
       totalHours,

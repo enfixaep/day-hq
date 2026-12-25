@@ -164,7 +164,11 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
               {LEVEL_TEXT[selectedDayInfo.level]}
             </span>
             <span className="tabular-nums text-[var(--text-secondary)]">
-              Пары: {selectedDayInfo.lessonCount} ({selectedDayInfo.lessonHours} ч) · Задачи/сдачи: ~
+              Пары: {selectedDayInfo.lessonCount} ({selectedDayInfo.lessonHours} ч)
+              {selectedDayInfo.eventCount > 0
+                ? ` · Планы: ${selectedDayInfo.eventCount} (${selectedDayInfo.eventHours} ч)`
+                : ''}
+              {' · '}Задачи/сдачи: ~
               {(selectedDayInfo.taskHours + selectedDayInfo.deadlinePressureHours).toFixed(1)} ч
             </span>
           </div>
