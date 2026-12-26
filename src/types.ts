@@ -6,6 +6,22 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type CalendarSource = 'icloud' | 'gcal' | 'manual';
 
+export type MemoryCategory =
+  | 'people'
+  | 'slang'
+  | 'study'
+  | 'places'
+  | 'habits'
+  | 'preferences';
+
+export interface MemoryFact {
+  id: string;
+  category: MemoryCategory;
+  key: string;
+  fact: string;
+  updatedAt: string;
+}
+
 export interface Subtask {
   id: string;
   title: string;
@@ -17,6 +33,7 @@ export interface InboxItem {
   text: string;
   tag?: TaskTag;
   createdAt: string;
+  updatedAt?: string;
   source?: 'pwa' | 'shortcut' | 'agent';
 }
 
@@ -38,6 +55,7 @@ export interface ScheduledTask {
   gcalEventId?: string;
   icloudUid?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface DeadlineItem {
@@ -51,6 +69,7 @@ export interface DeadlineItem {
   done: boolean;
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type HabitFrequency = 'daily' | 'weekly';
@@ -66,6 +85,7 @@ export interface HabitConfig {
   /** Auto-check when built-in focus timer finishes */
   autoOnFocusComplete?: boolean;
   order: number;
+  updatedAt?: string;
 }
 
 export interface LessonBlock {
@@ -81,6 +101,7 @@ export interface LessonBlock {
   source?: CalendarSource;
   gcalEventId?: string;
   icloudUid?: string;
+  updatedAt?: string;
 }
 
 export interface AgentLogEntry {
@@ -103,12 +124,18 @@ export interface HQState {
   habits: HabitConfig[];
   /** Map of YYYY-MM-DD -> array of completed habit IDs */
   habitLogs: Record<string, string[]>;
+  /** Per-day timestamps for conflict-free multi-device habit merging */
+  habitLogsUpdatedAt?: Record<string, string>;
   /** Cached 16-day parsed events from iCloud .ics + Google Calendar */
   lessonsCache: LessonBlock[];
   /** External Google Calendar events synced by Antigravity */
   gcalEventsCache?: LessonBlock[];
-  /** Fixed schedule events added directly inside the PWA Schedule tab */
+  /** Fixed schedule events added directly inside the PWA or Telegram */
   customEvents?: LessonBlock[];
+  /** Persistent long-term personal memory shared with @enfix_dayhq_bot (up to 250 facts) */
+  memory?: MemoryFact[];
+  /** Rolling tombstone IDs (last 300) preventing stale-device resurrections */
+  deletedIds?: string[];
   lessonsUpdatedAt?: string;
   agentLogs: AgentLogEntry[];
 }
@@ -121,8 +148,14 @@ export interface CloudSettings {
 
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'offline' | 'error';
 
-export interface PendingMutation {
-  id: string;
-  timestamp: string;
-  description: string;
+export interface CloudHealthReport {
+  ok: boolean;
+  version?: number;
+  reminderLeadMins?: number;
+  serverTime?: string;
+  timezone?: string;
+  revision?: number;
+  triggers?: Array<{ handler: string; source: string; eventType: string }>;
+  integrations?: { telegram: boolean; icloud: boolean; gemini: boolean };
+  error?: string;
 }

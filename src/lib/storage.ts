@@ -1,5 +1,5 @@
 import { createInitialState } from '../defaults';
-import { CloudSettings, HQState, LessonBlock } from '../types';
+import { CloudHealthReport, CloudSettings, HQState, LessonBlock } from '../types';
 
 const STATE_KEY = 'day_hq_state_v1';
 const SETTINGS_KEY = 'day_hq_settings_v1';
@@ -7,6 +7,9 @@ const DIRTY_KEY = 'day_hq_dirty_v1';
 const DISMISSED_INBOX_KEY = 'day_hq_dismissed_inbox_v1';
 const IDB_NAME = 'day_hq_idb';
 const IDB_STORE = 'kv';
+
+const DEFAULT_ENDPOINT_URL =
+  'https://script.google.com/macros/s/AKfycbwD7Xri7bpg1z56qt7gVUrAKJhlobIS5yViGVX9J_ElvtjB88SD1x-x-NNrtY5a6oap/exec';
 
 function openIDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -56,6 +59,31 @@ async function idbGet<T>(key: string): Promise<T | null> {
   });
 }
 
+/**
+ * Allows the local Windows Desktop App launcher to pass `#auth=<secretKey>`
+ * via URL fragment (never sent over HTTP) for instant zero-setup sign-in,
+ * immediately stripping the hash from window.location.
+ */
+function consumeUrlHashAuth(): string | null {
+  if (typeof window === 'undefined' || !window.location.hash) return null;
+  try {
+    const hash = window.location.hash.slice(1);
+    const params = new URLSearchParams(hash);
+    const key = params.get('auth')?.trim() || null;
+    if (key) {
+      window.history.replaceState(
+        null,
+        '',
+        window.location.pathname + window.location.search
+      );
+      return key;
+    }
+  } catch {
+    // ignore malformed hash
+  }
+  return null;
+}
+
 export function loadLocalStateSync(): HQState {
   try {
     const raw = localStorage.getItem(STATE_KEY);
@@ -93,24 +121,34 @@ export function saveLocalState(state: HQState): void {
   void idbSet(STATE_KEY, state);
 }
 
-const DEFAULT_ENDPOINT_URL =
-  'https://script.google.com/macros/s/AKfycbwD7Xri7bpg1z56qt7gVUrAKJhlobIS5yViGVX9J_ElvtjB88SD1x-x-NNrtY5a6oap/exec';
-
 export function loadCloudSettings(): CloudSettings {
+  const hashKey = consumeUrlHashAuth();
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<CloudSettings>;
-      return {
+      const merged: CloudSettings = {
         endpointUrl: parsed.endpointUrl || DEFAULT_ENDPOINT_URL,
-        secretKey: parsed.secretKey || '',
+        secretKey: hashKey || parsed.secretKey || '',
         theme: parsed.theme || 'system',
       };
+      if (hashKey && hashKey !== parsed.secretKey) {
+        saveCloudSettings(merged);
+      }
+      return merged;
     }
   } catch {
     // ignore
   }
-  return { endpointUrl: DEFAULT_ENDPOINT_URL, secretKey: '', theme: 'system' };
+  const initial: CloudSettings = {
+    endpointUrl: DEFAULT_ENDPOINT_URL,
+    secretKey: hashKey || '',
+    theme: 'system',
+  };
+  if (hashKey) {
+    saveCloudSettings(initial);
+  }
+  return initial;
 }
 
 export function saveCloudSettings(settings: CloudSettings): void {
@@ -172,9 +210,15 @@ export function normalizeState(s: Partial<HQState>): HQState {
     deadlines: Array.isArray(s.deadlines) ? s.deadlines : [],
     habits: Array.isArray(s.habits) && s.habits.length > 0 ? s.habits : fallback.habits,
     habitLogs: s.habitLogs && typeof s.habitLogs === 'object' ? s.habitLogs : {},
+    habitLogsUpdatedAt:
+      s.habitLogsUpdatedAt && typeof s.habitLogsUpdatedAt === 'object'
+        ? s.habitLogsUpdatedAt
+        : {},
     lessonsCache: Array.isArray(s.lessonsCache) ? s.lessonsCache : [],
     gcalEventsCache: Array.isArray(s.gcalEventsCache) ? s.gcalEventsCache : [],
     customEvents: Array.isArray(s.customEvents) ? s.customEvents : [],
+    memory: Array.isArray(s.memory) ? s.memory : [],
+    deletedIds: Array.isArray(s.deletedIds) ? s.deletedIds.slice(-300) : [],
     lessonsUpdatedAt: s.lessonsUpdatedAt,
     agentLogs: Array.isArray(s.agentLogs) ? s.agentLogs : [],
   };
@@ -182,6 +226,8 @@ export function normalizeState(s: Partial<HQState>): HQState {
 
 export interface RemoteSyncResponse {
   ok: boolean;
+  version?: number;
+  revision?: number;
   error?: string;
   state?: HQState;
   inbox?: HQState['inbox'];
@@ -190,10 +236,43 @@ export interface RemoteSyncResponse {
   mode?: 'instant' | 'inbox';
 }
 
-/**
- * Sends raw Russian text to cloud Gemini Flash for instant classification
- * (event -> Calendar + iCloud, task -> free slot + iCloud, deadline -> Deadlines).
- */
+export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
+  const url = new URL(settings.endpointUrl.trim());
+  url.searchParams.set('action', 'pull');
+  url.searchParams.set('key', settings.secretKey.trim());
+
+  const res = await fetch(url.toString(), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as RemoteSyncResponse;
+}
+
+export async function pushCloudState(
+  settings: CloudSettings,
+  state: HQState,
+  restoredIds: string[] = []
+): Promise<RemoteSyncResponse> {
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'push',
+      key: settings.secretKey.trim(),
+      state,
+      dismissedInboxIds: loadDismissedInboxIds(),
+      restoredIds,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as RemoteSyncResponse;
+}
+
 export async function smartAddCloudItem(
   settings: CloudSettings,
   text: string,
@@ -215,9 +294,39 @@ export async function smartAddCloudItem(
   return (await res.json()) as RemoteSyncResponse;
 }
 
-/**
- * Background fire-and-forget sync of a single event/task directly into iCloud CalDAV.
- */
+export async function fetchCloudHealth(
+  settings: CloudSettings
+): Promise<CloudHealthReport> {
+  const url = new URL(settings.endpointUrl.trim());
+  url.searchParams.set('action', 'health');
+  url.searchParams.set('key', settings.secretKey.trim());
+  const res = await fetch(url.toString(), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as CloudHealthReport;
+}
+
+export async function sendTestTelegramReminder(
+  settings: CloudSettings
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'test.reminder',
+      key: settings.secretKey.trim(),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as { ok: boolean; error?: string };
+}
+
 export async function syncEventToICloud(
   settings: CloudSettings,
   event: {
@@ -246,9 +355,6 @@ export async function syncEventToICloud(
   }
 }
 
-/**
- * Background delete of an event/task from iCloud CalDAV.
- */
 export async function deleteEventFromICloud(
   settings: CloudSettings,
   icloudUid: string
@@ -267,46 +373,4 @@ export async function deleteEventFromICloud(
   } catch {
     // non-blocking background iCloud delete
   }
-}
-
-/**
- * Fetches latest cloud state + server-parsed iCloud .ics schedule from Google Apps Script.
- */
-export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
-  const url = new URL(settings.endpointUrl.trim());
-  url.searchParams.set('action', 'pull');
-  url.searchParams.set('key', settings.secretKey.trim());
-
-  const res = await fetch(url.toString(), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  return (await res.json()) as RemoteSyncResponse;
-}
-
-/**
- * Pushes local optimistic state to Google Apps Script (using text/plain to avoid CORS preflight on GAS!).
- */
-export async function pushCloudState(
-  settings: CloudSettings,
-  state: HQState
-): Promise<RemoteSyncResponse> {
-  const res = await fetch(settings.endpointUrl.trim(), {
-    method: 'POST',
-    // Google Apps Script Web Apps handle text/plain POST without CORS OPTIONS failure!
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      action: 'push',
-      key: settings.secretKey.trim(),
-      state,
-      dismissedInboxIds: loadDismissedInboxIds(),
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  return (await res.json()) as RemoteSyncResponse;
 }

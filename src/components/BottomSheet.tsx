@@ -22,15 +22,15 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({ open, onClose, title, 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[1.5px] animate-fade-in"
+      className="fixed inset-0 z-50 flex items-end sm:items-center sm:p-4 justify-center bg-black/40 backdrop-blur-[1.5px] animate-fade-in"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-t-[22px] border-t border-[var(--border)] bg-[var(--bg-elevated)] shadow-2xl animate-sheet-up safe-sheet-bottom max-h-[88dvh] flex flex-col"
+        className="w-full max-w-lg rounded-t-[22px] sm:rounded-2xl border-t sm:border border-[var(--border)] bg-[var(--bg-elevated)] shadow-2xl animate-sheet-up safe-sheet-bottom sm:pb-4 max-h-[88dvh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex flex-col items-center pt-2.5 pb-1 px-5 shrink-0">
-          <div className="h-1 w-9 rounded-full bg-[var(--border-strong)] mb-3" />
+        <div className="flex flex-col items-center pt-2.5 sm:pt-3.5 pb-1 px-5 shrink-0">
+          <div className="h-1 w-9 rounded-full bg-[var(--border-strong)] mb-3 sm:hidden" />
           {title && (
             <div className="w-full flex items-center justify-between pb-2.5 border-b border-[var(--border)]">
               <h3 className="text-[16px] font-semibold tracking-tight text-[var(--text)]">

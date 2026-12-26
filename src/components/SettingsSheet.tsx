@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, Pencil, Plus, Trash2, Upload } from 'lucide-react';
-import { CloudSettings, HabitConfig, HabitFrequency, ThemeMode } from '../types';
+import { Bell, CheckCircle2, Eye, EyeOff, Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import {
+  CloudHealthReport,
+  CloudSettings,
+  HabitConfig,
+  HabitFrequency,
+  ThemeMode,
+} from '../types';
+import { fetchCloudHealth } from '../lib/storage';
 import { BottomSheet } from './BottomSheet';
 
 interface SettingsSheetProps {
@@ -17,6 +24,7 @@ interface SettingsSheetProps {
   onImportIcsFile: (icsText: string) => number;
   onUpdateCloudSettings: (patch: Partial<CloudSettings>) => void;
   onSetTheme: (theme: ThemeMode) => void;
+  onTestReminder: () => Promise<boolean>;
 }
 
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
@@ -33,6 +41,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onImportIcsFile,
   onUpdateCloudSettings,
   onSetTheme,
+  onTestReminder,
 }) => {
   const [tab, setTab] = useState<'habits' | 'cloud'>('habits');
 
@@ -50,6 +59,23 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [icsInput, setIcsInput] = useState(icsUrl);
   const [extraIcsInput, setExtraIcsInput] = useState(extraIcsUrl);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [health, setHealth] = useState<CloudHealthReport | null>(null);
+  const [testingPush, setTestingPush] = useState(false);
+
+  useEffect(() => {
+    if (!open || tab !== 'cloud' || !settings.endpointUrl || !settings.secretKey) return;
+    let active = true;
+    void fetchCloudHealth(settings)
+      .then((rep) => {
+        if (active && rep.ok) setHealth(rep);
+      })
+      .catch(() => {
+        // ignore offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, tab, settings]);
 
   useEffect(() => {
     setEndpointInput(settings.endpointUrl);
@@ -417,6 +443,42 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 />
               </label>
             </div>
+
+            {settings.secretKey && (
+              <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
+                    <CheckCircle2 className="w-4 h-4 text-[var(--ok)]" />
+                    <span>Автоматика 24/7 в облаке</span>
+                  </div>
+                  {health?.version && (
+                    <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                      ядро v{health.version} · триггеров: {health.triggers?.length ?? 4}/4
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                  • Напоминания в Telegram и iCloud: <strong>за 1 час</strong> до начала
+                  <br />• Утренний план: <strong>06:00</strong> · Привычки: <strong>21:30</strong> · Перенос гибких задач: <strong>22:00</strong>
+                </div>
+                <button
+                  type="button"
+                  disabled={testingPush}
+                  onClick={() => {
+                    setTestingPush(true);
+                    void onTestReminder().finally(() => setTestingPush(false));
+                  }}
+                  className="w-full h-9 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-98 disabled:opacity-50"
+                >
+                  <Bell className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>
+                    {testingPush
+                      ? 'Отправляю в Telegram...'
+                      : 'Прислать тестовое уведомление в Telegram'}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {savedNotice && (
               <div className="rounded-xl bg-[var(--ok-soft)] px-3 py-2 text-[12.5px] text-[var(--ok)]">

@@ -7,6 +7,8 @@ import {
   HabitFrequency,
   HQState,
   LessonBlock,
+  MemoryCategory,
+  MemoryFact,
   ScheduledTask,
   SyncStatus,
   TaskTag,
@@ -34,6 +36,7 @@ import {
   recoverFromIndexedDB,
   saveCloudSettings,
   saveLocalState,
+  sendTestTelegramReminder,
   setLocalDirty,
   smartAddCloudItem,
   syncEventToICloud,
@@ -41,6 +44,12 @@ import {
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function withTombstone(prev: HQState, deletedId: string): string[] {
+  const cur = prev.deletedIds || [];
+  if (cur.includes(deletedId)) return cur.slice(-300);
+  return [...cur, deletedId].slice(-300);
 }
 
 export function useHQStore() {
@@ -59,8 +68,12 @@ export function useHQStore() {
   settingsRef.current = settings;
   const pushTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const restoredIdsRef = useRef<string[]>([]);
+  const mutationSeqRef = useRef(0);
+
   const undoSnapshotRef = useRef<{
     state: HQState;
+    restoredId?: string;
     restoreICloud?: {
       icloudUid: string;
       title: string;
@@ -77,6 +90,7 @@ export function useHQStore() {
       message: string,
       undoPayload?: {
         state: HQState;
+        restoredId?: string;
         restoreICloud?: {
           icloudUid: string;
           title: string;
@@ -94,7 +108,7 @@ export function useHQStore() {
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
         undoSnapshotRef.current = null;
-      }, 5000);
+      }, 5500);
     },
     []
   );
@@ -105,7 +119,6 @@ export function useHQStore() {
     undoSnapshotRef.current = null;
   }, []);
 
-  // Unified calendar events across iCloud .ics + Google Calendar + manual schedule blocks
   const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
 
   useEffect(() => {
@@ -143,27 +156,43 @@ export function useHQStore() {
       setSyncStatus('offline');
       return;
     }
+    const seqAtStart = mutationSeqRef.current;
+    const restoredBatch = restoredIdsRef.current.slice();
+    restoredIdsRef.current = [];
     setSyncStatus('syncing');
     setSyncError(null);
     try {
-      const resp = await pushCloudState(cfg, nextState);
+      const resp = await pushCloudState(cfg, nextState, restoredBatch);
       if (!resp.ok) {
         throw new Error(resp.error || 'Ошибка синхронизации');
       }
-      setLocalDirty(false);
-      if (resp.lessons || resp.inbox) {
-        const merged: HQState = {
-          ...stateRef.current,
-          inbox: Array.isArray(resp.inbox) ? resp.inbox : stateRef.current.inbox,
-          lessonsCache: resp.lessons ?? stateRef.current.lessonsCache,
-          lessonsUpdatedAt: resp.lessonsUpdatedAt || stateRef.current.lessonsUpdatedAt,
-        };
-        setState(merged);
-        saveLocalState(merged);
+      if (mutationSeqRef.current === seqAtStart) {
+        setLocalDirty(false);
+        if (resp.state) {
+          const merged = normalizeState({
+            ...resp.state,
+            lessonsCache: resp.lessons ?? resp.state.lessonsCache,
+            lessonsUpdatedAt: resp.lessonsUpdatedAt ?? resp.state.lessonsUpdatedAt,
+          });
+          setState(merged);
+          saveLocalState(merged);
+        } else if (resp.lessons || resp.inbox) {
+          const merged: HQState = {
+            ...stateRef.current,
+            inbox: Array.isArray(resp.inbox) ? resp.inbox : stateRef.current.inbox,
+            lessonsCache: resp.lessons ?? stateRef.current.lessonsCache,
+            lessonsUpdatedAt: resp.lessonsUpdatedAt || stateRef.current.lessonsUpdatedAt,
+          };
+          setState(merged);
+          saveLocalState(merged);
+        }
       }
       setSyncStatus('synced');
       setLastSyncedAt(new Date().toISOString());
     } catch (err) {
+      if (restoredBatch.length > 0) {
+        restoredIdsRef.current = Array.from(new Set([...restoredBatch, ...restoredIdsRef.current]));
+      }
       setSyncStatus(navigator.onLine ? 'error' : 'offline');
       setSyncError(err instanceof Error ? err.message : 'Сбой сети');
     }
@@ -182,13 +211,14 @@ export function useHQStore() {
       }
       pushTimerRef.current = window.setTimeout(() => {
         void flushPush(nextState, cfg);
-      }, 450);
+      }, 380);
     },
     [flushPush]
   );
 
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
+      mutationSeqRef.current += 1;
       setState((prev) => {
         const updated = updater(prev);
         const next: HQState = {
@@ -221,12 +251,14 @@ export function useHQStore() {
       try {
         if (!pullOnly && isLocalDirty() && stateRef.current.revision > 2) {
           await flushPush(stateRef.current, cfg);
+          return;
         }
+        const seqBeforePull = mutationSeqRef.current;
         const resp = await pullCloudState(cfg);
         if (!resp.ok) {
           throw new Error(resp.error || 'Неверный ключ или URL');
         }
-        if (resp.state) {
+        if (resp.state && mutationSeqRef.current === seqBeforePull) {
           const remote = normalizeState(resp.state);
           const merged: HQState = {
             ...remote,
@@ -251,7 +283,9 @@ export function useHQStore() {
 
   useEffect(() => {
     if (settings.endpointUrl && settings.secretKey) {
-      void syncNow();
+      // Always pull-first on fresh mount when revision <= 2 so new tabs/devices never overwrite cloud
+      const pullFirst = stateRef.current.revision <= 2;
+      void syncNow(undefined, pullFirst);
     }
     const onOnline = () => {
       if (settingsRef.current.endpointUrl && settingsRef.current.secretKey) {
@@ -299,10 +333,11 @@ export function useHQStore() {
         mutate((prev) => ({
           ...prev,
           inbox: [
-            { id: uid('inb'), text: trimmed, tag, createdAt: now, source: 'pwa' },
+            { id: uid('inb'), text: trimmed, tag, createdAt: now, updatedAt: now, source: 'pwa' },
             ...prev.inbox,
           ],
         }));
+        showToast('Сохранено во Входящие');
         return;
       }
 
@@ -321,9 +356,9 @@ export function useHQStore() {
             setLocalDirty(false);
             setSyncStatus('synced');
             setLastSyncedAt(new Date().toISOString());
+            showToast('Разобрано через Gemini и синхронизировано с iCloud');
           })
           .catch(() => {
-            // Offline/network fallback: place locally using Russian NLP parser
             mutate((prev) => {
               const parsed = parseNaturalRussianTask(trimmed, now, tag);
               const targetDate = parsed.date || today;
@@ -346,6 +381,7 @@ export function useHQStore() {
                     done: false,
                     subtasks: [],
                     createdAt: now,
+                    updatedAt: now,
                   },
                 ],
               };
@@ -372,6 +408,7 @@ export function useHQStore() {
           done: false,
           subtasks: [],
           createdAt: now,
+          updatedAt: now,
         };
         return {
           ...prev,
@@ -379,7 +416,7 @@ export function useHQStore() {
         };
       });
     },
-    [mutate]
+    [mutate, showToast]
   );
 
   const addTaskAtSlot = useCallback(
@@ -392,6 +429,7 @@ export function useHQStore() {
     }) => {
       const trimmed = payload.title.trim();
       if (!trimmed) return;
+      const now = new Date().toISOString();
       const taskId = uid('tsk');
       mutate((prev) => ({
         ...prev,
@@ -407,7 +445,8 @@ export function useHQStore() {
             done: false,
             subtasks: [],
             icloudUid: taskId,
-            createdAt: new Date().toISOString(),
+            createdAt: now,
+            updatedAt: now,
           },
         ],
       }));
@@ -423,9 +462,6 @@ export function useHQStore() {
     [mutate]
   );
 
-  /**
-   * Adds a fixed calendar/schedule event on `date`, syncs to iCloud, and automatically shifts colliding flexible tasks.
-   */
   const addCustomScheduleEvent = useCallback(
     (payload: {
       title: string;
@@ -436,6 +472,7 @@ export function useHQStore() {
     }) => {
       const trimmed = payload.title.trim();
       if (!trimmed) return;
+      const now = new Date().toISOString();
       const evId = uid('cal');
       const shiftedToSync: ScheduledTask[] = [];
       mutate((prev) => {
@@ -448,6 +485,7 @@ export function useHQStore() {
           endTime: payload.endTime,
           source: 'manual',
           icloudUid: evId,
+          updatedAt: now,
         };
         const nextCustom = [...(prev.customEvents || []), newEv];
         const evStart = timeToMinutes(payload.startTime);
@@ -482,6 +520,7 @@ export function useHQStore() {
             ...ct,
             startTime: slot.startTime,
             endTime: minutesToTime(sMins + dur),
+            updatedAt: now,
           };
           keptTasks.push(updatedCt);
           shiftedToSync.push(updatedCt);
@@ -526,12 +565,15 @@ export function useHQStore() {
     ) => {
       const existing = (stateRef.current.customEvents || []).find((e) => e.id === eventId);
       if (!existing) return;
+      const now = new Date().toISOString();
       const merged: LessonBlock = {
         ...existing,
         ...patch,
         title: (patch.title ?? existing.title).trim() || existing.title,
-        location: patch.location !== undefined ? patch.location.trim() || undefined : existing.location,
+        location:
+          patch.location !== undefined ? patch.location.trim() || undefined : existing.location,
         icloudUid: existing.icloudUid || existing.id,
+        updatedAt: now,
       };
       mutate((prev) => ({
         ...prev,
@@ -560,10 +602,12 @@ export function useHQStore() {
       mutate((prev) => ({
         ...prev,
         customEvents: (prev.customEvents || []).filter((e) => e.id !== eventId),
+        deletedIds: withTombstone(prev, eventId),
       }));
       void deleteEventFromICloud(settingsRef.current, icUid);
       showToast(`Удалено: «${target.title}»`, {
         state: prevSnap,
+        restoredId: eventId,
         restoreICloud: {
           icloudUid: icUid,
           title: target.title,
@@ -580,11 +624,12 @@ export function useHQStore() {
 
   const toggleTask = useCallback(
     (taskId: string) => {
+      const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.map((t) =>
           t.id === taskId
-            ? { ...t, done: !t.done, doneAt: !t.done ? new Date().toISOString() : undefined }
+            ? { ...t, done: !t.done, doneAt: !t.done ? now : undefined, updatedAt: now }
             : t
         ),
       }));
@@ -605,14 +650,23 @@ export function useHQStore() {
         mutate((prev) => ({
           ...prev,
           tasks: prev.tasks.filter((t) => t.id !== taskId),
+          deletedIds: withTombstone(prev, taskId),
           inbox: [
-            { id: uid('inb'), text: existing.title, tag: existing.tag, createdAt: now, source: 'pwa' },
+            {
+              id: uid('inb'),
+              text: existing.title,
+              tag: existing.tag,
+              createdAt: now,
+              updatedAt: now,
+              source: 'pwa',
+            },
             ...prev.inbox,
           ],
         }));
         void deleteEventFromICloud(settingsRef.current, icUid);
         showToast(`Во входящие: «${existing.title}»`, {
           state: prevSnap,
+          restoredId: taskId,
           restoreICloud:
             existing.startTime && existing.endTime
               ? {
@@ -634,7 +688,14 @@ export function useHQStore() {
         ...prev,
         tasks: prev.tasks.map((t) =>
           t.id === taskId
-            ? { ...t, date: tomorrow, startTime: slot.startTime, endTime: slot.endTime, icloudUid: icUid }
+            ? {
+                ...t,
+                date: tomorrow,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                icloudUid: icUid,
+                updatedAt: now,
+              }
             : t
         ),
       }));
@@ -667,9 +728,12 @@ export function useHQStore() {
   const updateTask = useCallback(
     (taskId: string, patch: Partial<ScheduledTask>) => {
       const existing = stateRef.current.tasks.find((t) => t.id === taskId);
+      const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
-        tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, ...patch } : t)),
+        tasks: prev.tasks.map((t) =>
+          t.id === taskId ? { ...t, ...patch, updatedAt: now } : t
+        ),
       }));
       if (
         existing &&
@@ -706,10 +770,12 @@ export function useHQStore() {
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.filter((t) => t.id !== taskId),
+        deletedIds: withTombstone(prev, taskId),
       }));
       void deleteEventFromICloud(settingsRef.current, icUid);
       showToast(`Удалена задача: «${target.title}»`, {
         state: prevSnap,
+        restoredId: taskId,
         restoreICloud:
           target.startTime && target.endTime
             ? {
@@ -730,6 +796,9 @@ export function useHQStore() {
     const snap = undoSnapshotRef.current;
     if (!snap) return;
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    if (snap.restoredId && !restoredIdsRef.current.includes(snap.restoredId)) {
+      restoredIdsRef.current.push(snap.restoredId);
+    }
     undoSnapshotRef.current = null;
     setToast(null);
     mutate(() => snap.state);
@@ -757,6 +826,7 @@ export function useHQStore() {
         slot = findSmartSlotForDay(tomorrow, allCal, stateRef.current.tasks, 60);
       }
 
+      const now = new Date().toISOString();
       const taskId = uid('tsk');
       const taskTitle = `${sub.title} (${dl.title})`;
       mutate((prev) => ({
@@ -774,7 +844,8 @@ export function useHQStore() {
             subtasks: [],
             deadlineId: dl.id,
             icloudUid: taskId,
-            createdAt: new Date().toISOString(),
+            createdAt: now,
+            updatedAt: now,
           },
         ],
       }));
@@ -784,7 +855,7 @@ export function useHQStore() {
         date: targetDay,
         startTime: slot.startTime,
         endTime: slot.endTime,
-        description: `Этап дедлайна (Учёба) · Штаб дня`,
+        description: 'Этап дедлайна (Учёба) · Штаб дня',
       });
       const dayLabel = targetDay === today ? 'сегодня' : 'завтра';
       showToast(`В слот (${dayLabel} ${slot.startTime}–${slot.endTime}) + iCloud`);
@@ -797,50 +868,130 @@ export function useHQStore() {
       recordDismissedInboxId(inboxId);
       const today = todayISO();
       const now = new Date().toISOString();
-      mutate((prev) => {
-        const item = prev.inbox.find((i) => i.id === inboxId);
-        if (!item) return prev;
-        const parsed = parseNaturalRussianTask(item.text, item.createdAt, item.tag || 'Учёба');
-        const targetDate = parsed.date || today;
-        const allCal = getUnifiedCalendarEvents(prev);
-        const slot =
-          parsed.startTime && parsed.endTime
-            ? { startTime: parsed.startTime, endTime: parsed.endTime }
-            : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
-        const newTask: ScheduledTask = {
-          id: uid('tsk'),
-          title: parsed.title,
-          tag: parsed.tag,
-          date: targetDate,
-          startTime: slot.startTime,
-          endTime: slot.endTime,
-          done: false,
-          subtasks: [],
-          createdAt: now,
-        };
-        return {
-          ...prev,
-          inbox: prev.inbox.filter((i) => i.id !== inboxId),
-          tasks: [...prev.tasks, newTask],
-        };
+      const item = stateRef.current.inbox.find((i) => i.id === inboxId);
+      if (!item) return;
+
+      const parsed = parseNaturalRussianTask(item.text, item.createdAt, item.tag || 'Учёба');
+      const targetDate = parsed.date || today;
+      const allCal = getUnifiedCalendarEvents(stateRef.current);
+      const slot =
+        parsed.startTime && parsed.endTime
+          ? { startTime: parsed.startTime, endTime: parsed.endTime }
+          : findSmartSlotForDay(targetDate, allCal, stateRef.current.tasks, 60);
+      const taskId = uid('tsk');
+
+      mutate((prev) => ({
+        ...prev,
+        inbox: prev.inbox.filter((i) => i.id !== inboxId),
+        deletedIds: withTombstone(prev, inboxId),
+        tasks: [
+          ...prev.tasks,
+          {
+            id: taskId,
+            title: parsed.title,
+            tag: parsed.tag,
+            date: targetDate,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            done: false,
+            subtasks: [],
+            icloudUid: taskId,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      }));
+      void syncEventToICloud(settingsRef.current, {
+        icloudUid: taskId,
+        title: `▫️ ${parsed.title}`,
+        date: targetDate,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        description: `Слот задачи (${parsed.tag}) · Штаб дня`,
       });
+      showToast(`В слот (${slot.startTime}–${slot.endTime}) + iCloud`);
     },
-    [mutate]
+    [mutate, showToast]
   );
 
   const removeInboxItem = useCallback(
     (inboxId: string) => {
       recordDismissedInboxId(inboxId);
+      const prevSnap = stateRef.current;
+      const target = prevSnap.inbox.find((i) => i.id === inboxId);
       mutate((prev) => ({
         ...prev,
         inbox: prev.inbox.filter((i) => i.id !== inboxId),
+        deletedIds: withTombstone(prev, inboxId),
       }));
+      if (target) {
+        showToast(`Удалено из входящих: «${target.text}»`, {
+          state: prevSnap,
+          restoredId: inboxId,
+        });
+      }
     },
-    [mutate]
+    [mutate, showToast]
   );
 
+  // --- Persistent Bot Memory Actions (2-way synced with @enfix_dayhq_bot) ---
+  const saveMemoryFact = useCallback(
+    (payload: { id?: string; category: MemoryCategory; key: string; fact: string }) => {
+      const k = payload.key.trim();
+      const f = payload.fact.trim();
+      if (!k || !f) return;
+      const now = new Date().toISOString();
+      mutate((prev) => {
+        const list = prev.memory || [];
+        if (payload.id) {
+          return {
+            ...prev,
+            memory: list.map((m) =>
+              m.id === payload.id
+                ? { ...m, category: payload.category, key: k, fact: f, updatedAt: now }
+                : m
+            ),
+          };
+        }
+        const created: MemoryFact = {
+          id: uid('mem'),
+          category: payload.category,
+          key: k,
+          fact: f,
+          updatedAt: now,
+        };
+        return {
+          ...prev,
+          memory: [...list, created].slice(-250),
+        };
+      });
+      showToast('Память бота обновлена');
+    },
+    [mutate, showToast]
+  );
+
+  const deleteMemoryFact = useCallback(
+    (memoryId: string) => {
+      const prevSnap = stateRef.current;
+      const target = (prevSnap.memory || []).find((m) => m.id === memoryId);
+      if (!target) return;
+      mutate((prev) => ({
+        ...prev,
+        memory: (prev.memory || []).filter((m) => m.id !== memoryId),
+        deletedIds: withTombstone(prev, memoryId),
+      }));
+      showToast(`Удалено из памяти: «${target.key}»`, {
+        state: prevSnap,
+        restoredId: memoryId,
+      });
+    },
+    [mutate, showToast]
+  );
+
+  // --- Habits Actions ---
   const toggleHabitToday = useCallback(
     (habitId: string, dateIso: string = todayISO()) => {
+      const now = new Date().toISOString();
       mutate((prev) => {
         const cur = prev.habitLogs[dateIso] || [];
         const exists = cur.includes(habitId);
@@ -851,6 +1002,10 @@ export function useHQStore() {
             ...prev.habitLogs,
             [dateIso]: nextList,
           },
+          habitLogsUpdatedAt: {
+            ...(prev.habitLogsUpdatedAt || {}),
+            [dateIso]: now,
+          },
         };
       });
     },
@@ -859,6 +1014,7 @@ export function useHQStore() {
 
   const completeFocusSession = useCallback(() => {
     const today = todayISO();
+    const now = new Date().toISOString();
     mutate((prev) => {
       const focusHabits = prev.habits
         .filter((h) => !h.hidden && h.autoOnFocusComplete)
@@ -872,12 +1028,17 @@ export function useHQStore() {
           ...prev.habitLogs,
           [today]: Array.from(cur),
         },
+        habitLogsUpdatedAt: {
+          ...(prev.habitLogsUpdatedAt || {}),
+          [today]: now,
+        },
       };
     });
   }, [mutate]);
 
   const saveHabit = useCallback(
     (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => {
+      const now = new Date().toISOString();
       mutate((prev) => {
         if (habit.id) {
           return {
@@ -895,6 +1056,7 @@ export function useHQStore() {
                         : Math.max(1, Math.min(7, habit.targetPerWeek)),
                     hidden: habit.hidden,
                     autoOnFocusComplete: habit.autoOnFocusComplete,
+                    updatedAt: now,
                   }
                 : h
             ),
@@ -910,6 +1072,7 @@ export function useHQStore() {
           hidden: false,
           autoOnFocusComplete: habit.autoOnFocusComplete,
           order: prev.habits.length,
+          updatedAt: now,
         };
         return {
           ...prev,
@@ -922,9 +1085,12 @@ export function useHQStore() {
 
   const toggleHabitHidden = useCallback(
     (habitId: string) => {
+      const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
-        habits: prev.habits.map((h) => (h.id === habitId ? { ...h, hidden: !h.hidden } : h)),
+        habits: prev.habits.map((h) =>
+          h.id === habitId ? { ...h, hidden: !h.hidden, updatedAt: now } : h
+        ),
       }));
     },
     [mutate]
@@ -935,11 +1101,13 @@ export function useHQStore() {
       mutate((prev) => ({
         ...prev,
         habits: prev.habits.filter((h) => h.id !== habitId),
+        deletedIds: withTombstone(prev, habitId),
       }));
     },
     [mutate]
   );
 
+  // --- Deadlines Actions ---
   const addDeadline = useCallback(
     (payload: {
       title: string;
@@ -948,6 +1116,7 @@ export function useHQStore() {
       size: DeadlineSize;
       subtasksText?: string;
     }) => {
+      const now = new Date().toISOString();
       const subs = (payload.subtasksText || '')
         .split('\n')
         .map((s) => s.trim())
@@ -961,7 +1130,8 @@ export function useHQStore() {
         size: payload.size,
         subtasks: subs,
         done: false,
-        createdAt: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
       };
       mutate((prev) => ({
         ...prev,
@@ -973,12 +1143,14 @@ export function useHQStore() {
 
   const toggleDeadlineSubtask = useCallback(
     (deadlineId: string, subtaskId: string) => {
+      const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
         deadlines: prev.deadlines.map((dl) =>
           dl.id === deadlineId
             ? {
                 ...dl,
+                updatedAt: now,
                 subtasks: dl.subtasks.map((s) =>
                   s.id === subtaskId ? { ...s, done: !s.done } : s
                 ),
@@ -992,10 +1164,11 @@ export function useHQStore() {
 
   const toggleDeadlineDone = useCallback(
     (deadlineId: string) => {
+      const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
         deadlines: prev.deadlines.map((dl) =>
-          dl.id === deadlineId ? { ...dl, done: !dl.done } : dl
+          dl.id === deadlineId ? { ...dl, done: !dl.done, updatedAt: now } : dl
         ),
       }));
     },
@@ -1004,12 +1177,21 @@ export function useHQStore() {
 
   const deleteDeadline = useCallback(
     (deadlineId: string) => {
+      const prevSnap = stateRef.current;
+      const target = prevSnap.deadlines.find((d) => d.id === deadlineId);
       mutate((prev) => ({
         ...prev,
         deadlines: prev.deadlines.filter((dl) => dl.id !== deadlineId),
+        deletedIds: withTombstone(prev, deadlineId),
       }));
+      if (target) {
+        showToast(`Удалён дедлайн: «${target.title}»`, {
+          state: prevSnap,
+          restoredId: deadlineId,
+        });
+      }
     },
-    [mutate]
+    [mutate, showToast]
   );
 
   const setCalendarUrls = useCallback(
@@ -1070,6 +1252,21 @@ export function useHQStore() {
     [updateCloudSettings]
   );
 
+  const triggerTestReminder = useCallback(async () => {
+    const cfg = settingsRef.current;
+    if (!cfg.endpointUrl || !cfg.secretKey) {
+      showToast('Сначала укажите ключ синхронизации');
+      return false;
+    }
+    const res = await sendTestTelegramReminder(cfg);
+    if (res.ok) {
+      showToast('Тестовое уведомление отправлено в Telegram');
+      return true;
+    }
+    showToast(res.error || 'Не удалось отправить тест');
+    return false;
+  }, [showToast]);
+
   return {
     state,
     calendarEvents,
@@ -1093,6 +1290,8 @@ export function useHQStore() {
     scheduleDeadlineSubtask,
     promoteInboxToToday,
     removeInboxItem,
+    saveMemoryFact,
+    deleteMemoryFact,
     toggleHabitToday,
     completeFocusSession,
     saveHabit,
@@ -1106,6 +1305,7 @@ export function useHQStore() {
     importIcsTextLocally,
     updateCloudSettings,
     setTheme,
+    triggerTestReminder,
   };
 }
 

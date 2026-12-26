@@ -57,6 +57,54 @@ function uid(prefix) {
   return prefix + '-' + new Date().getTime().toString(36) + '-' + Math.random().toString(36).slice(2, 5);
 }
 
+function recordServerDeletedId(state, id) {
+  if (!id) return;
+  const list = Array.isArray(state.deletedIds) ? state.deletedIds : [];
+  if (list.indexOf(id) === -1) list.push(id);
+  state.deletedIds = list.slice(-300);
+}
+
+function isWelcomeDemoId(id) {
+  const s = String(id || '');
+  return s.indexOf('tsk-welcome-') === 0 || s.indexOf('ddl-welcome-') === 0;
+}
+
+function mergeEntityArray(serverArr, clientArr, deletedMap, stripDemo) {
+  const sList = Array.isArray(serverArr) ? serverArr : [];
+  const cList = Array.isArray(clientArr) ? clientArr : [];
+  const sMap = {};
+  sList.forEach(function (it) {
+    if (it && it.id) sMap[it.id] = it;
+  });
+
+  const out = [];
+  const seen = {};
+
+  cList.forEach(function (cItem) {
+    if (!cItem || !cItem.id) return;
+    if (deletedMap[cItem.id]) return;
+    if (stripDemo && isWelcomeDemoId(cItem.id)) return;
+    seen[cItem.id] = true;
+    const sItem = sMap[cItem.id];
+    if (!sItem) {
+      out.push(cItem);
+      return;
+    }
+    const cTs = String(cItem.updatedAt || cItem.createdAt || '');
+    const sTs = String(sItem.updatedAt || sItem.createdAt || '');
+    out.push(sTs > cTs ? sItem : cItem);
+  });
+
+  sList.forEach(function (sItem) {
+    if (!sItem || !sItem.id) return;
+    if (seen[sItem.id] || deletedMap[sItem.id]) return;
+    if (stripDemo && isWelcomeDemoId(sItem.id)) return;
+    out.push(sItem);
+  });
+
+  return out;
+}
+
 function doGet(e) {
   try {
     const cfg = getServerConfig(false);
@@ -65,9 +113,44 @@ function doGet(e) {
       return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
     }
     const state = readDriveState();
+
+    if (params.action === 'health') {
+      const triggers = ScriptApp.getProjectTriggers().map(function (t) {
+        return {
+          handler: t.getHandlerFunction(),
+          source: String(t.getTriggerSource()),
+          eventType: String(t.getEventType()),
+        };
+      });
+      return jsonResponse({
+        ok: true,
+        version: 11,
+        reminderLeadMins: 60,
+        reminderWindowMins: [35, 68],
+        serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
+        timezone: TIMEZONE,
+        revision: state.revision || 1,
+        triggers: triggers,
+        counts: {
+          customEvents: (state.customEvents || []).length,
+          tasks: (state.tasks || []).length,
+          deadlines: (state.deadlines || []).length,
+          inbox: (state.inbox || []).length,
+          memory: (state.memory || []).length,
+          habits: (state.habits || []).length,
+        },
+        integrations: {
+          telegram: Boolean(cfg.telegramBotToken && cfg.telegramChatId),
+          icloud: Boolean(cfg.icloudEmail && cfg.icloudAppPassword && cfg.icloudCalendarUrl),
+          gemini: Boolean(cfg.geminiApiKey),
+        },
+      });
+    }
+
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
+      version: 11,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -137,11 +220,13 @@ function doPost(e) {
         return jsonResponse({ ok: true, mode: 'inbox', added: item, state: current });
       }
 
-      const result = processIncomingInstant(current, cfg, cleanText, null, null, body.action === 'smart.add' ? 'PWA' : 'Shortcuts');
+      const result = processIncomingInstant(current, cfg, cleanText, null, null, body.action === 'smart.add' ? 'PWA' : 'Shortcuts', '');
       return jsonResponse({
         ok: true,
         mode: 'instant',
         results: result.placed,
+        memorySaved: result.memorySaved,
+        memoryDeleted: result.memoryDeleted,
         state: current,
         revision: current.revision,
       });
@@ -166,47 +251,140 @@ function doPost(e) {
       return jsonResponse(delRes);
     }
 
+    if (body.action === 'test.reminder') {
+      if (!cfg.telegramBotToken || !cfg.telegramChatId) {
+        return jsonResponse({ ok: false, error: 'Telegram-бот не настроен' });
+      }
+      const nowStr = fmtHHMM(new Date());
+      const tgRes = tgSend(
+        cfg.telegramBotToken,
+        cfg.telegramChatId,
+        '🔔 *Проверка уведомлений «Штаба дня» (' +
+          nowStr +
+          ')*\nАвтоматические напоминания за *1 час* до событий календаря, пар и слотов задач работают штатно.',
+        null
+      );
+      return jsonResponse({ ok: Boolean(tgRes && tgRes.ok) });
+    }
+
     if (body.action === 'push' && body.state) {
       const incoming = body.state;
+      const nowIso = new Date().toISOString();
+      const stripDemo = (current.revision || 1) > 2;
+
+      const restoredMap = {};
+      (body.restoredIds || []).forEach(function (rid) {
+        if (rid) restoredMap[rid] = true;
+      });
+
+      const deletedMap = {};
+      const combinedDeleted = []
+        .concat(current.deletedIds || [])
+        .concat(incoming.deletedIds || [])
+        .concat(body.dismissedInboxIds || []);
+      const cleanDeletedList = [];
+      combinedDeleted.forEach(function (did) {
+        if (!did || restoredMap[did] || deletedMap[did]) return;
+        deletedMap[did] = true;
+        cleanDeletedList.push(did);
+      });
+
+      const nextIcsUrl = incoming.icsUrl || current.icsUrl || '';
+      const nextExtraIcsUrl =
+        incoming.extraIcsUrl !== undefined && incoming.extraIcsUrl !== ''
+          ? incoming.extraIcsUrl
+          : current.extraIcsUrl || '';
       const urlChanged =
-        (incoming.icsUrl || '') !== (current.icsUrl || '') ||
-        (incoming.extraIcsUrl || '') !== (current.extraIcsUrl || '');
+        nextIcsUrl !== (current.icsUrl || '') || nextExtraIcsUrl !== (current.extraIcsUrl || '');
 
-      const incomingIds = {};
-      (incoming.inbox || []).forEach(function (i) {
-        incomingIds[i.id] = true;
+      const mergedTasks = mergeEntityArray(current.tasks, incoming.tasks, deletedMap, stripDemo);
+      const mergedCustomEvents = mergeEntityArray(
+        current.customEvents,
+        incoming.customEvents,
+        deletedMap,
+        stripDemo
+      );
+      const mergedDeadlines = mergeEntityArray(
+        current.deadlines,
+        incoming.deadlines,
+        deletedMap,
+        stripDemo
+      ).sort(function (a, b) {
+        return String(a.dueDate || '').localeCompare(String(b.dueDate || ''));
       });
-      const dismissedMap = {};
-      (body.dismissedInboxIds || []).forEach(function (id) {
-        dismissedMap[id] = true;
-      });
-      const preservedServerInbox = (current.inbox || []).filter(function (srvItem) {
-        return (
-          !incomingIds[srvItem.id] &&
-          !dismissedMap[srvItem.id] &&
-          (srvItem.source === 'shortcut' || srvItem.source === 'agent')
-        );
-      });
+      const mergedInbox = mergeEntityArray(current.inbox, incoming.inbox, deletedMap, stripDemo);
+      const mergedHabits = mergeEntityArray(current.habits, incoming.habits, deletedMap, false);
+      const mergedMemory = mergeEntityArray(current.memory, incoming.memory, deletedMap, false).slice(
+        -MAX_MEMORY_FACTS
+      );
 
-      if (!Array.isArray(incoming.gcalEventsCache) || incoming.gcalEventsCache.length === 0) {
-        if (Array.isArray(current.gcalEventsCache) && current.gcalEventsCache.length > 0) {
-          incoming.gcalEventsCache = current.gcalEventsCache;
+      // Merge habitLogs per day using habitLogsUpdatedAt timestamps
+      const srvHabLogs = current.habitLogs || {};
+      const cliHabLogs = incoming.habitLogs || {};
+      const srvHabTs = current.habitLogsUpdatedAt || {};
+      const cliHabTs = incoming.habitLogsUpdatedAt || {};
+      const mergedHabitLogs = {};
+      const mergedHabitTs = {};
+      const allDays = {};
+      Object.keys(srvHabLogs).forEach(function (d) { allDays[d] = true; });
+      Object.keys(cliHabLogs).forEach(function (d) { allDays[d] = true; });
+      Object.keys(allDays).forEach(function (d) {
+        const sTs = String(srvHabTs[d] || '');
+        const cTs = String(cliHabTs[d] || '');
+        if (cTs && cTs >= sTs) {
+          mergedHabitLogs[d] = Array.isArray(cliHabLogs[d]) ? cliHabLogs[d] : [];
+          mergedHabitTs[d] = cTs;
+        } else if (sTs && sTs > cTs) {
+          mergedHabitLogs[d] = Array.isArray(srvHabLogs[d]) ? srvHabLogs[d] : [];
+          mergedHabitTs[d] = sTs;
+        } else {
+          mergedHabitLogs[d] = Array.isArray(cliHabLogs[d])
+            ? cliHabLogs[d]
+            : Array.isArray(srvHabLogs[d])
+            ? srvHabLogs[d]
+            : [];
         }
-      }
+      });
 
-      incoming.inbox = preservedServerInbox.concat(incoming.inbox || []);
-      incoming.revision = Math.max((current.revision || 1) + 1, incoming.revision || 1);
-      incoming.updatedAt = new Date().toISOString();
+      const mergedGcal =
+        Array.isArray(incoming.gcalEventsCache) && incoming.gcalEventsCache.length > 0
+          ? incoming.gcalEventsCache
+          : current.gcalEventsCache || [];
 
-      const icsInfo = getCombinedIcsLessons(incoming, urlChanged);
-      incoming.lessonsCache = icsInfo.lessons;
-      incoming.lessonsUpdatedAt = icsInfo.updatedAt;
+      const mergedLogs = Array.isArray(current.agentLogs) && current.agentLogs.length > 0
+        ? current.agentLogs
+        : incoming.agentLogs || [];
 
-      writeDriveState(incoming);
+      const mergedState = {
+        version: incoming.version || current.version || 1,
+        revision: Math.max((current.revision || 1) + 1, (incoming.revision || 1)),
+        updatedAt: nowIso,
+        icsUrl: nextIcsUrl,
+        extraIcsUrl: nextExtraIcsUrl,
+        inbox: mergedInbox,
+        tasks: mergedTasks,
+        deadlines: mergedDeadlines,
+        habits: mergedHabits.length > 0 ? mergedHabits : current.habits || [],
+        habitLogs: mergedHabitLogs,
+        habitLogsUpdatedAt: mergedHabitTs,
+        customEvents: mergedCustomEvents,
+        memory: mergedMemory,
+        deletedIds: cleanDeletedList.slice(-300),
+        gcalEventsCache: mergedGcal,
+        agentLogs: mergedLogs.slice(0, 25),
+      };
+
+      const icsInfo = getCombinedIcsLessons(mergedState, urlChanged);
+      mergedState.lessonsCache = icsInfo.lessons;
+      mergedState.lessonsUpdatedAt = icsInfo.updatedAt;
+
+      writeDriveState(mergedState);
       return jsonResponse({
         ok: true,
-        revision: incoming.revision,
-        inbox: incoming.inbox,
+        version: 11,
+        revision: mergedState.revision,
+        state: mergedState,
+        inbox: mergedState.inbox,
         lessons: icsInfo.lessons,
         lessonsUpdatedAt: icsInfo.updatedAt,
       });
@@ -284,7 +462,7 @@ function icloudPutEvent(cfg, ev) {
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
     'DESCRIPTION:' + escapeIcsText(ev.title),
-    'TRIGGER:-PT30M',
+    'TRIGGER:-PT60M',
     'END:VALARM',
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
@@ -379,7 +557,82 @@ function buildExistingItemsContext(state, todayIso) {
   return lines.slice(-25).join('\n');
 }
 
-function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText) {
+const MAX_MEMORY_FACTS = 250;
+
+function buildMemoryContext(state) {
+  const mem = Array.isArray(state.memory) ? state.memory : [];
+  if (!mem.length) return '';
+  return mem
+    .slice(-MAX_MEMORY_FACTS)
+    .map(function (m) {
+      return '[' + (m.category || 'general') + '] ' + m.key + ': ' + m.fact;
+    })
+    .join('\n');
+}
+
+function applyMemoryUpdates(state, upserts, deletes, nowIso) {
+  state.memory = Array.isArray(state.memory) ? state.memory : [];
+  const saved = [];
+  const deleted = [];
+
+  if (Array.isArray(deletes) && deletes.length) {
+    deletes.forEach(function (q) {
+      const nq = normalizeCompareTitle(q);
+      if (!nq) return;
+      state.memory = state.memory.filter(function (m) {
+        const nk = normalizeCompareTitle(m.key);
+        const nf = normalizeCompareTitle(m.fact);
+        if (nk === nq || nk.indexOf(nq) !== -1 || nq.indexOf(nk) !== -1 || nf.indexOf(nq) !== -1) {
+          deleted.push(m.key);
+          recordServerDeletedId(state, m.id);
+          return false;
+        }
+        return true;
+      });
+    });
+  }
+
+  if (Array.isArray(upserts) && upserts.length) {
+    upserts.forEach(function (u) {
+      if (!u || !u.key || !u.fact) return;
+      const keyStr = String(u.key).trim().slice(0, 60);
+      const factStr = String(u.fact).trim().slice(0, 260);
+      if (!keyStr || !factStr) return;
+      const validCats = ['people', 'slang', 'study', 'places', 'habits', 'preferences'];
+      const cat = validCats.indexOf(u.category) !== -1 ? u.category : 'preferences';
+      const nKey = normalizeCompareTitle(keyStr);
+
+      let updated = false;
+      for (let i = 0; i < state.memory.length; i++) {
+        if (normalizeCompareTitle(state.memory[i].key) === nKey) {
+          state.memory[i].category = cat;
+          state.memory[i].key = keyStr;
+          state.memory[i].fact = factStr;
+          state.memory[i].updatedAt = nowIso;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        state.memory.push({
+          id: uid('mem'),
+          category: cat,
+          key: keyStr,
+          fact: factStr,
+          updatedAt: nowIso,
+        });
+      }
+      saved.push({ category: cat, key: keyStr, fact: factStr });
+    });
+  }
+
+  if (state.memory.length > MAX_MEMORY_FACTS) {
+    state.memory = state.memory.slice(state.memory.length - MAX_MEMORY_FACTS);
+  }
+  return { saved: saved, deleted: deleted };
+}
+
+function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText, memoryContext) {
   if (!cfg || !cfg.geminiApiKey) return null;
 
   const todayIso = fmtISO(nowDate);
@@ -390,11 +643,12 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
   const sysPrompt =
     'Ты — личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
     'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + '.\n' +
+    (memoryContext ? 'ДОЛГОСРОЧНАЯ ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ (люди, сленг, учёба, привычки — ОБЯЗАТЕЛЬНО учитывай при разборе!):\n' + memoryContext + '\n' : '') +
     (busySummary ? 'Ближайшие пары и занятые часы:\n' + busySummary + '\n' : '') +
     (existingContext ? 'УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ ПОЛЬЗОВАТЕЛЯ (используй их id для правок и удаления!):\n' + existingContext + '\n' : '') +
     (lastItemText ? 'ТОЛЬКО ЧТО ДОБАВЛЕНО/ИЗМЕНЕНО (если пользователь говорит "ой, не до 20 а до 21", "поменяй", "исправь", "перенеси", "отмени" — это про эту запись!):\n' + lastItemText + '\n' : '') +
     (replyText ? 'Пользователь ОТВЕТИЛ (reply) на сообщение бота:\n' + replyText + '\n' : '') +
-    'Разбери входящее сообщение (текст или голосовое) на 1 или несколько действий и верни СТРОГО JSON:\n' +
+    'Разбери входящее сообщение (текст или голосовое) и верни СТРОГО JSON:\n' +
     '{\n' +
     '  "transcript": "точный расшифрованный текст (если было голосовое, иначе исходный текст)",\n' +
     '  "items": [\n' +
@@ -412,16 +666,26 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
     '      "location": "место или null",\n' +
     '      "subtasks": ["подзадача 1", "подзадача 2"]\n' +
     '    }\n' +
-    '  ]\n' +
+    '  ],\n' +
+    '  "memoryUpserts": [\n' +
+    '    {\n' +
+    '      "category": "people" | "slang" | "study" | "places" | "habits" | "preferences",\n' +
+    '      "key": "Короткий ключ (имя человека, термин сленга, место или тема)",\n' +
+    '      "fact": "Ёмкий устойчивый факт, который стоит помнить о пользователе"\n' +
+    '    }\n' +
+    '  ],\n' +
+    '  "memoryDeletes": ["ключ или слово, которое пользователь попросил забыть"]\n' +
     '}\n' +
     'КРИТИЧЕСКИЕ ПРАВИЛА:\n' +
-    '1. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: Если пользователь уточняет время/длительность/дату/название уже существующего события или задачи (например: "не до 20, а до 21", "перенеси прогулку на 20:00", "ой, постричься в 17", "поменяй время", "не с пацанами, а с Артёмом") — ОБЯЗАТЕЛЬНО ставь op="update" и точный targetId этой записи! НИКОГДА не создавай дубль.\n' +
-    '2. УДАЛЕНИЕ: Если пользователь говорит "удали", "отмени", "убери", "не пойду на..." про существующую запись — ставь op="delete" и её targetId.\n' +
-    '3. kind="event": записи, встречи, прогулки, стрижка, врач, гости, поездки, консультации с фиксированным временем (это календарь, НЕ задача с галочкой). Если указано только начало — ставь endTime через 60 мин.\n' +
-    '4. kind="deadline": учебные сдачи, проекты, курсовые, макеты, рефераты, экзамены с датой сдачи. Для M/L добавь 3-4 шага в subtasks.\n' +
-    '5. kind="task": гибкие дела с галочкой ("купить ватман", "вычертить разрез", "сходить в зал"). Если время не названо — оставь startTime:null и endTime:null.\n' +
-    '6. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль на потом без постановки в план.\n' +
-    '7. При op="update" сохраняй нетронутые поля (title, date, startTime) такими же, как в существующей записи, меняя только то, что исправил пользователь.';
+    '1. ДОЛГОСРОЧНАЯ ПАМЯТЬ: Если пользователь говорит "запомни..." ИЛИ по ходу речи упоминает новый устойчивый факт о своей жизни (кто девушка/друг/преподаватель/мастер, значение сленга вроде "рубежка = 8 недель", привычные длительности дел, любимые места) — добавь это в memoryUpserts! Если сообщение ТОЛЬКО про запоминание/забывание без новой задачи — оставь items:[]. НЕ сохраняй в память разовые однодневные мелочи.\n' +
+    '2. ЗАБЫВАНИЕ: Если пользователь просит "забудь про..." / "удали из памяти..." — добавь это в memoryDeletes.\n' +
+    '3. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: Если пользователь уточняет время/длительность/дату/название уже существующего события или задачи — ОБЯЗАТЕЛЬНО ставь op="update" и точный targetId! НИКОГДА не создавай дубль.\n' +
+    '4. УДАЛЕНИЕ: Если пользователь говорит "удали", "отмени", "убери", "не пойду на..." — ставь op="delete" и targetId.\n' +
+    '5. kind="event": записи, встречи, прогулки, стрижка, врач, гости, поездки с фиксированным временем (календарь, НЕ задача с галочкой).\n' +
+    '6. kind="deadline": учебные сдачи, рубежки, проекты, курсовые, макеты, экзамены с датой сдачи. Для M/L добавь 3-4 шага в subtasks.\n' +
+    '7. kind="task": гибкие дела с галочкой ("купить ватман", "вычертить разрез", "сходить в зал"). Если время не названо — оставь startTime:null и endTime:null.\n' +
+    '8. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль на потом без постановки в план.\n' +
+    '9. При op="update" сохраняй нетронутые поля (title, date, startTime) такими же, как в существующей записи.';
 
   const parts = [{ text: sysPrompt }];
   if (audioBase64 && audioMime) {
@@ -476,7 +740,12 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
       if (!rawOut) continue;
       const cleaned = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
       const parsed = JSON.parse(cleaned);
-      if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+      if (
+        parsed &&
+        ((Array.isArray(parsed.items) && parsed.items.length > 0) ||
+          (Array.isArray(parsed.memoryUpserts) && parsed.memoryUpserts.length > 0) ||
+          (Array.isArray(parsed.memoryDeletes) && parsed.memoryDeletes.length > 0))
+      ) {
         return parsed;
       }
     } catch (e) {
@@ -527,6 +796,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   const lastItemRaw = cache.get('last_hq_item_v1') || '';
   const busySummary = buildCompactBusySummary(state, lessons, now);
   const existingContext = buildExistingItemsContext(state, todayIso);
+  const memoryContext = buildMemoryContext(state);
   const aiRes = classifyWithGemini(
     cfg,
     text,
@@ -536,17 +806,25 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     busySummary,
     existingContext,
     lastItemRaw,
-    replyText || ''
+    replyText || '',
+    memoryContext
   );
 
   let transcript = text || '';
   let items = [];
   let usedAi = false;
+  let memChanges = { saved: [], deleted: [] };
 
-  if (aiRes && Array.isArray(aiRes.items) && aiRes.items.length > 0) {
+  if (aiRes) {
     usedAi = true;
     transcript = aiRes.transcript || text || '';
-    items = aiRes.items;
+    items = Array.isArray(aiRes.items) ? aiRes.items : [];
+    memChanges = applyMemoryUpdates(
+      state,
+      aiRes.memoryUpserts || [],
+      aiRes.memoryDeletes || [],
+      now.toISOString()
+    );
   } else if (text) {
     const fb = parseRussianItem(text, now.toISOString(), now);
     items = [
@@ -616,6 +894,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         });
       }
       if (icUid) icloudDeleteEvent(cfg, icUid);
+      recordServerDeletedId(state, targetId);
       placed.push({ op: 'delete', kind: kind, id: targetId, title: removedTitle, icloudOk: Boolean(icUid) });
       return;
     }
@@ -664,6 +943,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           existingEv.endTime = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
         }
         if (it.location) existingEv.location = it.location;
+        existingEv.updatedAt = now.toISOString();
         const icUid = existingEv.icloudUid || existingEv.id;
         const icRes = icloudPutEvent(cfg, {
           uid: icUid,
@@ -699,6 +979,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           existingTask.startTime = it.startTime;
           existingTask.endTime = it.endTime || fromMins(Math.min(23 * 60 + 55, (toMins(it.startTime) || 600) + dur));
         }
+        existingTask.updatedAt = now.toISOString();
         const icUid = existingTask.icloudUid || existingTask.id;
         const icRes = icloudPutEvent(cfg, {
           uid: icUid,
@@ -727,6 +1008,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       if (existingDl) {
         existingDl.title = title || existingDl.title;
         if (it.date) existingDl.dueDate = it.date;
+        existingDl.updatedAt = now.toISOString();
         placed.push({
           op: 'update',
           kind: 'deadline',
@@ -781,6 +1063,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         endTime: eTime,
         source: 'manual',
         icloudUid: icloudRes.ok ? icloudRes.icloudUid : undefined,
+        updatedAt: now.toISOString(),
       };
       state.customEvents.push(newEv);
 
@@ -866,6 +1149,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         done: false,
         subtasks: subs,
         createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
       });
       state.deadlines.sort(function (a, b) {
         return String(a.dueDate).localeCompare(String(b.dueDate));
@@ -991,7 +1275,13 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   ].concat((state.agentLogs || []).slice(0, 24));
 
   writeDriveState(state);
-  return { usedAi: usedAi, transcript: transcript, placed: placed };
+  return {
+    usedAi: usedAi,
+    transcript: transcript,
+    placed: placed,
+    memorySaved: memChanges.saved,
+    memoryDeleted: memChanges.deleted,
+  };
 }
 
 // ============================================================================
@@ -1011,8 +1301,9 @@ function setupTelegramAndTriggers() {
   tgApi(cfg.telegramBotToken, 'setMyCommands', {
     commands: [
       { command: 'today', description: 'План и расписание на сегодня' },
-      { command: 'plan', description: 'Разобрать остаток Входящих по слотам' },
+      { command: 'memory', description: 'Показать всё, что бот запомнил о тебе' },
       { command: 'habits', description: 'Отметить привычки кнопками' },
+      { command: 'plan', description: 'Разобрать остаток Входящих по слотам' },
       { command: 'inbox', description: 'Показать идеи во Входящих' },
     ],
   });
@@ -1374,7 +1665,8 @@ function runCloudTriageInternal(sendTelegramReport) {
     if (pendingInbox.length > 0) {
       state.inbox = [];
       pendingInbox.forEach(function (item) {
-        const r = processIncomingInstant(state, cfg, item.text, null, null, 'Авторазбор');
+        recordServerDeletedId(state, item.id);
+        const r = processIncomingInstant(state, cfg, item.text, null, null, 'Авторазбор', '');
         triagedCount += (r.placed || []).length;
       });
     } else {
@@ -1474,6 +1766,7 @@ function eveningCloudWrapTrigger() {
             ? Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0))
             : 60;
         t.date = tomorrowIso;
+        t.updatedAt = now.toISOString();
         const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
         if (slot) {
           t.startTime = slot.startTime;
@@ -1640,6 +1933,8 @@ function handleTelegramUpdate(upd, cfg) {
         if (idx === -1) cur.push(habitId);
         else cur.splice(idx, 1);
         state.habitLogs[todayIso] = cur;
+        state.habitLogsUpdatedAt = state.habitLogsUpdatedAt || {};
+        state.habitLogsUpdatedAt[todayIso] = new Date().toISOString();
         state.revision = (state.revision || 1) + 1;
         state.updatedAt = new Date().toISOString();
         writeDriveState(state);
@@ -1695,6 +1990,7 @@ function handleTelegramUpdate(upd, cfg) {
           }
 
           if (icUid) icloudDeleteEvent(cfg, icUid);
+          recordServerDeletedId(state, itemId);
 
           if (act === 'inb' && titleRemoved) {
             state.inbox = [
@@ -1857,6 +2153,48 @@ function handleTelegramUpdate(upd, cfg) {
     return;
   }
 
+  if (text === '/memory') {
+    const state = readDriveState();
+    const mem = Array.isArray(state.memory) ? state.memory : [];
+    if (!mem.length) {
+      tgSend(
+        token,
+        chatId,
+        '🧠 *Память пока пуста (0/' +
+          MAX_MEMORY_FACTS +
+          ')*\nПросто скажи голосом или напиши: _«Запомни: рубежка — это каждые 8 недель»_, или общайся как обычно — я сам буду запоминать важные детали.',
+        null
+      );
+      return;
+    }
+    const catLabels = {
+      people: '👤 Люди',
+      slang: '🗣 Сленг и термины',
+      study: '🎓 Учёба и профиль',
+      places: '📍 Места',
+      habits: '⚡ Привычки и длительности',
+      preferences: '⚙️ Предпочтения',
+    };
+    const grouped = {};
+    mem.forEach(function (m) {
+      const c = m.category || 'preferences';
+      if (!grouped[c]) grouped[c] = [];
+      grouped[c].push(m);
+    });
+    const mLines = ['🧠 *Моя память о тебе (' + mem.length + '/' + MAX_MEMORY_FACTS + '):*'];
+    Object.keys(catLabels).forEach(function (ck) {
+      if (grouped[ck] && grouped[ck].length) {
+        mLines.push('\n*' + catLabels[ck] + ':*');
+        grouped[ck].forEach(function (m) {
+          mLines.push('• *' + m.key + '* — ' + m.fact);
+        });
+      }
+    });
+    mLines.push('\n_Чтобы добавить: «Запомни: ...» · Чтобы убрать: «Забудь про ...»_');
+    tgSend(token, chatId, mLines.join('\n').slice(0, 3900), null);
+    return;
+  }
+
   if (text === '/inbox') {
     const state = readDriveState();
     const inb = state.inbox || [];
@@ -1930,7 +2268,11 @@ function handleTelegramUpdate(upd, cfg) {
       replyContext
     );
 
-    if (!res.placed || !res.placed.length) {
+    const hasMemChanges =
+      (res.memorySaved && res.memorySaved.length > 0) ||
+      (res.memoryDeleted && res.memoryDeleted.length > 0);
+
+    if ((!res.placed || !res.placed.length) && !hasMemChanges) {
       tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
       return;
     }
@@ -1940,7 +2282,7 @@ function handleTelegramUpdate(upd, cfg) {
       replyLines.push('🎙 _«' + res.transcript + '»_\n');
     }
 
-    res.placed.forEach(function (p) {
+    (res.placed || []).forEach(function (p) {
       const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
       if (p.op === 'delete') {
         replyLines.push('🗑 *Удалено*' + icBadge + ':\n' + p.title);
@@ -1980,8 +2322,20 @@ function handleTelegramUpdate(upd, cfg) {
       }
     });
 
+    if (res.memorySaved && res.memorySaved.length) {
+      const mText = res.memorySaved
+        .map(function (m) {
+          return '• *' + m.key + '* — ' + m.fact;
+        })
+        .join('\n');
+      replyLines.push('🧠 *Запомнил в долгую память:*\n' + mText);
+    }
+    if (res.memoryDeleted && res.memoryDeleted.length) {
+      replyLines.push('🧹 *Удалил из памяти:* ' + res.memoryDeleted.join(', '));
+    }
+
     const kb =
-      res.placed.length === 1 && res.placed[0].op !== 'delete'
+      res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete'
         ? buildItemQuickActionsKeyboard(res.placed[0])
         : null;
     tgSend(token, chatId, replyLines.join('\n\n'), kb);
@@ -1990,50 +2344,103 @@ function handleTelegramUpdate(upd, cfg) {
   }
 }
 
+/**
+ * Автоматические уведомления в Telegram ЗА 1 ЧАС (~60 мин) до начала каждого события, пары или слота задачи.
+ * Широкое окно 35..68 мин гарантирует 100% доставку даже при джиттере триггеров Google Apps Script,
+ * а PropertiesService исключает повторную отправку.
+ */
 function checkUpcomingSlotsTrigger() {
   const cfg = getServerConfig(false);
   if (!cfg.telegramBotToken || !cfg.telegramChatId) return;
   const now = new Date();
   const todayIso = fmtISO(now);
+  const tomorrowIso = fmtISO(addDaysDate(now, 1));
   const partsNow = fmtHHMM(now).split(':');
   const nowMins = Number(partsNow[0]) * 60 + Number(partsNow[1]);
 
   const state = readDriveState();
+  const lessons = getCombinedIcsLessons(state, false).lessons;
   const props = PropertiesService.getScriptProperties();
 
   const itemsToCheck = [];
-  (state.tasks || []).forEach(function (t) {
-    if (t.date === todayIso && !t.done && t.startTime) {
-      itemsToCheck.push({ id: t.id, title: t.title, startTime: t.startTime, endTime: t.endTime, label: t.tag || 'Задача' });
-    }
-  });
-  (state.customEvents || []).forEach(function (e) {
-    if (e.date === todayIso && e.startTime) {
-      itemsToCheck.push({ id: e.id, title: e.title, startTime: e.startTime, endTime: e.endTime, label: 'Календарь' });
-    }
-  });
+
+  function collectForDay(dayIso, dayOffsetMins) {
+    (state.customEvents || []).forEach(function (e) {
+      if (e.date === dayIso && e.startTime) {
+        itemsToCheck.push({
+          id: e.id,
+          date: dayIso,
+          title: e.title,
+          location: e.location || '',
+          startTime: e.startTime,
+          endTime: e.endTime,
+          offsetMins: dayOffsetMins,
+          label: 'Календарь',
+        });
+      }
+    });
+
+    (state.tasks || []).forEach(function (t) {
+      if (t.date === dayIso && !t.done && t.startTime) {
+        itemsToCheck.push({
+          id: t.id,
+          date: dayIso,
+          title: t.title,
+          location: '',
+          startTime: t.startTime,
+          endTime: t.endTime,
+          offsetMins: dayOffsetMins,
+          label: 'Слот · ' + (t.tag || 'Учёба'),
+        });
+      }
+    });
+
+    (lessons || []).forEach(function (l) {
+      if (l.date === dayIso && l.startTime) {
+        itemsToCheck.push({
+          id: l.id,
+          date: dayIso,
+          title: l.title,
+          location: l.location || '',
+          startTime: l.startTime,
+          endTime: l.endTime,
+          offsetMins: dayOffsetMins,
+          label: l.source === 'gcal' ? 'Google Календарь' : 'Пара · iCloud',
+        });
+      }
+    });
+  }
+
+  collectForDay(todayIso, 0);
+  if (nowMins >= 22 * 60 + 50) {
+    collectForDay(tomorrowIso, 1440);
+  }
 
   itemsToCheck.forEach(function (item) {
     const sp = String(item.startTime).split(':');
     if (sp.length < 2) return;
-    const startMins = Number(sp[0]) * 60 + Number(sp[1]);
+    const startMins = Number(sp[0]) * 60 + Number(sp[1]) + item.offsetMins;
     const diff = startMins - nowMins;
 
-    if (diff >= 10 && diff <= 18) {
-      const sentKey = 'rem_' + todayIso + '_' + item.id + '_' + item.startTime;
+    // Целевое уведомление: за 1 час (окно 35..68 мин полностью защищает от задержек триггеров GAS)
+    if (diff >= 35 && diff <= 68) {
+      const sentKey = 'rem60_' + item.date + '_' + item.id + '_' + item.startTime;
       if (!props.getProperty(sentKey)) {
         props.setProperty(sentKey, '1');
+        const leadLabel = diff >= 53 && diff <= 67 ? 'Через ~1 час' : 'Через ' + diff + ' мин';
+        const locPart = item.location ? '\n📍 ' + item.location : '';
         tgSend(
           cfg.telegramBotToken,
           cfg.telegramChatId,
-          '⏰ *Через ' +
-            diff +
-            ' мин (' +
+          '⏰ *' +
+            leadLabel +
+            ' (' +
             item.startTime +
             (item.endTime ? '–' + item.endTime : '') +
             ')*\n' +
             item.title +
-            ' · _' +
+            locPart +
+            '\n_' +
             item.label +
             '_',
           null

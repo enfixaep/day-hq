@@ -7,6 +7,7 @@ import {
   getUnifiedCalendarEvents,
 } from '../dates';
 import { parseNaturalRussianTask } from '../nlp';
+import { normalizeState } from '../storage';
 
 describe('RFC 5545 iCloud .ics parser', () => {
   it('expands weekly RRULE classes and respects EXDATE cancellations', () => {
@@ -124,5 +125,58 @@ describe('Smart free-window slot scheduler', () => {
     expect(res.startTime).toBe('16:00');
     expect(res.endTime).toBe('17:00');
     expect(res.title).toBe('Подстричься у арины');
+  });
+
+  it('separates university iCloud classes from personal manual plans in 14-day workload', () => {
+    const wl = compute14DayWorkload(
+      '2026-12-26',
+      [
+        {
+          id: 'u1',
+          title: 'Архитектурные конструкции',
+          date: '2026-12-26',
+          startTime: '09:00',
+          endTime: '10:30',
+          source: 'icloud',
+        },
+        {
+          id: 'm1',
+          title: 'Стрижка у Арины',
+          date: '2026-12-26',
+          startTime: '16:00',
+          endTime: '17:00',
+          source: 'manual',
+        },
+      ],
+      [],
+      []
+    );
+    expect(wl[0].lessonCount).toBe(1);
+    expect(wl[0].lessonHours).toBe(1.5);
+    expect(wl[0].eventCount).toBe(1);
+    expect(wl[0].eventHours).toBe(1);
+    expect(wl[0].totalHours).toBe(2.5);
+  });
+
+  it('preserves memory, deletedIds tombstones, and habitLogsUpdatedAt during normalizeState', () => {
+    const norm = normalizeState({
+      revision: 48,
+      memory: [
+        {
+          id: 'mem-1',
+          category: 'people',
+          key: 'Арина',
+          fact: 'Мастер по стрижке',
+          updatedAt: '2026-12-26T00:00:00Z',
+        },
+      ],
+      deletedIds: ['cal-old-1', 'tsk-old-2'],
+      habitLogs: { '2026-12-26': ['habit-sleep'] },
+      habitLogsUpdatedAt: { '2026-12-26': '2026-12-26T08:00:00Z' },
+    });
+    expect(norm.memory).toHaveLength(1);
+    expect(norm.memory?.[0].key).toBe('Арина');
+    expect(norm.deletedIds).toEqual(['cal-old-1', 'tsk-old-2']);
+    expect(norm.habitLogsUpdatedAt?.['2026-12-26']).toBe('2026-12-26T08:00:00Z');
   });
 });

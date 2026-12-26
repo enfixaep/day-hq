@@ -59,7 +59,7 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
   onFocusCompleted,
 }) => {
   const [newSubtask, setNewSubtask] = useState('');
-  const [presetMins, setPresetMins] = useState<25 | 45>(25);
+  const [presetMins, setPresetMins] = useState<10 | 25 | 45>(25);
   const [remainingSec, setRemainingSec] = useState(25 * 60);
   const [running, setRunning] = useState(false);
   const [focusDoneBanner, setFocusDoneBanner] = useState(false);
@@ -114,7 +114,7 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
     }
   };
 
-  const resetTimer = (mins: 25 | 45 = presetMins) => {
+  const resetTimer = (mins: 10 | 25 | 45 = presetMins) => {
     endTimestampRef.current = null;
     setRunning(false);
     setPresetMins(mins);
@@ -205,7 +205,7 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
               Фокус-таймер
             </span>
             <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-0.5">
-              {([25, 45] as const).map((m) => (
+              {([10, 25, 45] as const).map((m) => (
                 <button
                   key={m}
                   type="button"
