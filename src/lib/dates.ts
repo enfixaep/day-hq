@@ -157,11 +157,20 @@ export function computeFreeWindowsForDay(
   dateIso: string,
   calendarEvents: LessonBlock[],
   tasks: ScheduledTask[],
-  minDurationMins = 60
+  minDurationMins = 60,
+  now: Date = new Date()
 ): FreeWindow[] {
   const DAY_START = 8 * 60 + 30;
-  const DAY_END = 22 * 60;
-  const CAL_BUFFER = 20;
+  const DAY_END = 22 * 60 + 30;
+  const CAL_BUFFER = 25;
+
+  const isToday = dateIso === formatLocalISO(now);
+  const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
+  let effectiveStart = DAY_START;
+  if (isToday && currentMins + 15 > effectiveStart) {
+    effectiveStart = Math.ceil((currentMins + 15) / 15) * 15;
+  }
+  if (effectiveStart >= DAY_END) return [];
 
   const blocked: Array<[number, number]> = [];
 
@@ -170,7 +179,7 @@ export function computeFreeWindowsForDay(
     const s = timeToMinutes(ev.startTime);
     const e = timeToMinutes(ev.endTime);
     if (s !== null && e !== null && e > s) {
-      blocked.push([Math.max(DAY_START, s - CAL_BUFFER), Math.min(DAY_END, e + CAL_BUFFER)]);
+      blocked.push([Math.max(effectiveStart, s - CAL_BUFFER), Math.min(DAY_END, e + CAL_BUFFER)]);
     }
   }
 
@@ -179,7 +188,7 @@ export function computeFreeWindowsForDay(
     const s = timeToMinutes(t.startTime);
     const e = timeToMinutes(t.endTime);
     if (s !== null && e !== null && e > s) {
-      blocked.push([Math.max(DAY_START, s), Math.min(DAY_END, e + 10)]);
+      blocked.push([Math.max(effectiveStart, s), Math.min(DAY_END, e + 10)]);
     }
   }
 
@@ -194,7 +203,7 @@ export function computeFreeWindowsForDay(
   }
 
   const windows: FreeWindow[] = [];
-  let cursor = DAY_START;
+  let cursor = effectiveStart;
 
   for (const [bStart, bEnd] of merged) {
     if (bStart - cursor >= minDurationMins) {
@@ -234,12 +243,12 @@ export function findSmartSlotForDay(
   dateIso: string,
   lessons: LessonBlock[],
   tasks: ScheduledTask[],
-  durationMins = 60
-): { startTime: string; endTime: string } {
+  durationMins = 60,
+  now: Date = new Date()
+): { startTime: string; endTime: string } | null {
   const LESSON_BUFFER = 25;
   const TASK_BUFFER = 10;
 
-  const now = new Date();
   const isToday = dateIso === formatLocalISO(now);
   const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
 
@@ -300,7 +309,24 @@ export function findSmartSlotForDay(
     };
   }
 
-  return { startTime: '20:00', endTime: '21:00' };
+  return null;
+}
+
+export function findNextSlot(
+  fromIso: string,
+  events: LessonBlock[],
+  tasks: ScheduledTask[],
+  durationMins = 60,
+  now: Date = new Date()
+): { date: string; startTime: string; endTime: string } | null {
+  for (let offset = 0; offset < 7; offset++) {
+    const dayIso = addDaysISO(fromIso, offset);
+    const slot = findSmartSlotForDay(dayIso, events, tasks, durationMins, now);
+    if (slot) {
+      return { date: dayIso, startTime: slot.startTime, endTime: slot.endTime };
+    }
+  }
+  return null;
 }
 
 export function deadlineWeightHours(size: DeadlineSize): number {

@@ -4,7 +4,6 @@ import { CloudHealthReport, CloudSettings, HQState, LessonBlock } from '../types
 const STATE_KEY = 'day_hq_state_v1';
 const SETTINGS_KEY = 'day_hq_settings_v1';
 const DIRTY_KEY = 'day_hq_dirty_v1';
-const DISMISSED_INBOX_KEY = 'day_hq_dismissed_inbox_v1';
 const IDB_NAME = 'day_hq_idb';
 const IDB_STORE = 'kv';
 
@@ -172,31 +171,6 @@ export function setLocalDirty(dirty: boolean): void {
   }
 }
 
-export function loadDismissedInboxIds(): string[] {
-  try {
-    const raw = localStorage.getItem(DISMISSED_INBOX_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.slice(-100);
-    }
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
-export function recordDismissedInboxId(id: string): void {
-  try {
-    const cur = loadDismissedInboxIds();
-    if (!cur.includes(id)) {
-      cur.push(id);
-      localStorage.setItem(DISMISSED_INBOX_KEY, JSON.stringify(cur.slice(-100)));
-    }
-  } catch {
-    // ignore
-  }
-}
-
 export function normalizeState(s: Partial<HQState>): HQState {
   const fallback = createInitialState();
   return {
@@ -205,6 +179,7 @@ export function normalizeState(s: Partial<HQState>): HQState {
     updatedAt: s.updatedAt || new Date().toISOString(),
     icsUrl: s.icsUrl ?? '',
     extraIcsUrl: s.extraIcsUrl ?? '',
+    calendarUrlsUpdatedAt: s.calendarUrlsUpdatedAt,
     inbox: Array.isArray(s.inbox) ? s.inbox : [],
     tasks: Array.isArray(s.tasks) ? s.tasks : [],
     deadlines: Array.isArray(s.deadlines) ? s.deadlines : [],
@@ -226,6 +201,7 @@ export function normalizeState(s: Partial<HQState>): HQState {
 
 export interface RemoteSyncResponse {
   ok: boolean;
+  retry?: boolean;
   version?: number;
   revision?: number;
   error?: string;
@@ -234,21 +210,34 @@ export interface RemoteSyncResponse {
   lessons?: LessonBlock[];
   lessonsUpdatedAt?: string;
   mode?: 'instant' | 'inbox';
+  results?: Array<{ op?: string; kind?: string; title?: string; matches?: number }>;
 }
 
 export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
-  const url = new URL(settings.endpointUrl.trim());
-  url.searchParams.set('action', 'pull');
-  url.searchParams.set('key', settings.secretKey.trim());
-
-  const res = await fetch(url.toString(), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'pull',
+      key: settings.secretKey.trim(),
+    }),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  return (await res.json()) as RemoteSyncResponse;
+  const data = (await res.json()) as RemoteSyncResponse;
+  if (!data.ok && data.error === 'Неизвестное действие') {
+    const url = new URL(settings.endpointUrl.trim());
+    url.searchParams.set('action', 'pull');
+    url.searchParams.set('key', settings.secretKey.trim());
+    const fallback = await fetch(url.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!fallback.ok) throw new Error(`HTTP ${fallback.status}`);
+    return (await fallback.json()) as RemoteSyncResponse;
+  }
+  return data;
 }
 
 export async function pushCloudState(
@@ -263,7 +252,6 @@ export async function pushCloudState(
       action: 'push',
       key: settings.secretKey.trim(),
       state,
-      dismissedInboxIds: loadDismissedInboxIds(),
       restoredIds,
     }),
   });
@@ -276,7 +264,8 @@ export async function pushCloudState(
 export async function smartAddCloudItem(
   settings: CloudSettings,
   text: string,
-  forceInbox = false
+  forceInbox = false,
+  requestId?: string
 ): Promise<RemoteSyncResponse> {
   const res = await fetch(settings.endpointUrl.trim(), {
     method: 'POST',
@@ -286,6 +275,7 @@ export async function smartAddCloudItem(
       key: settings.secretKey.trim(),
       text,
       forceInbox,
+      requestId,
     }),
   });
   if (!res.ok) {
@@ -297,17 +287,30 @@ export async function smartAddCloudItem(
 export async function fetchCloudHealth(
   settings: CloudSettings
 ): Promise<CloudHealthReport> {
-  const url = new URL(settings.endpointUrl.trim());
-  url.searchParams.set('action', 'health');
-  url.searchParams.set('key', settings.secretKey.trim());
-  const res = await fetch(url.toString(), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'health',
+      key: settings.secretKey.trim(),
+    }),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  return (await res.json()) as CloudHealthReport;
+  const data = (await res.json()) as CloudHealthReport & { error?: string };
+  if (!data.ok && data.error === 'Неизвестное действие') {
+    const url = new URL(settings.endpointUrl.trim());
+    url.searchParams.set('action', 'health');
+    url.searchParams.set('key', settings.secretKey.trim());
+    const fallback = await fetch(url.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!fallback.ok) throw new Error(`HTTP ${fallback.status}`);
+    return (await fallback.json()) as CloudHealthReport;
+  }
+  return data;
 }
 
 export async function sendTestTelegramReminder(

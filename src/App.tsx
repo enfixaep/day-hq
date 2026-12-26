@@ -358,6 +358,7 @@ export const App: React.FC = () => {
               onQuickAdd={store.addQuickItem}
               onToggleTask={store.toggleTask}
               onDeferTask={store.deferTask}
+              onMoveTaskToToday={store.moveTaskToToday}
               onSelectTask={(t) => setSelectedTaskId(t.id)}
               onSelectEvent={(ev) => setSelectedEventId(ev.id)}
               onToggleHabit={store.toggleHabitToday}

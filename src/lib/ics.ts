@@ -5,6 +5,7 @@ interface RawVEvent {
   uid: string;
   summary: string;
   location?: string;
+  status?: string;
   dtstartRaw: string;
   dtstartParams: string;
   dtendRaw?: string;
@@ -110,6 +111,9 @@ export function parseICSLessons(
       case 'LOCATION':
         cur.location = unescapeICS(val);
         break;
+      case 'STATUS':
+        cur.status = val.trim().toUpperCase();
+        break;
       case 'DTSTART':
         cur.dtstartRaw = val.trim();
         cur.dtstartParams = params;
@@ -147,7 +151,9 @@ export function parseICSLessons(
   const winStart = parseLocalISO(windowStartIso);
 
   for (const ev of events) {
-    // Skip all-day holidays/banners without time component
+    // Skip cancelled events, self-written Day HQ events, and all-day banners
+    if (ev.status === 'CANCELLED') continue;
+    if (ev.uid && /@dayhq\.app$/i.test(ev.uid)) continue;
     if (!ev.dtstartRaw.includes('T')) continue;
 
     const startDt = parseICSDateTime(ev.dtstartRaw);

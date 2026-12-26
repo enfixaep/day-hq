@@ -55,6 +55,7 @@ interface TodayViewProps {
   onQuickAdd: (text: string, autoPlace: boolean, tag: TaskTag) => void;
   onToggleTask: (taskId: string) => void;
   onDeferTask: (taskId: string, target: 'tomorrow' | 'inbox') => void;
+  onMoveTaskToToday: (taskId: string) => void;
   onSelectTask: (task: ScheduledTask) => void;
   onSelectEvent: (event: LessonBlock) => void;
   onToggleHabit: (habitId: string) => void;
@@ -73,6 +74,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onQuickAdd,
   onToggleTask,
   onDeferTask,
+  onMoveTaskToToday,
   onSelectTask,
   onSelectEvent,
   onToggleHabit,
@@ -99,6 +101,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
         .filter((l) => l.date === today)
         .sort((a, b) => (timeToMinutes(a.startTime) ?? 0) - (timeToMinutes(b.startTime) ?? 0)),
     [calendarEvents, today]
+  );
+
+  const overdueTasks = useMemo(
+    () =>
+      tasks
+        .filter((t) => !t.done && t.date < today)
+        .sort((a, b) =>
+          a.date === b.date
+            ? (timeToMinutes(a.startTime) ?? 1400) - (timeToMinutes(b.startTime) ?? 1400)
+            : a.date.localeCompare(b.date)
+        ),
+    [tasks, today]
   );
 
   const todayTasks = useMemo(
@@ -293,6 +307,61 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* 2.5 Overdue Tasks ("Просрочено") */}
+        {overdueTasks.length > 0 && (
+          <section>
+            <div className="flex items-baseline justify-between mb-2 px-0.5">
+              <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--terra)]">
+                Просрочено ({overdueTasks.length})
+              </h2>
+            </div>
+            <div className="space-y-2">
+              {overdueTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="rounded-2xl border border-[var(--terra)]/35 bg-[var(--bg-elevated)] px-2 py-1.5 flex items-center gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onToggleTask(task.id)}
+                    aria-label="Отметить выполненным"
+                    className="h-11 w-11 shrink-0 flex items-center justify-center rounded-xl active:bg-[var(--bg-subtle)]"
+                  >
+                    <span className="h-5.5 w-5.5 rounded-full border border-[var(--terra)] bg-transparent flex items-center justify-center" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(task)}
+                    className="flex-1 min-w-0 text-left py-1.5 pr-1"
+                  >
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <span className="text-[11.5px] font-medium tabular-nums text-[var(--terra)]">
+                        {task.date}
+                        {task.startTime ? ` · ${task.startTime}` : ''}
+                      </span>
+                      <span
+                        className={`px-2 py-0.2 rounded-md text-[11px] font-medium ${TAG_STYLE[task.tag]}`}
+                      >
+                        {task.tag}
+                      </span>
+                    </div>
+                    <div className="text-[14.5px] font-medium text-[var(--text)] leading-snug">
+                      {task.title}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onMoveTaskToToday(task.id)}
+                    className="h-9 px-2.5 shrink-0 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-[12px] font-medium active:scale-96"
+                  >
+                    На сегодня
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* 3. Flexible Task Slots ("Мои слоты задач") */}
         <section>

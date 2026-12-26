@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ScheduledTask, TaskTag } from '../types';
+import { timeToMinutes } from '../lib/dates';
 import { BottomSheet } from './BottomSheet';
 
 const TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
@@ -59,19 +60,37 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
   onFocusCompleted,
 }) => {
   const [newSubtask, setNewSubtask] = useState('');
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftStart, setDraftStart] = useState('16:00');
+  const [draftEnd, setDraftEnd] = useState('17:00');
+  const [timeError, setTimeError] = useState<string | null>(null);
   const [presetMins, setPresetMins] = useState<10 | 25 | 45>(25);
   const [remainingSec, setRemainingSec] = useState(25 * 60);
   const [running, setRunning] = useState(false);
   const [focusDoneBanner, setFocusDoneBanner] = useState(false);
   const endTimestampRef = useRef<number | null>(null);
+  const runningRef = useRef(false);
+  const lastTaskIdRef = useRef<string | null>(null);
 
-  // Reset timer preset only when switching to a different task if not running
   useEffect(() => {
-    if (!running) {
-      setRemainingSec(presetMins * 60);
-      setFocusDoneBanner(false);
+    runningRef.current = running;
+  }, [running]);
+
+  useEffect(() => {
+    if (!task) return;
+    setDraftTitle(task.title);
+    setDraftStart(task.startTime || '16:00');
+    setDraftEnd(task.endTime || '17:00');
+    setTimeError(null);
+    if (lastTaskIdRef.current !== task.id) {
+      lastTaskIdRef.current = task.id;
+      if (!runningRef.current) {
+        setRemainingSec(presetMins * 60);
+        setFocusDoneBanner(false);
+      }
     }
-  }, [task?.id, presetMins, running]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task?.id]);
 
   // Wall-clock accurate timer (survives iPhone screen lock!)
   useEffect(() => {
@@ -138,6 +157,30 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
     setNewSubtask('');
   };
 
+  const commitTitle = () => {
+    const trimmed = draftTitle.trim();
+    if (!trimmed) {
+      setDraftTitle(task.title);
+      return;
+    }
+    if (trimmed !== task.title) {
+      onUpdate(task.id, { title: trimmed });
+    }
+  };
+
+  const commitTimes = (nextStart: string, nextEnd: string) => {
+    const s = timeToMinutes(nextStart);
+    const en = timeToMinutes(nextEnd);
+    if (s === null || en === null || en <= s) {
+      setTimeError('Конец слота должен быть позже начала');
+      return;
+    }
+    setTimeError(null);
+    if (nextStart !== task.startTime || nextEnd !== task.endTime) {
+      onUpdate(task.id, { startTime: nextStart, endTime: nextEnd });
+    }
+  };
+
   return (
     <BottomSheet open={Boolean(task)} onClose={onClose} title="Детали слота и фокус">
       <div className="space-y-4">
@@ -156,8 +199,14 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
           </button>
           <input
             type="text"
-            value={task.title}
-            onChange={(e) => onUpdate(task.id, { title: e.target.value })}
+            value={draftTitle}
+            onChange={(e) => setDraftTitle(e.target.value)}
+            onBlur={commitTitle}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.currentTarget.blur();
+              }
+            }}
             className="w-full bg-transparent font-medium text-[var(--text)] focus:outline-none border-b border-transparent focus:border-[var(--border-strong)] pb-1"
           />
         </div>
@@ -167,15 +216,17 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
           <div className="flex items-center gap-1.5 text-[14px] tabular-nums">
             <input
               type="time"
-              value={task.startTime || '16:00'}
-              onChange={(e) => onUpdate(task.id, { startTime: e.target.value })}
+              value={draftStart}
+              onChange={(e) => setDraftStart(e.target.value)}
+              onBlur={() => commitTimes(draftStart, draftEnd)}
               className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[var(--text)]"
             />
             <span className="text-[var(--text-tertiary)]">—</span>
             <input
               type="time"
-              value={task.endTime || '17:00'}
-              onChange={(e) => onUpdate(task.id, { endTime: e.target.value })}
+              value={draftEnd}
+              onChange={(e) => setDraftEnd(e.target.value)}
+              onBlur={() => commitTimes(draftStart, draftEnd)}
               className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[var(--text)]"
             />
           </div>
@@ -197,6 +248,9 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
             ))}
           </div>
         </div>
+        {timeError && (
+          <p className="text-[12px] text-[var(--terra)] font-medium -mt-2">{timeError}</p>
+        )}
 
         {/* Built-in Focus Timer */}
         <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5">

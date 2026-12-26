@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Calendar, Trash2 } from 'lucide-react';
 import { LessonBlock } from '../types';
+import { timeToMinutes } from '../lib/dates';
 import { BottomSheet } from './BottomSheet';
 
 interface EventSheetProps {
@@ -24,6 +25,7 @@ export const EventSheet: React.FC<EventSheetProps> = ({
   const [startTime, setStartTime] = useState('16:00');
   const [endTime, setEndTime] = useState('17:00');
   const [location, setLocation] = useState('');
+  const [timeError, setTimeError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!event) return;
@@ -32,13 +34,22 @@ export const EventSheet: React.FC<EventSheetProps> = ({
     setStartTime(event.startTime);
     setEndTime(event.endTime);
     setLocation(event.location || '');
-  }, [event]);
+    setTimeError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [event?.id]);
 
   if (!event) return null;
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
+    const s = timeToMinutes(startTime);
+    const en = timeToMinutes(endTime);
+    if (s === null || en === null || en <= s) {
+      setTimeError('Время окончания должно быть позже начала');
+      return;
+    }
+    setTimeError(null);
     onUpdate(event.id, {
       title: title.trim(),
       date,
@@ -117,6 +128,10 @@ export const EventSheet: React.FC<EventSheetProps> = ({
             className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
           />
         </div>
+
+        {timeError && (
+          <p className="text-[12px] text-[var(--terra)] font-medium">{timeError}</p>
+        )}
 
         <p className="text-[11.5px] text-[var(--text-tertiary)]">
           Правки и удаление автоматически синхронизируются с твоим iCloud Календарём на iPhone.

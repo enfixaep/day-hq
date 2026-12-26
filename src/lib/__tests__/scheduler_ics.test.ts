@@ -3,6 +3,7 @@ import { parseICSLessons } from '../ics';
 import {
   compute14DayWorkload,
   computeFreeWindowsForDay,
+  findNextSlot,
   findSmartSlotForDay,
   getUnifiedCalendarEvents,
 } from '../dates';
@@ -59,10 +60,11 @@ describe('Smart free-window slot scheduler', () => {
       },
     ];
 
-    const slot = findSmartSlotForDay(date, lessons, [], 60);
+    const slot = findSmartSlotForDay(date, lessons, [], 60, new Date(2026, 11, 25, 8, 0, 0));
     // Lesson 2 ends at 12:45 + 25m buffer = 13:10 -> snapped to 15m grid = 13:15..14:15
-    expect(slot.startTime).toBe('13:15');
-    expect(slot.endTime).toBe('14:15');
+    expect(slot).not.toBeNull();
+    expect(slot!.startTime).toBe('13:15');
+    expect(slot!.endTime).toBe('14:15');
   });
 
   it('weights days with 4 classes much higher than free days in 14-day workload', () => {
@@ -110,8 +112,8 @@ describe('Smart free-window slot scheduler', () => {
     expect(unified).toHaveLength(2);
     expect(unified.map((u) => u.source)).toEqual(['icloud', 'gcal']);
 
-    const windows = computeFreeWindowsForDay('2026-12-26', unified, [], 60);
-    // Between 10:30 (+20m -> 10:50 -> 11:00) and 14:00 (-20m -> 13:40 -> 13:30) => 11:00..13:30 free window!
+    const windows = computeFreeWindowsForDay('2026-12-26', unified, [], 60, new Date(2026, 11, 26, 8, 0, 0));
+    // Between 10:30 (+25m -> 10:55 -> 11:00) and 14:00 (-25m -> 13:35 -> 13:30) => 11:00..13:30 free window!
     expect(windows.some((w) => w.startTime === '11:00' && w.endTime === '13:30')).toBe(true);
   });
 
@@ -178,5 +180,72 @@ describe('Smart free-window slot scheduler', () => {
     expect(norm.memory?.[0].key).toBe('Арина');
     expect(norm.deletedIds).toEqual(['cal-old-1', 'tsk-old-2']);
     expect(norm.habitLogsUpdatedAt?.['2026-12-26']).toBe('2026-12-26T08:00:00Z');
+  });
+
+  it('returns null from findSmartSlotForDay when day is full and scans to next day in findNextSlot', () => {
+    const fullDay = '2026-12-27';
+    const busy = [
+      { id: 'b1', title: 'Блок 1', date: fullDay, startTime: '08:30', endTime: '15:30' },
+      { id: 'b2', title: 'Блок 2', date: fullDay, startTime: '15:45', endTime: '22:30' },
+    ];
+    const now = new Date(2026, 11, 27, 8, 0, 0);
+    expect(findSmartSlotForDay(fullDay, busy, [], 60, now)).toBeNull();
+    const next = findNextSlot(fullDay, busy, [], 60, now);
+    expect(next).not.toBeNull();
+    expect(next!.date).toBe('2026-12-28');
+    expect(next!.startTime).toBe('08:30');
+  });
+
+  it('skips past times in computeFreeWindowsForDay for today', () => {
+    const now = new Date(2026, 11, 26, 18, 0, 0);
+    const windows = computeFreeWindowsForDay('2026-12-26', [], [], 60, now);
+    expect(windows).toHaveLength(1);
+    expect(windows[0].startTime).toBe('18:15');
+    expect(windows[0].endTime).toBe('22:30');
+  });
+
+  it('skips STATUS:CANCELLED VEVENTs in parseICSLessons', () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:ev-ok',
+      'SUMMARY:Активная пара',
+      'DTSTART:20261227T100000',
+      'DTEND:20261227T113000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-cancel',
+      'SUMMARY:Отменённая пара',
+      'STATUS:CANCELLED',
+      'DTSTART:20261227T120000',
+      'DTEND:20261227T133000',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const lessons = parseICSLessons(ics, '2026-12-27', 3);
+    expect(lessons).toHaveLength(1);
+    expect(lessons[0].title).toBe('Активная пара');
+  });
+
+  it('skips self-written @dayhq.app VEVENTs in parseICSLessons', () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:tsk-123@dayhq.app',
+      'SUMMARY:Своя задача',
+      'DTSTART:20261227T100000',
+      'DTEND:20261227T110000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:uni-class-1',
+      'SUMMARY:Архитектурная физика',
+      'DTSTART:20261227T120000',
+      'DTEND:20261227T133000',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const lessons = parseICSLessons(ics, '2026-12-27', 3);
+    expect(lessons).toHaveLength(1);
+    expect(lessons[0].title).toBe('Архитектурная физика');
   });
 });

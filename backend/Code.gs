@@ -6,7 +6,7 @@
  *   • Учебные сдачи -> во вкладку «Дедлайны» с разбивкой на подзадачи
  *   • Заметки с префиксом «? » -> в «Входящие» без постановки в слот
  * - Быстрые кнопки под каждым ответом в Telegram: На завтра / Во входящие / Удалить (удаляет и из iCloud!)
- * - Облачные триггеры 24/7: 06:00 утренняя сводка, каждые 5 мин пуш за ~15 мин, 21:30 привычки, 22:00 перенос гибких задач
+ * - Облачные триггеры 24/7: 06:00 утренняя сводка, каждые 5 мин пуш за 1 час, 21:30 привычки, 22:00 перенос гибких задач
  */
 
 const STATE_FILE_ID = 'PASTE_YOUR_STATE_FILE_ID_HERE';
@@ -69,6 +69,11 @@ function isWelcomeDemoId(id) {
   return s.indexOf('tsk-welcome-') === 0 || s.indexOf('ddl-welcome-') === 0;
 }
 
+function tsOf(it) {
+  const ms = Date.parse((it && (it.updatedAt || it.createdAt)) || '');
+  return isNaN(ms) ? 0 : ms;
+}
+
 function mergeEntityArray(serverArr, clientArr, deletedMap, stripDemo) {
   const sList = Array.isArray(serverArr) ? serverArr : [];
   const cList = Array.isArray(clientArr) ? clientArr : [];
@@ -90,9 +95,7 @@ function mergeEntityArray(serverArr, clientArr, deletedMap, stripDemo) {
       out.push(cItem);
       return;
     }
-    const cTs = String(cItem.updatedAt || cItem.createdAt || '');
-    const sTs = String(sItem.updatedAt || sItem.createdAt || '');
-    out.push(sTs > cTs ? sItem : cItem);
+    out.push(tsOf(sItem) > tsOf(cItem) ? sItem : cItem);
   });
 
   sList.forEach(function (sItem) {
@@ -173,8 +176,8 @@ function doPost(e) {
 
   // --- Ветка А: Вебхук от Telegram (прямой HTTP 200 без 302 редиректа + дедупликация update_id) ---
   if (typeof body.update_id === 'number' && cfg.telegramBotToken) {
-    const expectedTgSecret = Utilities.base64EncodeWebSafe(cfg.telegramBotToken).slice(0, 20);
-    if (params.tg === expectedTgSecret) {
+    const expectedTgSecret = String(cfg.telegramWebhookSecret || '');
+    if (expectedTgSecret.length >= 32 && params.tg === expectedTgSecret) {
       const cache = CacheService.getScriptCache();
       const dedupKey = 'tg_upd_' + body.update_id;
       if (!cache.get(dedupKey)) {
@@ -183,6 +186,8 @@ function doPost(e) {
           handleTelegramUpdate(body, cfg);
         } catch (tgErr) {
           Logger.log('Telegram handler error: ' + String(tgErr && tgErr.stack ? tgErr.stack : tgErr));
+          cache.remove(dedupKey);
+          notifyTelegramFailure(body, cfg);
         }
       }
       return HtmlService.createHtmlOutput('OK');
@@ -190,16 +195,95 @@ function doPost(e) {
   }
 
   // --- Ветка Б: Запросы от PWA и Apple Shortcuts ---
-  const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
-    if (!checkKey(body.key, cfg)) {
-      return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
+  if (!checkKey(body.key, cfg)) {
+    return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
+  }
+
+  if (body.action === 'health') {
+    const state = readDriveState();
+    const triggers = ScriptApp.getProjectTriggers().map(function (t) {
+      return t.getHandlerFunction();
+    });
+    return jsonResponse({
+      ok: true,
+      version: 11,
+      timezone: TIMEZONE,
+      now: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
+      revision: state.revision || 1,
+      triggers: triggers,
+      counts: {
+        tasks: (state.tasks || []).length,
+        customEvents: (state.customEvents || []).length,
+        deadlines: (state.deadlines || []).length,
+        inbox: (state.inbox || []).length,
+        memory: (state.memory || []).length,
+        habits: (state.habits || []).length,
+      },
+      integrations: {
+        telegram: Boolean(cfg.telegramBotToken && cfg.telegramChatId),
+        icloud: Boolean(cfg.icloudEmail && cfg.icloudAppPassword && cfg.icloudCalendarUrl),
+        gemini: Boolean(cfg.geminiApiKey),
+      },
+    });
+  }
+
+  if (body.action === 'pull') {
+    const state = readDriveState();
+    const icsInfo = getCombinedIcsLessons(state, false);
+    return jsonResponse({
+      ok: true,
+      version: 11,
+      state: state,
+      lessons: icsInfo.lessons,
+      lessonsUpdatedAt: icsInfo.updatedAt,
+    });
+  }
+
+  // Мгновенный ИИ-разбор: читаем снимок и вызываем Gemini ДО захвата блокировки (8.3)
+  let preClassified = null;
+  const isSmartAdd =
+    (body.action === 'smart.add' || body.action === 'inbox.add') &&
+    !Boolean(body.forceInbox) &&
+    String(body.text || '').trim().indexOf('? ') !== 0;
+  if (isSmartAdd) {
+    const reqIdPre = body.requestId ? String(body.requestId).trim() : '';
+    const reqCachePre = reqIdPre ? CacheService.getScriptCache() : null;
+    if (!(reqIdPre && reqCachePre && reqCachePre.get('req_' + reqIdPre))) {
+      const cleanPre = String(body.text || '').trim();
+      if (cleanPre) {
+        try {
+          const snap = readDriveState();
+          preClassified = prepareIncomingClassification(snap, cfg, cleanPre, null, null, '');
+        } catch (_) {
+          preClassified = null;
+        }
+      }
     }
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return jsonResponse({ ok: false, error: 'Сервер занят, повторите', retry: true });
+  }
+  let locked = true;
+  try {
     const current = readDriveState();
 
     // Мгновенный умный разбор (из PWA или Apple Shortcuts) + прямая запись в iCloud Календарь
     if (body.action === 'smart.add' || body.action === 'inbox.add') {
+      const reqId = body.requestId ? String(body.requestId).trim() : '';
+      const reqCache = reqId ? CacheService.getScriptCache() : null;
+      if (reqId && reqCache && reqCache.get('req_' + reqId)) {
+        return jsonResponse({
+          ok: true,
+          mode: 'instant',
+          deduped: true,
+          results: [],
+          state: current,
+          revision: current.revision,
+        });
+      }
+
       const text = String(body.text || '').trim();
       if (!text) return jsonResponse({ ok: false, error: 'Пустой текст' });
       const forceInbox = Boolean(body.forceInbox) || text.indexOf('? ') === 0;
@@ -217,10 +301,21 @@ function doPost(e) {
         current.revision = (current.revision || 1) + 1;
         current.updatedAt = new Date().toISOString();
         writeDriveState(current);
+        if (reqId && reqCache) reqCache.put('req_' + reqId, '1', 21600);
         return jsonResponse({ ok: true, mode: 'inbox', added: item, state: current });
       }
 
-      const result = processIncomingInstant(current, cfg, cleanText, null, null, body.action === 'smart.add' ? 'PWA' : 'Shortcuts', '');
+      const result = processIncomingInstant(
+        current,
+        cfg,
+        cleanText,
+        null,
+        null,
+        body.action === 'smart.add' ? 'PWA' : 'Shortcuts',
+        '',
+        preClassified
+      );
+      if (reqId && reqCache) reqCache.put('req_' + reqId, '1', 21600);
       return jsonResponse({
         ok: true,
         mode: 'instant',
@@ -249,6 +344,26 @@ function doPost(e) {
     if (body.action === 'icloud.deleteEvent' && body.icloudUid) {
       const delRes = icloudDeleteEvent(cfg, body.icloudUid);
       return jsonResponse(delRes);
+    }
+
+    if (body.action === 'gcal.sync') {
+      const evs = Array.isArray(body.events) ? body.events : [];
+      const nowIso = new Date().toISOString();
+      current.gcalEventsCache = evs;
+      current.gcalUpdatedAt = nowIso;
+      current.revision = (current.revision || 1) + 1;
+      current.updatedAt = nowIso;
+      current.agentLogs = [
+        {
+          id: uid('log'),
+          timestamp: nowIso,
+          summary: 'Синхронизирован Google Календарь: ' + evs.length + ' событий',
+        },
+      ]
+        .concat(Array.isArray(current.agentLogs) ? current.agentLogs : [])
+        .slice(0, 25);
+      writeDriveState(current);
+      return jsonResponse({ ok: true, count: evs.length, revision: current.revision });
     }
 
     if (body.action === 'test.reminder') {
@@ -289,11 +404,12 @@ function doPost(e) {
         cleanDeletedList.push(did);
       });
 
-      const nextIcsUrl = incoming.icsUrl || current.icsUrl || '';
-      const nextExtraIcsUrl =
-        incoming.extraIcsUrl !== undefined && incoming.extraIcsUrl !== ''
-          ? incoming.extraIcsUrl
-          : current.extraIcsUrl || '';
+      const urlsFromClient =
+        (Date.parse(incoming.calendarUrlsUpdatedAt || '') || 0) >
+        (Date.parse(current.calendarUrlsUpdatedAt || '') || 0);
+      const urlSrc = urlsFromClient ? incoming : current;
+      const nextIcsUrl = urlSrc.icsUrl || '';
+      const nextExtraIcsUrl = urlSrc.extraIcsUrl || '';
       const urlChanged =
         nextIcsUrl !== (current.icsUrl || '') || nextExtraIcsUrl !== (current.extraIcsUrl || '');
 
@@ -329,31 +445,60 @@ function doPost(e) {
       Object.keys(srvHabLogs).forEach(function (d) { allDays[d] = true; });
       Object.keys(cliHabLogs).forEach(function (d) { allDays[d] = true; });
       Object.keys(allDays).forEach(function (d) {
-        const sTs = String(srvHabTs[d] || '');
-        const cTs = String(cliHabTs[d] || '');
-        if (cTs && cTs >= sTs) {
-          mergedHabitLogs[d] = Array.isArray(cliHabLogs[d]) ? cliHabLogs[d] : [];
-          mergedHabitTs[d] = cTs;
-        } else if (sTs && sTs > cTs) {
-          mergedHabitLogs[d] = Array.isArray(srvHabLogs[d]) ? srvHabLogs[d] : [];
-          mergedHabitTs[d] = sTs;
-        } else {
-          mergedHabitLogs[d] = Array.isArray(cliHabLogs[d])
-            ? cliHabLogs[d]
-            : Array.isArray(srvHabLogs[d])
-            ? srvHabLogs[d]
-            : [];
-        }
+        const srvList = Array.isArray(srvHabLogs[d]) ? srvHabLogs[d] : [];
+        const cliList = Array.isArray(cliHabLogs[d]) ? cliHabLogs[d] : [];
+        const ids = {};
+        srvList.concat(cliList).forEach(function (h) { ids[h] = true; });
+        [srvHabTs, cliHabTs].forEach(function (m) {
+          Object.keys(m).forEach(function (k) {
+            if (k.indexOf(d + '|') === 0) ids[k.slice(d.length + 1)] = true;
+          });
+        });
+        const day = [];
+        Object.keys(ids).forEach(function (h) {
+          const k = d + '|' + h;
+          // Новый формат: метка на каждую привычку. Старый формат (метка на день) годится только как запасной.
+          const s = Date.parse(srvHabTs[k] || '') || 0;
+          const c = Date.parse(cliHabTs[k] || '') || 0;
+          let on;
+          if (s || c) on = c >= s ? cliList.indexOf(h) !== -1 : srvList.indexOf(h) !== -1;
+          else {
+            const sd = Date.parse(srvHabTs[d] || '') || 0;
+            const cd = Date.parse(cliHabTs[d] || '') || 0;
+            on = (cd >= sd ? cliList : srvList).indexOf(h) !== -1;
+          }
+          if (on) day.push(h);
+          if (s || c) mergedHabitTs[k] = new Date(Math.max(s, c)).toISOString();
+        });
+        mergedHabitLogs[d] = day;
+        const dayTs = Math.max(Date.parse(srvHabTs[d] || '') || 0, Date.parse(cliHabTs[d] || '') || 0);
+        if (dayTs) mergedHabitTs[d] = new Date(dayTs).toISOString();
       });
 
-      const mergedGcal =
-        Array.isArray(incoming.gcalEventsCache) && incoming.gcalEventsCache.length > 0
-          ? incoming.gcalEventsCache
-          : current.gcalEventsCache || [];
+      const mergedGcal = current.gcalEventsCache || [];
 
-      const mergedLogs = Array.isArray(current.agentLogs) && current.agentLogs.length > 0
-        ? current.agentLogs
-        : incoming.agentLogs || [];
+      const logMap = {};
+      []
+        .concat(current.agentLogs || [])
+        .concat(incoming.agentLogs || [])
+        .forEach(function (l) {
+          if (l && l.id && !logMap[l.id]) logMap[l.id] = l;
+        });
+      const mergedLogs = Object.keys(logMap)
+        .map(function (k) {
+          return logMap[k];
+        })
+        .sort(function (a, b) {
+          return String(b.timestamp || b.at || '').localeCompare(String(a.timestamp || a.at || ''));
+        })
+        .slice(0, 25);
+
+      const icloudOps = computeIcloudDiffOps(current, {
+        tasks: mergedTasks,
+        customEvents: mergedCustomEvents,
+        deletedIds: cleanDeletedList,
+      });
+      const pendingIcloud = mergeIcloudPending(current.icloudPending || [], icloudOps);
 
       const mergedState = {
         version: incoming.version || current.version || 1,
@@ -361,6 +506,9 @@ function doPost(e) {
         updatedAt: nowIso,
         icsUrl: nextIcsUrl,
         extraIcsUrl: nextExtraIcsUrl,
+        calendarUrlsUpdatedAt: urlSrc.calendarUrlsUpdatedAt,
+        lessonsCache: current.lessonsCache || [],
+        lessonsUpdatedAt: current.lessonsUpdatedAt,
         inbox: mergedInbox,
         tasks: mergedTasks,
         deadlines: mergedDeadlines,
@@ -371,7 +519,9 @@ function doPost(e) {
         memory: mergedMemory,
         deletedIds: cleanDeletedList.slice(-300),
         gcalEventsCache: mergedGcal,
-        agentLogs: mergedLogs.slice(0, 25),
+        gcalUpdatedAt: current.gcalUpdatedAt,
+        icloudPending: pendingIcloud,
+        agentLogs: mergedLogs,
       };
 
       const icsInfo = getCombinedIcsLessons(mergedState, urlChanged);
@@ -379,11 +529,31 @@ function doPost(e) {
       mergedState.lessonsUpdatedAt = icsInfo.updatedAt;
 
       writeDriveState(mergedState);
+      lock.releaseLock();
+      locked = false;
+      if (pendingIcloud.length > 0) {
+        const flushRes = flushIcloudPendingQueue(cfg, pendingIcloud);
+        if (flushRes.changed) {
+          const lock2 = LockService.getScriptLock();
+          if (lock2.tryLock(5000)) {
+            try {
+              const latest = readDriveState();
+              latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
+              writeDriveState(latest);
+            } finally {
+              lock2.releaseLock();
+            }
+          }
+        }
+      }
+      const responseState = Object.assign({}, mergedState);
+      delete responseState.lessonsCache;
+      delete responseState.agentLogs;
       return jsonResponse({
         ok: true,
         version: 11,
         revision: mergedState.revision,
-        state: mergedState,
+        state: responseState,
         inbox: mergedState.inbox,
         lessons: icsInfo.lessons,
         lessonsUpdatedAt: icsInfo.updatedAt,
@@ -394,7 +564,7 @@ function doPost(e) {
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err.message || err) });
   } finally {
-    lock.releaseLock();
+    if (locked) lock.releaseLock();
   }
 }
 
@@ -438,6 +608,11 @@ function icloudPutEvent(cfg, ev) {
   if (!ev || !ev.date || !ev.startTime || !ev.endTime) {
     return { ok: false, error: 'Нет даты или времени события' };
   }
+  const sM = toMins(ev.startTime);
+  const eM = toMins(ev.endTime);
+  if (sM === null || eM === null || eM <= sM) {
+    return { ok: false, error: 'Некорректное время события (конец <= начала)' };
+  }
   const eventUid = ev.uid || uid('dhq');
   const nowUtc = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
   const dtStart = localKaragandaToIcalUtc(ev.date, ev.startTime);
@@ -458,20 +633,21 @@ function icloudPutEvent(cfg, ev) {
   if (ev.location) {
     lines.push('LOCATION:' + escapeIcsText(ev.location));
   }
-  lines.push(
-    'BEGIN:VALARM',
-    'ACTION:DISPLAY',
-    'DESCRIPTION:' + escapeIcsText(ev.title),
-    'TRIGGER:-PT60M',
-    'END:VALARM',
-    'BEGIN:VALARM',
-    'ACTION:DISPLAY',
-    'DESCRIPTION:' + escapeIcsText(ev.title),
-    'TRIGGER:-PT15M',
-    'END:VALARM',
-    'END:VEVENT',
-    'END:VCALENDAR'
-  );
+  if (!ev.skipAlarms) {
+    lines.push(
+      'BEGIN:VALARM',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:' + escapeIcsText(ev.title),
+      'TRIGGER:-PT60M',
+      'END:VALARM',
+      'BEGIN:VALARM',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:' + escapeIcsText(ev.title),
+      'TRIGGER:-PT15M',
+      'END:VALARM'
+    );
+  }
+  lines.push('END:VEVENT', 'END:VCALENDAR');
 
   const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
   const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
@@ -515,6 +691,153 @@ function icloudDeleteEvent(cfg, eventUid) {
   }
 }
 
+function computeIcloudDiffOps(prevState, nextState) {
+  const ops = [];
+  const prevTasks = {};
+  (prevState.tasks || []).forEach(function (t) { if (t && t.id) prevTasks[t.id] = t; });
+  const nextTasks = {};
+  (nextState.tasks || []).forEach(function (t) { if (t && t.id) nextTasks[t.id] = t; });
+
+  Object.keys(nextTasks).forEach(function (id) {
+    const nt = nextTasks[id];
+    const pt = prevTasks[id];
+    if (!nt.startTime || !nt.endTime) return;
+    const changed =
+      !pt ||
+      pt.title !== nt.title ||
+      pt.date !== nt.date ||
+      pt.startTime !== nt.startTime ||
+      pt.endTime !== nt.endTime ||
+      Boolean(pt.done) !== Boolean(nt.done);
+    if (changed) {
+      ops.push({
+        op: 'put',
+        uid: nt.icloudUid || nt.id,
+        title: '▫️ ' + nt.title,
+        date: nt.date,
+        startTime: nt.startTime,
+        endTime: nt.endTime,
+        description: 'Слот задачи (' + (nt.tag || 'Учёба') + ') · Штаб дня',
+        skipAlarms: Boolean(nt.done),
+      });
+    }
+  });
+  Object.keys(prevTasks).forEach(function (id) {
+    if (!nextTasks[id]) {
+      const pt = prevTasks[id];
+      ops.push({ op: 'delete', uid: pt.icloudUid || pt.id });
+    }
+  });
+
+  const prevEvs = {};
+  (prevState.customEvents || []).forEach(function (e) { if (e && e.id) prevEvs[e.id] = e; });
+  const nextEvs = {};
+  (nextState.customEvents || []).forEach(function (e) { if (e && e.id) nextEvs[e.id] = e; });
+
+  Object.keys(nextEvs).forEach(function (id) {
+    const ne = nextEvs[id];
+    const pe = prevEvs[id];
+    if (!ne.startTime || !ne.endTime) return;
+    const changed =
+      !pe ||
+      pe.title !== ne.title ||
+      pe.date !== ne.date ||
+      pe.startTime !== ne.startTime ||
+      pe.endTime !== ne.endTime ||
+      (pe.location || '') !== (ne.location || '');
+    if (changed) {
+      ops.push({
+        op: 'put',
+        uid: ne.icloudUid || ne.id,
+        title: ne.title,
+        date: ne.date,
+        startTime: ne.startTime,
+        endTime: ne.endTime,
+        location: ne.location || '',
+        description: 'Событие · Штаб дня',
+      });
+    }
+  });
+  Object.keys(prevEvs).forEach(function (id) {
+    if (!nextEvs[id]) {
+      const pe = prevEvs[id];
+      ops.push({ op: 'delete', uid: pe.icloudUid || pe.id });
+    }
+  });
+
+  return ops;
+}
+
+function mergeIcloudPending(existing, incoming) {
+  const byUid = {};
+  (existing || []).forEach(function (item) {
+    if (item && item.uid) byUid[item.uid] = Object.assign({ attempts: 0 }, item);
+  });
+  (incoming || []).forEach(function (item) {
+    if (item && item.uid) byUid[item.uid] = Object.assign({}, item, { attempts: 0 });
+  });
+  return Object.keys(byUid).map(function (k) { return byUid[k]; }).slice(-100);
+}
+
+function flushIcloudPendingQueue(cfg, queue) {
+  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
+    return { failedByUid: {}, doneUids: {}, changed: false };
+  }
+  const failedByUid = {};
+  const doneUids = {};
+  const giveUpTitles = [];
+  let changed = false;
+
+  (queue || []).forEach(function (item) {
+    if (!item || !item.uid) return;
+    const res =
+      item.op === 'delete'
+        ? icloudDeleteEvent(cfg, item.uid)
+        : icloudPutEvent(cfg, item);
+    if (res && res.ok) {
+      doneUids[item.uid] = true;
+      changed = true;
+    } else {
+      const nextAttempts = (item.attempts || 0) + 1;
+      changed = true;
+      if (nextAttempts >= 5) {
+        doneUids[item.uid] = true;
+        giveUpTitles.push(item.title || item.uid);
+      } else {
+        failedByUid[item.uid] = Object.assign({}, item, { attempts: nextAttempts });
+      }
+    }
+  });
+
+  if (giveUpTitles.length > 0 && cfg.telegramBotToken && cfg.telegramChatId) {
+    tgSend(
+      cfg.telegramBotToken,
+      cfg.telegramChatId,
+      '⚠️ Не удалось синхронизировать с iCloud после 5 попыток: ' + giveUpTitles.slice(0, 3).join(', '),
+      null
+    );
+  }
+  return { failedByUid: failedByUid, doneUids: doneUids, changed: changed };
+}
+
+function applyFlushResultToPending(currentQueue, flushRes) {
+  const out = [];
+  (currentQueue || []).forEach(function (item) {
+    if (!item || !item.uid) return;
+    if (flushRes.doneUids[item.uid]) {
+      // Keep if a newer attempt=0 op was enqueued concurrently
+      if ((item.attempts || 0) === 0 && !flushRes.failedByUid[item.uid]) return;
+      return;
+    }
+    if (flushRes.failedByUid[item.uid]) {
+      out.push(flushRes.failedByUid[item.uid]);
+    } else {
+      out.push(item);
+    }
+  });
+  return out.slice(-100);
+}
+
 // ============================================================================
 // ИИ-РАЗБОР ТЕКСТА И ГОЛОСОВЫХ ЧЕРЕЗ GEMINI FLASH (CREATE / UPDATE / DELETE)
 // ============================================================================
@@ -532,29 +855,41 @@ function titlesLookSame(a, b) {
   const na = normalizeCompareTitle(a);
   const nb = normalizeCompareTitle(b);
   if (!na || !nb) return false;
-  if (na === nb) return true;
-  if (na.length >= 6 && nb.length >= 6 && (na.indexOf(nb) !== -1 || nb.indexOf(na) !== -1)) return true;
-  return false;
+  return na === nb;
+}
+
+/** Дубль = то же название и близкое время (или у новой записи время не указано). */
+function isSameSlot(existing, title, startTime) {
+  if (!titlesLookSame(existing.title, title)) return false;
+  const a = toMins(existing.startTime);
+  const b = toMins(startTime);
+  return a === null || b === null || Math.abs(a - b) <= 60;
 }
 
 function buildExistingItemsContext(state, todayIso) {
-  const lines = [];
+  const rows = [];
   (state.customEvents || []).forEach(function (e) {
     if (e.date >= todayIso) {
-      lines.push('[id=' + e.id + '] kind=event ' + e.date + ' ' + e.startTime + '-' + e.endTime + ' "' + e.title + '"');
+      rows.push([e.date + (e.startTime || ''), '[id=' + e.id + '] kind=event ' + e.date + ' ' + e.startTime + '-' + e.endTime + ' "' + e.title + '"']);
     }
   });
   (state.tasks || []).forEach(function (t) {
     if (!t.done && t.date >= todayIso) {
-      lines.push('[id=' + t.id + '] kind=task ' + t.date + ' ' + (t.startTime || '') + '-' + (t.endTime || '') + ' "' + t.title + '"');
+      rows.push([t.date + (t.startTime || ''), '[id=' + t.id + '] kind=task ' + t.date + ' ' + (t.startTime || '') + '-' + (t.endTime || '') + ' "' + t.title + '"']);
     }
   });
   (state.deadlines || []).forEach(function (d) {
-    if (!d.done) {
-      lines.push('[id=' + d.id + '] kind=deadline до ' + d.dueDate + ' "' + d.title + '"');
-    }
+    if (!d.done) rows.push([d.dueDate, '[id=' + d.id + '] kind=deadline до ' + d.dueDate + ' "' + d.title + '"']);
   });
-  return lines.slice(-25).join('\n');
+  rows.sort(function (a, b) {
+    return String(a[0]).localeCompare(String(b[0]));
+  });
+  return rows
+    .slice(0, 80)
+    .map(function (r) {
+      return r[1];
+    })
+    .join('\n');
 }
 
 const MAX_MEMORY_FACTS = 250;
@@ -574,21 +909,24 @@ function applyMemoryUpdates(state, upserts, deletes, nowIso) {
   state.memory = Array.isArray(state.memory) ? state.memory : [];
   const saved = [];
   const deleted = [];
+  const notFound = [];
 
   if (Array.isArray(deletes) && deletes.length) {
     deletes.forEach(function (q) {
       const nq = normalizeCompareTitle(q);
       if (!nq) return;
+      let matched = false;
       state.memory = state.memory.filter(function (m) {
         const nk = normalizeCompareTitle(m.key);
-        const nf = normalizeCompareTitle(m.fact);
-        if (nk === nq || nk.indexOf(nq) !== -1 || nq.indexOf(nk) !== -1 || nf.indexOf(nq) !== -1) {
+        if (nk && nk === nq) {
           deleted.push(m.key);
           recordServerDeletedId(state, m.id);
+          matched = true;
           return false;
         }
         return true;
       });
+      if (!matched) notFound.push(String(q).trim());
     });
   }
 
@@ -629,7 +967,7 @@ function applyMemoryUpdates(state, upserts, deletes, nowIso) {
   if (state.memory.length > MAX_MEMORY_FACTS) {
     state.memory = state.memory.slice(state.memory.length - MAX_MEMORY_FACTS);
   }
-  return { saved: saved, deleted: deleted };
+  return { saved: saved, deleted: deleted, notFound: notFound };
 }
 
 function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText, memoryContext) {
@@ -678,7 +1016,7 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
     '}\n' +
     'КРИТИЧЕСКИЕ ПРАВИЛА:\n' +
     '1. ДОЛГОСРОЧНАЯ ПАМЯТЬ: Если пользователь говорит "запомни..." ИЛИ по ходу речи упоминает новый устойчивый факт о своей жизни (кто девушка/друг/преподаватель/мастер, значение сленга вроде "рубежка = 8 недель", привычные длительности дел, любимые места) — добавь это в memoryUpserts! Если сообщение ТОЛЬКО про запоминание/забывание без новой задачи — оставь items:[]. НЕ сохраняй в память разовые однодневные мелочи.\n' +
-    '2. ЗАБЫВАНИЕ: Если пользователь просит "забудь про..." / "удали из памяти..." — добавь это в memoryDeletes.\n' +
+    '2. ЗАБЫВАНИЕ: Если пользователь просит "забудь про..." / "удали из памяти..." — передавай в memoryDeletes ТОЧНЫЙ ключ из списка ДОЛГОСРОЧНОЙ ПАМЯТИ в именительном падеже (например, "Арина", а не "Арину").\n' +
     '3. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: Если пользователь уточняет время/длительность/дату/название уже существующего события или задачи — ОБЯЗАТЕЛЬНО ставь op="update" и точный targetId! НИКОГДА не создавай дубль.\n' +
     '4. УДАЛЕНИЕ: Если пользователь говорит "удали", "отмени", "убери", "не пойду на..." — ставь op="delete" и targetId.\n' +
     '5. kind="event": записи, встречи, прогулки, стрижка, врач, гости, поездки с фиксированным временем (календарь, НЕ задача с галочкой).\n' +
@@ -780,23 +1118,16 @@ function buildCompactBusySummary(state, lessons, nowDate) {
  * - deadline -> в deadlines с подзадачами
  * - inbox -> в inbox (если явно идея на потом)
  */
-function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel, replyText) {
+function prepareIncomingClassification(stateSnap, cfg, text, audioBase64, audioMime, replyText) {
   const now = new Date();
   const todayIso = fmtISO(now);
-  const icsInfo = getCombinedIcsLessons(state, false);
+  const icsInfo = getCombinedIcsLessons(stateSnap, false);
   const lessons = icsInfo.lessons;
-  state.lessonsCache = lessons;
-  state.lessonsUpdatedAt = icsInfo.updatedAt;
-  state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
-  state.customEvents = Array.isArray(state.customEvents) ? state.customEvents : [];
-  state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
-  state.inbox = Array.isArray(state.inbox) ? state.inbox : [];
-
   const cache = CacheService.getScriptCache();
   const lastItemRaw = cache.get('last_hq_item_v1') || '';
-  const busySummary = buildCompactBusySummary(state, lessons, now);
-  const existingContext = buildExistingItemsContext(state, todayIso);
-  const memoryContext = buildMemoryContext(state);
+  const busySummary = buildCompactBusySummary(stateSnap, lessons, now);
+  const existingContext = buildExistingItemsContext(stateSnap, todayIso);
+  const memoryContext = buildMemoryContext(stateSnap);
   const aiRes = classifyWithGemini(
     cfg,
     text,
@@ -809,6 +1140,43 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     replyText || '',
     memoryContext
   );
+  return { aiRes: aiRes, icsInfo: icsInfo };
+}
+
+function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel, replyText, preClassified) {
+  const now = new Date();
+  const todayIso = fmtISO(now);
+  const icsInfo = (preClassified && preClassified.icsInfo) || getCombinedIcsLessons(state, false);
+  const lessons = icsInfo.lessons;
+  state.lessonsCache = lessons;
+  state.lessonsUpdatedAt = icsInfo.updatedAt;
+  state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
+  state.customEvents = Array.isArray(state.customEvents) ? state.customEvents : [];
+  state.deadlines = Array.isArray(state.deadlines) ? state.deadlines : [];
+  state.inbox = Array.isArray(state.inbox) ? state.inbox : [];
+
+  const cache = CacheService.getScriptCache();
+  let aiRes;
+  if (preClassified && Object.prototype.hasOwnProperty.call(preClassified, 'aiRes')) {
+    aiRes = preClassified.aiRes;
+  } else {
+    const lastItemRaw = cache.get('last_hq_item_v1') || '';
+    const busySummary = buildCompactBusySummary(state, lessons, now);
+    const existingContext = buildExistingItemsContext(state, todayIso);
+    const memoryContext = buildMemoryContext(state);
+    aiRes = classifyWithGemini(
+      cfg,
+      text,
+      audioBase64,
+      audioMime,
+      now,
+      busySummary,
+      existingContext,
+      lastItemRaw,
+      replyText || '',
+      memoryContext
+    );
+  }
 
   let transcript = text || '';
   let items = [];
@@ -857,6 +1225,22 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     const tag = ['Учёба', 'Быт', 'Зал', 'Личное'].indexOf(it.tag) !== -1 ? it.tag : detectTag(title);
     const dur = Math.max(30, Math.min(240, Number(it.durationMins) || 60));
 
+    // --- delete/update без найденной записи: ищем по названию, иначе ничего не меняем ---
+    if (op === 'delete' || op === 'update') {
+      const pool = state.customEvents.concat(state.tasks, state.deadlines);
+      const byId = pool.filter(function (x) { return x.id === targetId; });
+      if (!byId.length) {
+        const sameName = pool.filter(function (x) {
+          return !x.done && (x.date || x.dueDate) >= todayIso && titlesLookSame(x.title, title);
+        });
+        if (sameName.length !== 1) {
+          placed.push({ op: 'not_found', kind: kind, title: title, wanted: op, matches: sameName.length });
+          return;
+        }
+        targetId = sameName[0].id;
+      }
+    }
+
     // --- ОПЕРАЦИЯ DELETE: удаляем из state и iCloud ---
     if (op === 'delete' && targetId) {
       let removedTitle = title;
@@ -904,7 +1288,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       const checkDay = it.date || todayIso;
       for (let ci = 0; ci < state.customEvents.length; ci++) {
         const ce = state.customEvents[ci];
-        if (ce.date === checkDay && titlesLookSame(ce.title, title)) {
+        if (ce.date === checkDay && isSameSlot(ce, title, it.startTime)) {
           op = 'update';
           targetId = ce.id;
           break;
@@ -913,7 +1297,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       if (op === 'create') {
         for (let ti = 0; ti < state.tasks.length; ti++) {
           const tk = state.tasks[ti];
-          if (!tk.done && tk.date === checkDay && titlesLookSame(tk.title, title)) {
+          if (!tk.done && tk.date === checkDay && isSameSlot(tk, title, it.startTime)) {
             op = 'update';
             targetId = tk.id;
             break;
@@ -1101,6 +1485,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
               ct.endTime = tomSlot.endTime;
             }
           }
+          ct.updatedAt = now.toISOString();
           if (ct.icloudUid) {
             icloudPutEvent(cfg, {
               uid: ct.icloudUid,
@@ -1246,7 +1631,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
   // Сохраняем последний созданный/обновлённый элемент в кэш на 20 мин для голосовых правок вдогонку
   if (placed.length > 0) {
     const lastP = placed[placed.length - 1];
-    if (lastP.op !== 'delete' && lastP.id) {
+    if (lastP.op !== 'delete' && lastP.op !== 'not_found' && lastP.id) {
       const memLine =
         '[id=' + lastP.id + '] kind=' + lastP.kind + ' ' +
         (lastP.date || lastP.dueDate || '') + ' ' +
@@ -1258,6 +1643,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
 
   const logParts = placed.map(function (p) {
     const pref = p.op === 'update' ? 'Обновлено: ' : p.op === 'delete' ? 'Удалено: ' : '';
+    if (p.op === 'not_found') return 'Не найдено «' + p.title + '»';
     if (p.op === 'delete') return pref + '«' + p.title + '»';
     if (p.kind === 'event') return pref + 'Календарь ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
     if (p.kind === 'task') return pref + 'Слот ' + p.date + ' ' + p.startTime + '–' + p.endTime + ' «' + p.title + '»';
@@ -1281,6 +1667,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     placed: placed,
     memorySaved: memChanges.saved,
     memoryDeleted: memChanges.deleted,
+    memoryNotFound: memChanges.notFound || [],
   };
 }
 
@@ -1294,7 +1681,10 @@ function setupTelegramAndTriggers() {
   if (!cfg.telegramBotToken || !webUrl) {
     throw new Error('В hq-server-config.json должны быть заполнены telegramBotToken и webAppUrl.');
   }
-  const tgSecret = Utilities.base64EncodeWebSafe(cfg.telegramBotToken).slice(0, 20);
+  const tgSecret = String(cfg.telegramWebhookSecret || '');
+  if (tgSecret.length < 32 || !cfg.telegramChatId) {
+    throw new Error('Заполните telegramWebhookSecret (от 32 символов) и telegramChatId в hq-server-config.json.');
+  }
   const hookUrl = String(webUrl).trim() + '?tg=' + encodeURIComponent(tgSecret);
 
   tgApi(cfg.telegramBotToken, 'setWebhook', { url: hookUrl });
@@ -1321,7 +1711,7 @@ function setupTelegramAndTriggers() {
     .everyDays(1)
     .create();
 
-  // 2) Каждые 5 минут — пуш за ~15 минут до начала слота или события
+  // 2) Каждые 5 минут — пуш за 1 час до начала слота или события
   ScriptApp.newTrigger('checkUpcomingSlotsTrigger').timeBased().everyMinutes(5).create();
 
   // 3) 21:30 каждый вечер — напоминание отметить привычки кнопками в 1 тап
@@ -1595,7 +1985,7 @@ function findFreeSlotCloud(state, lessonsList, dayIso, durationMins) {
   const dur = durationMins || 60;
   const now = new Date();
   const todayIso = fmtISO(now);
-  let earliest = 9 * 60;
+  let earliest = 8 * 60 + 30;
   if (dayIso === todayIso) {
     const nowParts = fmtHHMM(now).split(':');
     const curM = Number(nowParts[0]) * 60 + Number(nowParts[1]) + 15;
@@ -1647,7 +2037,7 @@ function generateDefaultSubtasksForDeadline(title, size) {
 /**
  * Утренняя сводка дня (06:00) + доразбор, если что-то всё же лежало во Входящих (или по /plan).
  */
-function runCloudTriageInternal(sendTelegramReport) {
+function runCloudTriageInternal(sendTelegramReport, skipInbox) {
   const cfg = getServerConfig(false);
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -1660,12 +2050,17 @@ function runCloudTriageInternal(sendTelegramReport) {
     state.lessonsCache = lessons;
     state.lessonsUpdatedAt = icsInfo.updatedAt;
 
-    const pendingInbox = (state.inbox || []).slice();
+    const pendingInbox = skipInbox ? [] : (state.inbox || []).slice();
+    const startedAt = Date.now();
     let triagedCount = 0;
     if (pendingInbox.length > 0) {
-      state.inbox = [];
       pendingInbox.forEach(function (item) {
+        if (Date.now() - startedAt > 4 * 60 * 1000) return; // запас до лимита Apps Script в 6 минут
+        state.inbox = state.inbox.filter(function (x) {
+          return x.id !== item.id;
+        });
         recordServerDeletedId(state, item.id);
+        // processIncomingInstant сам пишет файл: на диске всегда лежат ещё не разобранные записи
         const r = processIncomingInstant(state, cfg, item.text, null, null, 'Авторазбор', '');
         triagedCount += (r.placed || []).length;
       });
@@ -1726,6 +2121,11 @@ function runCloudTriageInternal(sendTelegramReport) {
         msgLines.push('\n📌 *Ближайшая сдача:* `' + activeDls[0].dueDate + '` — ' + activeDls[0].title);
       }
 
+      const inboxCount = (state.inbox || []).length;
+      if (inboxCount > 0) {
+        msgLines.push('\n📥 *Во Входящих:* ' + inboxCount + ' _(команда /plan разберёт их)_');
+      }
+
       tgSend(cfg.telegramBotToken, cfg.telegramChatId, msgLines.join('\n'), null);
     }
 
@@ -1735,8 +2135,105 @@ function runCloudTriageInternal(sendTelegramReport) {
   }
 }
 
+function runDailyBackupAndArchive() {
+  try {
+    if (typeof DriveApp === 'undefined' || !STATE_FILE_ID || STATE_FILE_ID.indexOf('PASTE_') === 0) return;
+    const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+    if (!stateFile || typeof stateFile.getParents !== 'function') return;
+    const parents = stateFile.getParents();
+    if (!parents || !parents.hasNext()) return;
+    const folder = parents.next();
+    const state = readDriveState();
+    const todayIso = fmtISO(new Date());
+    const backupName = 'hq-state-backup-' + todayIso + '.json';
+    const existing = folder.getFilesByName(backupName);
+    const payload = JSON.stringify(state, null, 2);
+    if (existing.hasNext()) {
+      existing.next().setContent(payload);
+    } else {
+      folder.createFile(backupName, payload, MimeType.PLAIN_TEXT);
+    }
+
+    // Keep last 14 daily backups
+    const allBackups = [];
+    const it = folder.getFiles();
+    while (it.hasNext()) {
+      const f = it.next();
+      const nm = f.getName();
+      if (/^hq-state-backup-\d{4}-\d{2}-\d{2}\.json$/.test(nm)) {
+        allBackups.push({ name: nm, file: f });
+      }
+    }
+    allBackups.sort(function (a, b) {
+      return b.name.localeCompare(a.name);
+    });
+    allBackups.slice(14).forEach(function (b) {
+      try {
+        b.file.setTrashed(true);
+      } catch (_) {}
+    });
+
+    // Monthly 90-day archive of completed tasks & deadlines (8.6)
+    const now = new Date();
+    if (now.getDate() === 1 || (state.tasks || []).length > 250) {
+      const cutoffIso = fmtISO(addDaysDate(now, -90));
+      const lock = LockService.getScriptLock();
+      if (lock.tryLock(10000)) {
+        try {
+          const live = readDriveState();
+          const oldTasks = (live.tasks || []).filter(function (t) { return t.done && t.date < cutoffIso; });
+          const oldDeadlines = (live.deadlines || []).filter(function (d) { return d.done && d.dueDate < cutoffIso; });
+          if (oldTasks.length || oldDeadlines.length) {
+            const archName = 'hq-archive-' + now.getFullYear() + '.json';
+            let arch = { tasks: [], deadlines: [] };
+            const archFiles = folder.getFilesByName(archName);
+            if (archFiles.hasNext()) {
+              try {
+                arch = JSON.parse(archFiles.next().getBlob().getDataAsString('UTF-8'));
+              } catch (_) {}
+            }
+            arch.tasks = (arch.tasks || []).concat(oldTasks);
+            arch.deadlines = (arch.deadlines || []).concat(oldDeadlines);
+            const archPayload = JSON.stringify(arch, null, 2);
+            const archFiles2 = folder.getFilesByName(archName);
+            if (archFiles2.hasNext()) archFiles2.next().setContent(archPayload);
+            else folder.createFile(archName, archPayload, MimeType.PLAIN_TEXT);
+
+            live.tasks = (live.tasks || []).filter(function (t) { return !(t.done && t.date < cutoffIso); });
+            live.deadlines = (live.deadlines || []).filter(function (d) { return !(d.done && d.dueDate < cutoffIso); });
+            live.revision = (live.revision || 1) + 1;
+            live.updatedAt = now.toISOString();
+            writeDriveState(live);
+          }
+        } finally {
+          lock.releaseLock();
+        }
+      }
+    }
+  } catch (e) {
+    Logger.log('runDailyBackupAndArchive error: ' + e);
+  }
+}
+
+function pruneOldReminderKeys(todayIso) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const all = props.getProperties();
+    Object.keys(all).forEach(function (k) {
+      const m = k.match(/^rem60_(\d{4}-\d{2}-\d{2})_/);
+      if (m && m[1] < todayIso) {
+        props.deleteProperty(k);
+      }
+    });
+  } catch (e) {
+    Logger.log('pruneOldReminderKeys error: ' + e);
+  }
+}
+
 function morningCloudTriageTrigger() {
-  runCloudTriageInternal(true);
+  runCloudTriageInternal(true, true); // идеи из «Входящих» разбираются только по команде /plan
+  runDailyBackupAndArchive();
+  pruneOldReminderKeys(fmtISO(new Date()));
 }
 
 /**
@@ -1759,8 +2256,11 @@ function eveningCloudWrapTrigger() {
       return t.date === todayIso && t.done;
     }).length;
 
+    const nowMins = toMins(fmtHHMM(now));
     (state.tasks || []).forEach(function (t) {
-      if (t.date === todayIso && !t.done) {
+      const endM = toMins(t.endTime || t.startTime);
+      const stillAhead = t.date === todayIso && endM !== null && endM > nowMins;
+      if (t.date <= todayIso && !t.done && !stillAhead) {
         const dur =
           t.startTime && t.endTime
             ? Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0))
@@ -1853,6 +2353,13 @@ function tgSend(token, chatId, text, replyMarkup) {
     parse_mode: 'Markdown',
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
+  const res = tgApi(token, 'sendMessage', payload);
+  if (res && res.ok) return res;
+  // Непарные _ * ` [ в тексте пользователя ломают Markdown: повторяем обычным текстом
+  delete payload.parse_mode;
+  payload.text = String(text).replace(/[*_`]/g, function (ch, i, str) {
+    return /[A-Za-zА-Яа-яЁё0-9]/.test(str[i - 1] || '') && /[A-Za-zА-Яа-яЁё0-9]/.test(str[i + 1] || '') ? ch : '';
+  });
   return tgApi(token, 'sendMessage', payload);
 }
 
@@ -1909,6 +2416,17 @@ function buildItemQuickActionsKeyboard(placedItem) {
   return { inline_keyboard: [row] };
 }
 
+function notifyTelegramFailure(upd, cfg) {
+  try {
+    const m = upd.message || (upd.callback_query && upd.callback_query.message);
+    if (!m || !cfg.telegramChatId || String(m.chat.id) !== String(cfg.telegramChatId)) return;
+    const what = upd.message && upd.message.text ? '\n«' + String(upd.message.text).slice(0, 300) + '»' : '';
+    tgSend(cfg.telegramBotToken, cfg.telegramChatId, '⚠️ Не успел обработать, отправь ещё раз.' + what, null);
+  } catch (e) {
+    Logger.log('notifyTelegramFailure: ' + e);
+  }
+}
+
 function handleTelegramUpdate(upd, cfg) {
   const token = cfg.telegramBotToken;
   const allowedChat = cfg.telegramChatId ? String(cfg.telegramChatId) : '';
@@ -1935,6 +2453,7 @@ function handleTelegramUpdate(upd, cfg) {
         state.habitLogs[todayIso] = cur;
         state.habitLogsUpdatedAt = state.habitLogsUpdatedAt || {};
         state.habitLogsUpdatedAt[todayIso] = new Date().toISOString();
+        state.habitLogsUpdatedAt[todayIso + '|' + habitId] = new Date().toISOString();
         state.revision = (state.revision || 1) + 1;
         state.updatedAt = new Date().toISOString();
         writeDriveState(state);
@@ -2022,6 +2541,7 @@ function handleTelegramUpdate(upd, cfg) {
             (state.customEvents || []).forEach(function (e) {
               if (e.id === itemId) {
                 e.date = tomorrowIso;
+                e.updatedAt = new Date().toISOString();
                 if (e.icloudUid) {
                   icloudPutEvent(cfg, {
                     uid: e.icloudUid,
@@ -2042,6 +2562,7 @@ function handleTelegramUpdate(upd, cfg) {
                 const dur = Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0));
                 const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
                 t.date = tomorrowIso;
+                t.updatedAt = new Date().toISOString();
                 if (slot) {
                   t.startTime = slot.startTime;
                   t.endTime = slot.endTime;
@@ -2252,12 +2773,20 @@ function handleTelegramUpdate(upd, cfg) {
     return;
   }
 
+  const replyContext =
+    msg.reply_to_message && msg.reply_to_message.text ? String(msg.reply_to_message.text).slice(0, 250) : '';
+  let preClassifiedTg = null;
+  try {
+    const snapTg = readDriveState();
+    preClassifiedTg = prepareIncomingClassification(snapTg, cfg, inputText, audioB64, audioMime, replyContext);
+  } catch (_) {
+    preClassifiedTg = null;
+  }
+
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
     const state = readDriveState();
-    const replyContext =
-      msg.reply_to_message && msg.reply_to_message.text ? String(msg.reply_to_message.text).slice(0, 250) : '';
     const res = processIncomingInstant(
       state,
       cfg,
@@ -2265,12 +2794,14 @@ function handleTelegramUpdate(upd, cfg) {
       audioB64,
       audioMime,
       audioB64 ? 'Telegram-голос' : 'Telegram',
-      replyContext
+      replyContext,
+      preClassifiedTg
     );
 
     const hasMemChanges =
       (res.memorySaved && res.memorySaved.length > 0) ||
-      (res.memoryDeleted && res.memoryDeleted.length > 0);
+      (res.memoryDeleted && res.memoryDeleted.length > 0) ||
+      (res.memoryNotFound && res.memoryNotFound.length > 0);
 
     if ((!res.placed || !res.placed.length) && !hasMemChanges) {
       tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
@@ -2284,7 +2815,13 @@ function handleTelegramUpdate(upd, cfg) {
 
     (res.placed || []).forEach(function (p) {
       const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
-      if (p.op === 'delete') {
+      if (p.op === 'not_found') {
+        replyLines.push(
+          p.matches > 1
+            ? '🤔 Нашёл несколько записей «' + p.title + '». Уточни дату или время.'
+            : '🤔 Не нашёл «' + p.title + '», ничего не менял. Уточни название или дату.'
+        );
+      } else if (p.op === 'delete') {
         replyLines.push('🗑 *Удалено*' + icBadge + ':\n' + p.title);
       } else if (p.op === 'update' && p.kind === 'event') {
         replyLines.push(
@@ -2333,9 +2870,12 @@ function handleTelegramUpdate(upd, cfg) {
     if (res.memoryDeleted && res.memoryDeleted.length) {
       replyLines.push('🧹 *Удалил из памяти:* ' + res.memoryDeleted.join(', '));
     }
+    if (res.memoryNotFound && res.memoryNotFound.length) {
+      replyLines.push('🤔 *Не нашёл в памяти:* ' + res.memoryNotFound.join(', '));
+    }
 
     const kb =
-      res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete'
+      res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete' && res.placed[0].op !== 'not_found'
         ? buildItemQuickActionsKeyboard(res.placed[0])
         : null;
     tgSend(token, chatId, replyLines.join('\n\n'), kb);
@@ -2426,10 +2966,9 @@ function checkUpcomingSlotsTrigger() {
     if (diff >= 35 && diff <= 68) {
       const sentKey = 'rem60_' + item.date + '_' + item.id + '_' + item.startTime;
       if (!props.getProperty(sentKey)) {
-        props.setProperty(sentKey, '1');
         const leadLabel = diff >= 53 && diff <= 67 ? 'Через ~1 час' : 'Через ' + diff + ' мин';
         const locPart = item.location ? '\n📍 ' + item.location : '';
-        tgSend(
+        const sentRes = tgSend(
           cfg.telegramBotToken,
           cfg.telegramChatId,
           '⏰ *' +
@@ -2445,9 +2984,27 @@ function checkUpcomingSlotsTrigger() {
             '_',
           null
         );
+        if (sentRes && sentRes.ok) props.setProperty(sentKey, '1');
       }
     }
   });
+
+  // Дожимаем отложенные операции iCloud CalDAV, если раньше был сетевой сбой
+  if (Array.isArray(state.icloudPending) && state.icloudPending.length > 0) {
+    const flushRes = flushIcloudPendingQueue(cfg, state.icloudPending);
+    if (flushRes.changed) {
+      const lock = LockService.getScriptLock();
+      if (lock.tryLock(5000)) {
+        try {
+          const latest = readDriveState();
+          latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
+          writeDriveState(latest);
+        } finally {
+          lock.releaseLock();
+        }
+      }
+    }
+  }
 }
 
 function eveningHabitsReminderTrigger() {
@@ -2476,15 +3033,29 @@ function eveningHabitsReminderTrigger() {
 // ============================================================================
 
 function getCombinedIcsLessons(state, forceRefresh) {
-  const l1 = getLessonsFromIcs(state.icsUrl, forceRefresh, 'icloud').lessons;
-  const l2 = state.extraIcsUrl
-    ? getLessonsFromIcs(state.extraIcsUrl, forceRefresh, 'gcal').lessons
-    : [];
-  const all = l1.concat(l2);
+  const saved = Array.isArray(state.lessonsCache) ? state.lessonsCache : [];
+  let failed = false;
+  function load(url, tag) {
+    if (!url) return [];
+    try {
+      return getLessonsFromIcs(url, forceRefresh, tag).lessons;
+    } catch (err) {
+      failed = true;
+      Logger.log('ICS ' + tag + ' недоступен, беру сохранённые пары: ' + err);
+      return saved.filter(function (l) {
+        return (l.source || 'icloud') === tag;
+      });
+    }
+  }
+  const all = load(state.icsUrl, 'icloud').concat(load(state.extraIcsUrl, 'gcal'));
   all.sort(function (a, b) {
     return a.date === b.date ? a.startTime.localeCompare(b.startTime) : a.date.localeCompare(b.date);
   });
-  return { lessons: all, updatedAt: new Date().toISOString() };
+  return {
+    lessons: all,
+    updatedAt: failed ? state.lessonsUpdatedAt || '' : new Date().toISOString(),
+    stale: failed,
+  };
 }
 
 function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
@@ -2501,8 +3072,18 @@ function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
     if (cached) return JSON.parse(cached);
   }
 
-  const resp = UrlFetchApp.fetch(cleanUrl, { muteHttpExceptions: true, followRedirects: true });
+  // Пока источник лежит, не ждём его в каждом запросе: повтор не чаще раза в 2 минуты
+  const downKey = cacheKey + '_down';
+  if (!forceRefresh && cache.get(downKey)) throw new Error('.ics временно недоступен');
+  let resp;
+  try {
+    resp = UrlFetchApp.fetch(cleanUrl, { muteHttpExceptions: true, followRedirects: true });
+  } catch (err) {
+    cache.put(downKey, '1', 120);
+    throw err;
+  }
   if (resp.getResponseCode() >= 400) {
+    cache.put(downKey, '1', 120);
     throw new Error('Не удалось загрузить .ics: HTTP ' + resp.getResponseCode());
   }
   const icsText = resp.getContentText('UTF-8');
@@ -2511,7 +3092,11 @@ function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
     return item;
   });
   const payload = { lessons: lessons, updatedAt: new Date().toISOString() };
-  cache.put(cacheKey, JSON.stringify(payload), ICS_CACHE_SECONDS);
+  try {
+    cache.put(cacheKey, JSON.stringify(payload), ICS_CACHE_SECONDS);
+  } catch (err) {
+    Logger.log('ICS cache: ' + err); // лимит CacheService 100 КБ на значение
+  }
   return payload;
 }
 
@@ -2550,11 +3135,11 @@ function parseIcs16Days(icsText) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line === 'BEGIN:VEVENT') {
-      cur = { uid: '', summary: 'Пара', location: '', dtstart: '', dtend: '', rrule: '', exdates: [] };
+      cur = { uid: '', summary: 'Пара', location: '', dtstart: '', dtend: '', rrule: '', exdates: [], recurrenceId: '', cancelled: false };
       continue;
     }
     if (line === 'END:VEVENT') {
-      if (cur && cur.dtstart) events.push(cur);
+      if (cur && cur.dtstart && !(cur.uid && /@dayhq\.app$/i.test(cur.uid))) events.push(cur);
       cur = null;
       continue;
     }
@@ -2572,6 +3157,11 @@ function parseIcs16Days(icsText) {
     else if (prop === 'DTSTART') cur.dtstart = val.trim();
     else if (prop === 'DTEND') cur.dtend = val.trim();
     else if (prop === 'RRULE') cur.rrule = val.trim();
+    else if (prop === 'STATUS') cur.cancelled = val.trim().toUpperCase() === 'CANCELLED';
+    else if (prop === 'RECURRENCE-ID') {
+      const rdt = parseIcsDt(val);
+      if (rdt) cur.recurrenceId = fmtISO(rdt);
+    }
     else if (prop === 'EXDATE') {
       val.split(',').forEach(function (p) {
         const dt = parseIcsDt(p);
@@ -2579,6 +3169,12 @@ function parseIcs16Days(icsText) {
       });
     }
   }
+
+  // Перенесённые и отменённые занятия серии: UID + исходная дата
+  const overridden = {};
+  events.forEach(function (ev) {
+    if (ev.recurrenceId && ev.uid) overridden[ev.uid + '::' + ev.recurrenceId] = true;
+  });
 
   const now = new Date();
   const winStartIso = fmtISO(now);
@@ -2588,7 +3184,7 @@ function parseIcs16Days(icsText) {
   const out = [];
 
   events.forEach(function (ev) {
-    if (ev.dtstart.indexOf('T') === -1) return;
+    if (ev.cancelled || ev.dtstart.indexOf('T') === -1) return;
     const sDt = parseIcsDt(ev.dtstart);
     if (!sDt) return;
     const eDt = ev.dtend ? parseIcsDt(ev.dtend) : new Date(sDt.getTime() + 90 * 60000);
@@ -2631,10 +3227,14 @@ function parseIcs16Days(icsText) {
     const originMon = new Date(originDay);
     originMon.setDate(originMon.getDate() - ((originDay.getDay() + 6) % 7));
 
-    for (let d = 0; d <= 16; d++) {
-      const cursor = new Date(now.getFullYear(), now.getMonth(), now.getDate() + d);
+    const maxCount = parts.COUNT ? Number(parts.COUNT) : Infinity;
+    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    // С COUNT считаем повторы от начала серии, без COUNT достаточно окна в 16 дней
+    const cursor = new Date(maxCount === Infinity && today0 > originDay ? today0 : originDay);
+    let count = 0;
+    for (; fmtISO(cursor) <= winEndIso; cursor.setDate(cursor.getDate() + 1)) {
       const curIso = fmtISO(cursor);
-      if (cursor < originDay || curIso > untilIso) continue;
+      if (curIso > untilIso) break;
       let hit = false;
       if (freq === 'DAILY') {
         const diffD = Math.round((cursor.getTime() - originDay.getTime()) / 86400000);
@@ -2645,7 +3245,9 @@ function parseIcs16Days(icsText) {
         const diffW = Math.round((curMon.getTime() - originMon.getTime()) / (7 * 86400000));
         hit = diffW >= 0 && diffW % interval === 0;
       }
-      if (hit && ev.exdates.indexOf(curIso) === -1) {
+      if (!hit) continue;
+      if (++count > maxCount) break;
+      if (curIso >= winStartIso && ev.exdates.indexOf(curIso) === -1 && !overridden[ev.uid + '::' + curIso]) {
         out.push({
           id: (ev.uid || ev.summary) + '-' + curIso + '-' + sHHMM,
           title: ev.summary,

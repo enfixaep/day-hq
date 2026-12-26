@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, CheckCircle2, Eye, EyeOff, Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Bell, CheckCircle2, Eye, EyeOff, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react';
 import {
   CloudHealthReport,
   CloudSettings,
@@ -7,7 +7,7 @@ import {
   HabitFrequency,
   ThemeMode,
 } from '../types';
-import { fetchCloudHealth } from '../lib/storage';
+import { fetchCloudHealth, isLocalDirty } from '../lib/storage';
 import { BottomSheet } from './BottomSheet';
 
 interface SettingsSheetProps {
@@ -60,17 +60,35 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [extraIcsInput, setExtraIcsInput] = useState(extraIcsUrl);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [health, setHealth] = useState<CloudHealthReport | null>(null);
+  const [healthStatus, setHealthStatus] = useState<'idle' | 'checking' | 'ok' | 'warning'>('idle');
+  const [healthError, setHealthError] = useState<string | null>(null);
   const [testingPush, setTestingPush] = useState(false);
 
   useEffect(() => {
     if (!open || tab !== 'cloud' || !settings.endpointUrl || !settings.secretKey) return;
     let active = true;
+    setHealthStatus('checking');
+    setHealthError(null);
     void fetchCloudHealth(settings)
       .then((rep) => {
-        if (active && rep.ok) setHealth(rep);
+        if (!active) return;
+        if (rep.ok) {
+          setHealth(rep);
+          const triggersCount = rep.triggers?.length ?? 0;
+          const allIntegrationsOk =
+            rep.integrations ? rep.integrations.telegram && rep.integrations.gemini : true;
+          setHealthStatus(triggersCount >= 4 && allIntegrationsOk ? 'ok' : 'warning');
+        } else {
+          setHealth(null);
+          setHealthStatus('warning');
+          setHealthError('Сервер не вернул подтверждение');
+        }
       })
       .catch(() => {
-        // ignore offline
+        if (!active) return;
+        setHealth(null);
+        setHealthStatus('warning');
+        setHealthError('Нет связи с облачным сервером');
       });
     return () => {
       active = false;
@@ -123,17 +141,26 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
   const handleSaveCloud = (e: React.FormEvent) => {
     e.preventDefault();
+    const nextEp = endpointInput.trim();
+    const nextKey = keyInput.trim();
+    const authChanged = nextEp !== settings.endpointUrl || nextKey !== settings.secretKey;
+    if (authChanged && isLocalDirty()) {
+      const ok = window.confirm(
+        'Есть неотправленные локальные изменения. При смене ключа или адреса они будут заменены данными из облака. Продолжить?'
+      );
+      if (!ok) return;
+    }
     const urlsChanged =
       icsInput.trim() !== (icsUrl || '').trim() ||
       extraIcsInput.trim() !== (extraIcsUrl || '').trim();
-    const isNewAuth = !settings.secretKey && Boolean(keyInput.trim());
+    const isNewAuth = !settings.secretKey && Boolean(nextKey);
 
     if (urlsChanged && !isNewAuth) {
       onSaveCalendarUrls(icsInput, extraIcsInput);
     }
     onUpdateCloudSettings({
-      endpointUrl: endpointInput.trim(),
-      secretKey: keyInput.trim(),
+      endpointUrl: nextEp,
+      secretKey: nextKey,
     });
     setSavedNotice('Настройки сохранены и запущена синхронизация');
     setTimeout(() => setSavedNotice(null), 3000);
@@ -431,32 +458,56 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               </p>
             </div>
 
-            <div className="pt-1">
-              <label className="w-full h-10 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)] text-[12.5px] text-[var(--text-secondary)] flex items-center justify-center gap-2 cursor-pointer active:bg-[var(--bg-subtle)]">
-                <Upload className="w-3.5 h-3.5" />
-                <span>Или загрузить файл `.ics` вручную для проверки</span>
-                <input
-                  type="file"
-                  accept=".ics,text/calendar"
-                  onChange={handleLocalIcsUpload}
-                  className="hidden"
-                />
-              </label>
-            </div>
+            {!(settings.endpointUrl && settings.secretKey) && (
+              <div className="pt-1">
+                <label className="w-full h-10 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)] text-[12.5px] text-[var(--text-secondary)] flex items-center justify-center gap-2 cursor-pointer active:bg-[var(--bg-subtle)]">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Или загрузить файл `.ics` вручную (локальный режим)</span>
+                  <input
+                    type="file"
+                    accept=".ics,text/calendar"
+                    onChange={handleLocalIcsUpload}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            )}
 
             {settings.secretKey && (
               <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
-                    <CheckCircle2 className="w-4 h-4 text-[var(--ok)]" />
-                    <span>Автоматика 24/7 в облаке</span>
+                    {healthStatus === 'checking' ? (
+                      <Loader2 className="w-4 h-4 text-[var(--accent)] animate-spin" />
+                    ) : healthStatus === 'ok' ? (
+                      <CheckCircle2 className="w-4 h-4 text-[var(--ok)]" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-[var(--terra)]" />
+                    )}
+                    <span>
+                      {healthStatus === 'checking'
+                        ? 'Проверяю облако...'
+                        : healthStatus === 'ok'
+                        ? 'Автоматика 24/7 в облаке'
+                        : 'Проверьте настройки облака'}
+                    </span>
                   </div>
                   {health?.version && (
                     <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
-                      ядро v{health.version} · триггеров: {health.triggers?.length ?? 4}/4
+                      v{health.version} · триггеров: {health.triggers?.length ?? 0}/4
                     </span>
                   )}
                 </div>
+                {healthError && (
+                  <div className="text-[11.5px] text-[var(--terra)]">{healthError}</div>
+                )}
+                {health?.integrations && (
+                  <div className="text-[11px] text-[var(--text-tertiary)] flex flex-wrap gap-x-2.5 gap-y-0.5">
+                    <span>Telegram: {health.integrations.telegram ? 'OK' : 'выкл'}</span>
+                    <span>Gemini: {health.integrations.gemini ? 'OK' : 'выкл'}</span>
+                    <span>iCloud: {health.integrations.icloud ? 'OK' : 'выкл'}</span>
+                  </div>
+                )}
                 <div className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
                   • Напоминания в Telegram и iCloud: <strong>за 1 час</strong> до начала
                   <br />• Утренний план: <strong>06:00</strong> · Привычки: <strong>21:30</strong> · Перенос гибких задач: <strong>22:00</strong>

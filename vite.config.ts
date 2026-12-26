@@ -5,6 +5,10 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
   base: './',
+  // @ts-expect-error vitest config
+  test: {
+    include: ['src/**/*.test.ts', 'backend/**/*.test.ts'],
+  },
   plugins: [
     react(),
     tailwindcss(),

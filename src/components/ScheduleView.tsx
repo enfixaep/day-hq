@@ -88,6 +88,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [evLoc, setEvLoc] = useState('');
   const [evStart, setEvStart] = useState('14:00');
   const [evEnd, setEvEnd] = useState('15:30');
+  const [evTimeError, setEvTimeError] = useState<string | null>(null);
 
   // Add task into free window sheet
   const [slotSheetOpen, setSlotSheetOpen] = useState(false);
@@ -95,6 +96,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [slotTag, setSlotTag] = useState<TaskTag>('Учёба');
   const [slotStart, setSlotStart] = useState('14:00');
   const [slotEnd, setSlotEnd] = useState('15:00');
+  const [slotTimeError, setSlotTimeError] = useState<string | null>(null);
 
   const days14 = useMemo(() => getNextNDays(today, 14), [today]);
   const { weekday, dayMonth } = formatRussianHeaderDate(selectedDate);
@@ -176,6 +178,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const handleCreateEvent = (e: React.FormEvent) => {
     e.preventDefault();
     if (!evTitle.trim()) return;
+    const s = timeToMinutes(evStart);
+    const en = timeToMinutes(evEnd);
+    if (s === null || en === null || en <= s) {
+      setEvTimeError('Время окончания должно быть позже начала');
+      return;
+    }
+    setEvTimeError(null);
     onAddCustomEvent({
       title: evTitle,
       location: evLoc,
@@ -191,6 +200,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const handleCreateSlotTask = (e: React.FormEvent) => {
     e.preventDefault();
     if (!slotTitle.trim()) return;
+    const s = timeToMinutes(slotStart);
+    const en = timeToMinutes(slotEnd);
+    if (s === null || en === null || en <= s) {
+      setSlotTimeError('Время окончания должно быть позже начала');
+      return;
+    }
+    setSlotTimeError(null);
     onAddTaskAtSlot({
       title: slotTitle,
       tag: slotTag,
@@ -518,6 +534,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             />
           </div>
 
+          {evTimeError && (
+            <p className="text-[12px] text-[var(--terra)] font-medium">{evTimeError}</p>
+          )}
+
           <p className="text-[11.5px] text-[var(--text-tertiary)]">
             Если на эти часы уже стоял гибкий слот задачи, он автоматически сдвинется в ближайшее свободное окно.
           </p>
@@ -596,6 +616,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               </button>
             ))}
           </div>
+
+          {slotTimeError && (
+            <p className="text-[12px] text-[var(--terra)] font-medium">{slotTimeError}</p>
+          )}
 
           <button
             type="submit"

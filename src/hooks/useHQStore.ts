@@ -6,6 +6,7 @@ import {
   HabitConfig,
   HabitFrequency,
   HQState,
+  InboxItem,
   LessonBlock,
   MemoryCategory,
   MemoryFact,
@@ -16,7 +17,7 @@ import {
 } from '../types';
 import {
   addDaysISO,
-  findSmartSlotForDay,
+  findNextSlot,
   getUnifiedCalendarEvents,
   minutesToTime,
   timeToMinutes,
@@ -25,21 +26,18 @@ import {
 import { parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
 import {
-  deleteEventFromICloud,
   isLocalDirty,
   loadCloudSettings,
   loadLocalStateSync,
   normalizeState,
   pullCloudState,
   pushCloudState,
-  recordDismissedInboxId,
   recoverFromIndexedDB,
   saveCloudSettings,
   saveLocalState,
   sendTestTelegramReminder,
   setLocalDirty,
   smartAddCloudItem,
-  syncEventToICloud,
 } from '../lib/storage';
 
 function uid(prefix: string): string {
@@ -70,10 +68,19 @@ export function useHQStore() {
   const toastTimerRef = useRef<number | null>(null);
   const restoredIdsRef = useRef<string[]>([]);
   const mutationSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const schedulePushRef = useRef<(s: HQState) => void>(() => {});
 
-  const undoSnapshotRef = useRef<{
-    state: HQState;
-    restoredId?: string;
+  type UndoRestoreTarget =
+    | { list: 'tasks'; item: ScheduledTask }
+    | { list: 'customEvents'; item: LessonBlock }
+    | { list: 'deadlines'; item: DeadlineItem }
+    | { list: 'inbox'; item: InboxItem }
+    | { list: 'memory'; item: MemoryFact };
+
+  type UndoAction = {
+    restore: UndoRestoreTarget;
+    removeInboxId?: string;
     restoreICloud?: {
       icloudUid: string;
       title: string;
@@ -83,40 +90,24 @@ export function useHQStore() {
       location?: string;
       description?: string;
     };
-  } | null>(null);
+  };
 
-  const showToast = useCallback(
-    (
-      message: string,
-      undoPayload?: {
-        state: HQState;
-        restoredId?: string;
-        restoreICloud?: {
-          icloudUid: string;
-          title: string;
-          date: string;
-          startTime: string;
-          endTime: string;
-          location?: string;
-          description?: string;
-        };
-      }
-    ) => {
-      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      undoSnapshotRef.current = undoPayload ?? null;
-      setToast({ message, canUndo: Boolean(undoPayload) });
-      toastTimerRef.current = window.setTimeout(() => {
-        setToast(null);
-        undoSnapshotRef.current = null;
-      }, 5500);
-    },
-    []
-  );
+  const undoActionRef = useRef<UndoAction | null>(null);
+
+  const showToast = useCallback((message: string, undoPayload?: UndoAction) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    undoActionRef.current = undoPayload ?? null;
+    setToast({ message, canUndo: Boolean(undoPayload) });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      undoActionRef.current = null;
+    }, 5500);
+  }, []);
 
   const dismissToast = useCallback(() => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     setToast(null);
-    undoSnapshotRef.current = null;
+    undoActionRef.current = null;
   }, []);
 
   const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
@@ -147,7 +138,7 @@ export function useHQStore() {
     return () => mq.removeEventListener('change', applyTheme);
   }, [settings.theme]);
 
-  const flushPush = useCallback(async (nextState: HQState, cfg: CloudSettings) => {
+  const flushPush = useCallback(async (_ignoredState: HQState, cfg: CloudSettings) => {
     if (!cfg.endpointUrl || !cfg.secretKey) {
       setSyncStatus('local');
       return;
@@ -156,13 +147,16 @@ export function useHQStore() {
       setSyncStatus('offline');
       return;
     }
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     const seqAtStart = mutationSeqRef.current;
+    const latestState = stateRef.current;
     const restoredBatch = restoredIdsRef.current.slice();
     restoredIdsRef.current = [];
     setSyncStatus('syncing');
     setSyncError(null);
     try {
-      const resp = await pushCloudState(cfg, nextState, restoredBatch);
+      const resp = await pushCloudState(cfg, latestState, restoredBatch);
       if (!resp.ok) {
         throw new Error(resp.error || 'Ошибка синхронизации');
       }
@@ -195,6 +189,11 @@ export function useHQStore() {
       }
       setSyncStatus(navigator.onLine ? 'error' : 'offline');
       setSyncError(err instanceof Error ? err.message : 'Сбой сети');
+    } finally {
+      inFlightRef.current = false;
+      if (mutationSeqRef.current !== seqAtStart) {
+        schedulePushRef.current(stateRef.current);
+      }
     }
   }, []);
 
@@ -215,6 +214,7 @@ export function useHQStore() {
     },
     [flushPush]
   );
+  schedulePushRef.current = schedulePush;
 
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
@@ -305,7 +305,6 @@ export function useHQStore() {
       if (
         document.visibilityState === 'visible' &&
         navigator.onLine &&
-        !isLocalDirty() &&
         settingsRef.current.endpointUrl &&
         settingsRef.current.secretKey
       ) {
@@ -343,30 +342,60 @@ export function useHQStore() {
 
       const cfg = settingsRef.current;
       if (cfg.endpointUrl && cfg.secretKey && navigator.onLine) {
+        const reqId = uid('req');
         setSyncStatus('syncing');
         setSyncError(null);
-        void smartAddCloudItem(cfg, trimmed, false)
-          .then((resp) => {
+        void (async () => {
+          try {
+            if (isLocalDirty() && stateRef.current.revision > 2) {
+              await flushPush(stateRef.current, cfg);
+            }
+            const seqBefore = mutationSeqRef.current;
+            let resp;
+            try {
+              resp = await smartAddCloudItem(cfg, trimmed, false, reqId);
+            } catch {
+              resp = await smartAddCloudItem(cfg, trimmed, false, reqId);
+            }
             if (!resp.ok || !resp.state) {
               throw new Error(resp.error || 'Не удалось разобрать');
             }
-            const remote = normalizeState(resp.state);
-            setState(remote);
-            saveLocalState(remote);
-            setLocalDirty(false);
-            setSyncStatus('synced');
-            setLastSyncedAt(new Date().toISOString());
-            showToast('Разобрано через Gemini и синхронизировано с iCloud');
-          })
-          .catch(() => {
+            if (mutationSeqRef.current !== seqBefore || isLocalDirty()) {
+              schedulePushRef.current(stateRef.current);
+            } else {
+              const remote = normalizeState(resp.state);
+              setState(remote);
+              saveLocalState(remote);
+              setLocalDirty(false);
+              setSyncStatus('synced');
+              setLastSyncedAt(new Date().toISOString());
+            }
+            const notFound = (resp.results || []).some((r) => r.op === 'not_found');
+            showToast(
+              notFound
+                ? 'Не нашёл запись, ничего не изменено'
+                : 'Разобрано через Gemini и синхронизировано с iCloud'
+            );
+          } catch {
+            let placed = false;
             mutate((prev) => {
               const parsed = parseNaturalRussianTask(trimmed, now, tag);
               const targetDate = parsed.date || today;
               const allCal = getUnifiedCalendarEvents(prev);
               const slot =
                 parsed.startTime && parsed.endTime
-                  ? { startTime: parsed.startTime, endTime: parsed.endTime }
-                  : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
+                  ? { date: targetDate, startTime: parsed.startTime, endTime: parsed.endTime }
+                  : findNextSlot(targetDate, allCal, prev.tasks, 60);
+              if (!slot) {
+                return {
+                  ...prev,
+                  inbox: [
+                    { id: uid('inb'), text: trimmed, tag: parsed.tag, createdAt: now, updatedAt: now, source: 'pwa' },
+                    ...prev.inbox,
+                  ],
+                };
+              }
+              placed = true;
               return {
                 ...prev,
                 tasks: [
@@ -375,7 +404,7 @@ export function useHQStore() {
                     id: uid('tsk'),
                     title: parsed.title,
                     tag: parsed.tag,
-                    date: targetDate,
+                    date: slot.date,
                     startTime: slot.startTime,
                     endTime: slot.endTime,
                     done: false,
@@ -386,23 +415,38 @@ export function useHQStore() {
                 ],
               };
             });
-          });
+            if (!placed) {
+              showToast('Свободных слотов на 7 дней нет — сохранено во Входящие');
+            }
+          }
+        })();
         return;
       }
 
+      let placedLocal = false;
       mutate((prev) => {
         const parsed = parseNaturalRussianTask(trimmed, now, tag);
         const targetDate = parsed.date || today;
         const allCal = getUnifiedCalendarEvents(prev);
         const slot =
           parsed.startTime && parsed.endTime
-            ? { startTime: parsed.startTime, endTime: parsed.endTime }
-            : findSmartSlotForDay(targetDate, allCal, prev.tasks, 60);
+            ? { date: targetDate, startTime: parsed.startTime, endTime: parsed.endTime }
+            : findNextSlot(targetDate, allCal, prev.tasks, 60);
+        if (!slot) {
+          return {
+            ...prev,
+            inbox: [
+              { id: uid('inb'), text: trimmed, tag: parsed.tag, createdAt: now, updatedAt: now, source: 'pwa' },
+              ...prev.inbox,
+            ],
+          };
+        }
+        placedLocal = true;
         const newTask: ScheduledTask = {
           id: uid('tsk'),
           title: parsed.title,
           tag: parsed.tag,
-          date: targetDate,
+          date: slot.date,
           startTime: slot.startTime,
           endTime: slot.endTime,
           done: false,
@@ -415,6 +459,9 @@ export function useHQStore() {
           tasks: [...prev.tasks, newTask],
         };
       });
+      if (!placedLocal) {
+        showToast('Свободных слотов на 7 дней нет — сохранено во Входящие');
+      }
     },
     [mutate, showToast]
   );
@@ -450,14 +497,6 @@ export function useHQStore() {
           },
         ],
       }));
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: taskId,
-        title: `▫️ ${trimmed}`,
-        date: payload.date,
-        startTime: payload.startTime,
-        endTime: payload.endTime,
-        description: `Слот задачи (${payload.tag}) · Штаб дня`,
-      });
     },
     [mutate]
   );
@@ -510,16 +549,28 @@ export function useHQStore() {
           keptTasks.push(t);
         }
 
+        const overflowInbox: InboxItem[] = [];
         for (const ct of colliding) {
           const ts = timeToMinutes(ct.startTime) ?? 960;
           const te = timeToMinutes(ct.endTime) ?? ts + 60;
           const dur = Math.max(30, te - ts);
-          const slot = findSmartSlotForDay(payload.date, allCal, keptTasks, dur);
-          const sMins = timeToMinutes(slot.startTime) ?? 1200;
+          const slot = findNextSlot(payload.date, allCal, keptTasks, dur);
+          if (!slot) {
+            overflowInbox.push({
+              id: uid('inb'),
+              text: ct.title,
+              tag: ct.tag,
+              createdAt: now,
+              updatedAt: now,
+              source: 'pwa',
+            });
+            continue;
+          }
           const updatedCt: ScheduledTask = {
             ...ct,
+            date: slot.date,
             startTime: slot.startTime,
-            endTime: minutesToTime(sMins + dur),
+            endTime: slot.endTime,
             updatedAt: now,
           };
           keptTasks.push(updatedCt);
@@ -530,29 +581,8 @@ export function useHQStore() {
           ...prev,
           customEvents: nextCustom,
           tasks: keptTasks,
+          inbox: overflowInbox.length ? [...overflowInbox, ...prev.inbox] : prev.inbox,
         };
-      });
-
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: evId,
-        title: trimmed,
-        date: payload.date,
-        startTime: payload.startTime,
-        endTime: payload.endTime,
-        location: payload.location?.trim() || '',
-        description: 'Событие · Штаб дня',
-      });
-      shiftedToSync.forEach((st) => {
-        if (st.startTime && st.endTime) {
-          void syncEventToICloud(settingsRef.current, {
-            icloudUid: st.icloudUid || st.id,
-            title: `▫️ ${st.title}`,
-            date: st.date,
-            startTime: st.startTime,
-            endTime: st.endTime,
-            description: `Слот задачи (${st.tag}) · Штаб дня`,
-          });
-        }
       });
     },
     [mutate]
@@ -579,15 +609,6 @@ export function useHQStore() {
         ...prev,
         customEvents: (prev.customEvents || []).map((e) => (e.id === eventId ? merged : e)),
       }));
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: merged.icloudUid || merged.id,
-        title: merged.title,
-        date: merged.date,
-        startTime: merged.startTime,
-        endTime: merged.endTime,
-        location: merged.location || '',
-        description: 'Событие · Штаб дня',
-      });
       showToast('Событие обновлено и синхронизировано с iCloud');
     },
     [mutate, showToast]
@@ -604,10 +625,8 @@ export function useHQStore() {
         customEvents: (prev.customEvents || []).filter((e) => e.id !== eventId),
         deletedIds: withTombstone(prev, eventId),
       }));
-      void deleteEventFromICloud(settingsRef.current, icUid);
       showToast(`Удалено: «${target.title}»`, {
-        state: prevSnap,
-        restoredId: eventId,
+        restore: { list: 'customEvents', item: target },
         restoreICloud: {
           icloudUid: icUid,
           title: target.title,
@@ -647,13 +666,14 @@ export function useHQStore() {
       const icUid = existing.icloudUid || existing.id;
 
       if (target === 'inbox') {
+        const createdInboxId = uid('inb');
         mutate((prev) => ({
           ...prev,
           tasks: prev.tasks.filter((t) => t.id !== taskId),
           deletedIds: withTombstone(prev, taskId),
           inbox: [
             {
-              id: uid('inb'),
+              id: createdInboxId,
               text: existing.title,
               tag: existing.tag,
               createdAt: now,
@@ -663,10 +683,9 @@ export function useHQStore() {
             ...prev.inbox,
           ],
         }));
-        void deleteEventFromICloud(settingsRef.current, icUid);
         showToast(`Во входящие: «${existing.title}»`, {
-          state: prevSnap,
-          restoredId: taskId,
+          restore: { list: 'tasks', item: existing },
+          removeInboxId: createdInboxId,
           restoreICloud:
             existing.startTime && existing.endTime
               ? {
@@ -683,32 +702,34 @@ export function useHQStore() {
       }
 
       const allCal = getUnifiedCalendarEvents(prevSnap);
-      const slot = findSmartSlotForDay(tomorrow, allCal, prevSnap.tasks, 60);
+      const s0 = timeToMinutes(existing.startTime);
+      const e0 = timeToMinutes(existing.endTime);
+      const dur = s0 !== null && e0 !== null && e0 > s0 ? e0 - s0 : 60;
+      const slot = findNextSlot(tomorrow, allCal, prevSnap.tasks, dur);
+      if (!slot) {
+        showToast('Нет свободных слотов на ближайшие 7 дней — перенесите во Входящие');
+        return;
+      }
+      const sNew = timeToMinutes(slot.startTime) ?? 540;
+      const endNew = minutesToTime(sNew + dur);
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.map((t) =>
           t.id === taskId
             ? {
                 ...t,
-                date: tomorrow,
+                date: slot.date,
                 startTime: slot.startTime,
-                endTime: slot.endTime,
+                endTime: endNew,
                 icloudUid: icUid,
                 updatedAt: now,
               }
             : t
         ),
       }));
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: icUid,
-        title: `▫️ ${existing.title}`,
-        date: tomorrow,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-        description: `Слот задачи (${existing.tag}) · Штаб дня`,
-      });
-      showToast(`Перенесено на завтра (${slot.startTime}): «${existing.title}»`, {
-        state: prevSnap,
+      const dayLabel = slot.date === tomorrow ? 'на завтра' : `на ${slot.date}`;
+      showToast(`Перенесено ${dayLabel} (${slot.startTime}–${endNew}): «${existing.title}»`, {
+        restore: { list: 'tasks', item: existing },
         restoreICloud:
           existing.startTime && existing.endTime
             ? {
@@ -725,9 +746,46 @@ export function useHQStore() {
     [mutate, showToast]
   );
 
+  const moveTaskToToday = useCallback(
+    (taskId: string) => {
+      const prevSnap = stateRef.current;
+      const existing = prevSnap.tasks.find((t) => t.id === taskId);
+      if (!existing) return;
+      const today = todayISO();
+      const now = new Date().toISOString();
+      const allCal = getUnifiedCalendarEvents(prevSnap);
+      const s0 = timeToMinutes(existing.startTime);
+      const e0 = timeToMinutes(existing.endTime);
+      const dur = s0 !== null && e0 !== null && e0 > s0 ? e0 - s0 : 60;
+      const slot = findNextSlot(today, allCal, prevSnap.tasks, dur);
+      if (!slot) {
+        showToast('Нет свободных слотов на ближайшие 7 дней');
+        return;
+      }
+      const icUid = existing.icloudUid || existing.id;
+      mutate((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                date: slot.date,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                icloudUid: icUid,
+                updatedAt: now,
+              }
+            : t
+        ),
+      }));
+      const label = slot.date === today ? 'на сегодня' : `на ${slot.date}`;
+      showToast(`Перенесено ${label} (${slot.startTime}–${slot.endTime}): «${existing.title}»`);
+    },
+    [mutate, showToast]
+  );
+
   const updateTask = useCallback(
     (taskId: string, patch: Partial<ScheduledTask>) => {
-      const existing = stateRef.current.tasks.find((t) => t.id === taskId);
       const now = new Date().toISOString();
       mutate((prev) => ({
         ...prev,
@@ -735,28 +793,6 @@ export function useHQStore() {
           t.id === taskId ? { ...t, ...patch, updatedAt: now } : t
         ),
       }));
-      if (
-        existing &&
-        (patch.title !== undefined ||
-          patch.date !== undefined ||
-          patch.startTime !== undefined ||
-          patch.endTime !== undefined)
-      ) {
-        const nextTitle = patch.title ?? existing.title;
-        const nextDate = patch.date ?? existing.date;
-        const nextStart = patch.startTime ?? existing.startTime;
-        const nextEnd = patch.endTime ?? existing.endTime;
-        if (nextStart && nextEnd) {
-          void syncEventToICloud(settingsRef.current, {
-            icloudUid: existing.icloudUid || existing.id,
-            title: `▫️ ${nextTitle}`,
-            date: nextDate,
-            startTime: nextStart,
-            endTime: nextEnd,
-            description: `Слот задачи (${patch.tag ?? existing.tag}) · Штаб дня`,
-          });
-        }
-      }
     },
     [mutate]
   );
@@ -772,10 +808,8 @@ export function useHQStore() {
         tasks: prev.tasks.filter((t) => t.id !== taskId),
         deletedIds: withTombstone(prev, taskId),
       }));
-      void deleteEventFromICloud(settingsRef.current, icUid);
       showToast(`Удалена задача: «${target.title}»`, {
-        state: prevSnap,
-        restoredId: taskId,
+        restore: { list: 'tasks', item: target },
         restoreICloud:
           target.startTime && target.endTime
             ? {
@@ -793,18 +827,52 @@ export function useHQStore() {
   );
 
   const undoLast = useCallback(() => {
-    const snap = undoSnapshotRef.current;
-    if (!snap) return;
+    const act = undoActionRef.current;
+    if (!act) return;
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    if (snap.restoredId && !restoredIdsRef.current.includes(snap.restoredId)) {
-      restoredIdsRef.current.push(snap.restoredId);
+    const restoreId = act.restore.item.id;
+    if (restoreId && !restoredIdsRef.current.includes(restoreId)) {
+      restoredIdsRef.current.push(restoreId);
     }
-    undoSnapshotRef.current = null;
+    undoActionRef.current = null;
     setToast(null);
-    mutate(() => snap.state);
-    if (snap.restoreICloud) {
-      void syncEventToICloud(settingsRef.current, snap.restoreICloud);
-    }
+    const freshNow = new Date().toISOString();
+
+    mutate((prev) => {
+      let nextDeleted = (prev.deletedIds || []).filter((id) => id !== restoreId);
+      let nextInbox = prev.inbox;
+      if (act.removeInboxId) {
+        nextInbox = nextInbox.filter((i) => i.id !== act.removeInboxId);
+        if (!nextDeleted.includes(act.removeInboxId)) {
+          nextDeleted = [...nextDeleted, act.removeInboxId].slice(-300);
+        }
+      }
+
+      const upsertById = <T extends { id: string }>(arr: T[], item: T): T[] => {
+        const exists = arr.some((x) => x.id === item.id);
+        return exists ? arr.map((x) => (x.id === item.id ? item : x)) : [...arr, item];
+      };
+
+      const next: HQState = { ...prev, inbox: nextInbox, deletedIds: nextDeleted };
+      if (act.restore.list === 'tasks') {
+        next.tasks = upsertById(prev.tasks, { ...act.restore.item, updatedAt: freshNow });
+      } else if (act.restore.list === 'customEvents') {
+        next.customEvents = upsertById(prev.customEvents || [], {
+          ...act.restore.item,
+          updatedAt: freshNow,
+        });
+      } else if (act.restore.list === 'deadlines') {
+        next.deadlines = upsertById(prev.deadlines, {
+          ...act.restore.item,
+          updatedAt: freshNow,
+        }).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+      } else if (act.restore.list === 'inbox') {
+        next.inbox = upsertById(nextInbox, { ...act.restore.item, updatedAt: freshNow });
+      } else if (act.restore.list === 'memory') {
+        next.memory = upsertById(prev.memory || [], { ...act.restore.item, updatedAt: freshNow });
+      }
+      return next;
+    });
   }, [mutate]);
 
   const scheduleDeadlineSubtask = useCallback(
@@ -816,15 +884,12 @@ export function useHQStore() {
       const today = todayISO();
       const tomorrow = addDaysISO(today, 1);
       const allCal = getUnifiedCalendarEvents(stateRef.current);
-      const nowMins = new Date().getHours() * 60 + new Date().getMinutes();
-
-      let targetDay = today;
-      let slot = findSmartSlotForDay(today, allCal, stateRef.current.tasks, 60);
-      const slotStartM = timeToMinutes(slot.startTime) ?? 1380;
-      if (slotStartM < nowMins + 10 || slotStartM >= 22 * 60) {
-        targetDay = tomorrow;
-        slot = findSmartSlotForDay(tomorrow, allCal, stateRef.current.tasks, 60);
+      const slot = findNextSlot(today, allCal, stateRef.current.tasks, 60);
+      if (!slot) {
+        showToast('Нет свободных слотов на ближайшие 7 дней');
+        return;
       }
+      const targetDay = slot.date;
 
       const now = new Date().toISOString();
       const taskId = uid('tsk');
@@ -849,15 +914,7 @@ export function useHQStore() {
           },
         ],
       }));
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: taskId,
-        title: `▫️ ${taskTitle}`,
-        date: targetDay,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-        description: 'Этап дедлайна (Учёба) · Штаб дня',
-      });
-      const dayLabel = targetDay === today ? 'сегодня' : 'завтра';
+      const dayLabel = targetDay === today ? 'сегодня' : targetDay === tomorrow ? 'завтра' : targetDay;
       showToast(`В слот (${dayLabel} ${slot.startTime}–${slot.endTime}) + iCloud`);
     },
     [mutate, showToast]
@@ -865,7 +922,6 @@ export function useHQStore() {
 
   const promoteInboxToToday = useCallback(
     (inboxId: string) => {
-      recordDismissedInboxId(inboxId);
       const today = todayISO();
       const now = new Date().toISOString();
       const item = stateRef.current.inbox.find((i) => i.id === inboxId);
@@ -876,8 +932,12 @@ export function useHQStore() {
       const allCal = getUnifiedCalendarEvents(stateRef.current);
       const slot =
         parsed.startTime && parsed.endTime
-          ? { startTime: parsed.startTime, endTime: parsed.endTime }
-          : findSmartSlotForDay(targetDate, allCal, stateRef.current.tasks, 60);
+          ? { date: targetDate, startTime: parsed.startTime, endTime: parsed.endTime }
+          : findNextSlot(targetDate, allCal, stateRef.current.tasks, 60);
+      if (!slot) {
+        showToast('Нет свободных слотов на ближайшие 7 дней — задача осталась во Входящих');
+        return;
+      }
       const taskId = uid('tsk');
 
       mutate((prev) => ({
@@ -890,7 +950,7 @@ export function useHQStore() {
             id: taskId,
             title: parsed.title,
             tag: parsed.tag,
-            date: targetDate,
+            date: slot.date,
             startTime: slot.startTime,
             endTime: slot.endTime,
             done: false,
@@ -901,22 +961,13 @@ export function useHQStore() {
           },
         ],
       }));
-      void syncEventToICloud(settingsRef.current, {
-        icloudUid: taskId,
-        title: `▫️ ${parsed.title}`,
-        date: targetDate,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
-        description: `Слот задачи (${parsed.tag}) · Штаб дня`,
-      });
-      showToast(`В слот (${slot.startTime}–${slot.endTime}) + iCloud`);
+      showToast(`В слот (${slot.date} ${slot.startTime}–${slot.endTime}) + iCloud`);
     },
     [mutate, showToast]
   );
 
   const removeInboxItem = useCallback(
     (inboxId: string) => {
-      recordDismissedInboxId(inboxId);
       const prevSnap = stateRef.current;
       const target = prevSnap.inbox.find((i) => i.id === inboxId);
       mutate((prev) => ({
@@ -926,8 +977,7 @@ export function useHQStore() {
       }));
       if (target) {
         showToast(`Удалено из входящих: «${target.text}»`, {
-          state: prevSnap,
-          restoredId: inboxId,
+          restore: { list: 'inbox', item: target },
         });
       }
     },
@@ -981,8 +1031,7 @@ export function useHQStore() {
         deletedIds: withTombstone(prev, memoryId),
       }));
       showToast(`Удалено из памяти: «${target.key}»`, {
-        state: prevSnap,
-        restoredId: memoryId,
+        restore: { list: 'memory', item: target },
       });
     },
     [mutate, showToast]
@@ -1005,6 +1054,7 @@ export function useHQStore() {
           habitLogsUpdatedAt: {
             ...(prev.habitLogsUpdatedAt || {}),
             [dateIso]: now,
+            [`${dateIso}|${habitId}`]: now,
           },
         };
       });
@@ -1021,7 +1071,11 @@ export function useHQStore() {
         .map((h) => h.id);
       if (focusHabits.length === 0) return prev;
       const cur = new Set(prev.habitLogs[today] || []);
-      for (const fId of focusHabits) cur.add(fId);
+      const perHabitTs: Record<string, string> = {};
+      for (const fId of focusHabits) {
+        cur.add(fId);
+        perHabitTs[`${today}|${fId}`] = now;
+      }
       return {
         ...prev,
         habitLogs: {
@@ -1031,6 +1085,7 @@ export function useHQStore() {
         habitLogsUpdatedAt: {
           ...(prev.habitLogsUpdatedAt || {}),
           [today]: now,
+          ...perHabitTs,
         },
       };
     });
@@ -1186,8 +1241,7 @@ export function useHQStore() {
       }));
       if (target) {
         showToast(`Удалён дедлайн: «${target.title}»`, {
-          state: prevSnap,
-          restoredId: deadlineId,
+          restore: { list: 'deadlines', item: target },
         });
       }
     },
@@ -1202,6 +1256,7 @@ export function useHQStore() {
         ...prev,
         icsUrl: norm1,
         extraIcsUrl: norm2,
+        calendarUrlsUpdatedAt: new Date().toISOString(),
       }));
     },
     [mutate]
@@ -1285,6 +1340,7 @@ export function useHQStore() {
     deleteCustomScheduleEvent,
     toggleTask,
     deferTask,
+    moveTaskToToday,
     updateTask,
     deleteTask,
     scheduleDeadlineSubtask,
