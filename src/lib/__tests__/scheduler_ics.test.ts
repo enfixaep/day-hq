@@ -6,6 +6,7 @@ import {
   findNextSlot,
   findSmartSlotForDay,
   getUnifiedCalendarEvents,
+  planBatchDeferral,
 } from '../dates';
 import { parseNaturalRussianTask } from '../nlp';
 import { normalizeState } from '../storage';
@@ -247,5 +248,26 @@ describe('Smart free-window slot scheduler', () => {
     const lessons = parseICSLessons(ics, '2026-12-27', 3);
     expect(lessons).toHaveLength(1);
     expect(lessons[0].title).toBe('Архитектурная физика');
+  });
+
+  it('defers multiple tasks atomically into distinct non-overlapping slots via planBatchDeferral', () => {
+    const tasks = [
+      { id: 't1', title: 'Задача 1', tag: 'Учёба' as const, date: '2026-12-27', startTime: '10:00', endTime: '11:00', done: false, subtasks: [], createdAt: '2026-12-27T00:00:00Z' },
+      { id: 't2', title: 'Задача 2', tag: 'Учёба' as const, date: '2026-12-27', startTime: '12:00', endTime: '13:00', done: false, subtasks: [], createdAt: '2026-12-27T00:00:00Z' },
+      { id: 't3', title: 'Задача 3', tag: 'Быт' as const, date: '2026-12-27', startTime: '14:00', endTime: '15:00', done: false, subtasks: [], createdAt: '2026-12-27T00:00:00Z' },
+    ];
+    const now = new Date(2026, 11, 27, 20, 0, 0);
+    const { tasks: out, movedCount } = planBatchDeferral(
+      ['t1', 't2', 't3'],
+      '2026-12-28',
+      [],
+      tasks,
+      '2026-12-27T15:00:00.000Z',
+      now
+    );
+    expect(movedCount).toBe(3);
+    const starts = out.map((t) => t.startTime);
+    expect(new Set(starts).size).toBe(3);
+    expect(starts).toEqual(['08:30', '09:45', '11:00']);
   });
 });

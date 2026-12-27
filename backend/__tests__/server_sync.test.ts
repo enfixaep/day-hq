@@ -516,4 +516,15 @@ describe('Code.gs server sync, iCloud diff queue, bot, and calendar parsing', ()
     expect(env.propMap.has('rem60_2026-12-20_old_10:00')).toBe(false);
     expect(env.propMap.has('rem60_2026-12-26_today_14:00')).toBe(true);
   });
+
+  it('enforces constant-time safeEq and blocks unsafe/internal .ics URLs', () => {
+    const env = createGasEnv();
+    expect(env.ctx.safeEq('abc123', 'abc123')).toBe(true);
+    expect(env.ctx.safeEq('abc123', 'abc124')).toBe(false);
+    expect(env.ctx.safeEq('abc', 'abcd')).toBe(false);
+    expect(env.ctx.safeEq('', '')).toBe(false);
+
+    expect(() => env.ctx.getLessonsFromIcs('http://169.254.169.254/latest/meta-data', true, 'icloud')).toThrow();
+    expect(() => env.ctx.getLessonsFromIcs('https://127.0.0.1/cal.ics', true, 'icloud')).toThrow();
+  });
 });

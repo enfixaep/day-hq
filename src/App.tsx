@@ -66,11 +66,6 @@ export const App: React.FC = () => {
     setCommandPaletteOpen(true);
   }, []);
 
-  const deferAllTodayToTomorrow = useCallback(() => {
-    const openToday = store.state.tasks.filter((t) => t.date === today && !t.done);
-    openToday.forEach((t) => store.deferTask(t.id, 'tomorrow'));
-  }, [store, today]);
-
   // Global Desktop Keyboard Shortcuts (Akiflow / Things 3 ergonomics)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -320,12 +315,12 @@ export const App: React.FC = () => {
             }`}
           >
             <div>
-              <div className="text-[12.5px] text-[var(--text-secondary)]">
-                {weekday}, {dayMonth}
-              </div>
               <h1 className="text-[22px] lg:text-[24px] font-semibold tracking-tight leading-tight">
                 {pageTitle}
               </h1>
+              <div className="text-[12.5px] text-[var(--text-secondary)] mt-0.5">
+                {weekday}, {dayMonth}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 lg:hidden">
@@ -537,7 +532,7 @@ export const App: React.FC = () => {
         habitLogs={store.state.habitLogs}
         onToggleTask={store.toggleTask}
         onToggleHabit={store.toggleHabitToday}
-        onDeferAllToTomorrow={deferAllTodayToTomorrow}
+        onDeferAllToTomorrow={store.deferAllTodayToTomorrow}
       />
 
       <TaskSheet

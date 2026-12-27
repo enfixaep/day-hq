@@ -20,6 +20,7 @@ import {
   findNextSlot,
   getUnifiedCalendarEvents,
   minutesToTime,
+  planBatchDeferral,
   timeToMinutes,
   todayISO,
 } from '../lib/dates';
@@ -53,8 +54,8 @@ function withTombstone(prev: HQState, deletedId: string): string[] {
 export function useHQStore() {
   const [state, setState] = useState<HQState>(() => loadLocalStateSync());
   const [settings, setSettings] = useState<CloudSettings>(() => loadCloudSettings());
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
-    loadCloudSettings().endpointUrl && loadCloudSettings().secretKey ? 'synced' : 'local'
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
+    settings.endpointUrl && settings.secretKey ? 'synced' : 'local'
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -165,8 +166,10 @@ export function useHQStore() {
         if (resp.state) {
           const merged = normalizeState({
             ...resp.state,
-            lessonsCache: resp.lessons ?? resp.state.lessonsCache,
-            lessonsUpdatedAt: resp.lessonsUpdatedAt ?? resp.state.lessonsUpdatedAt,
+            lessonsCache: resp.lessons ?? resp.state.lessonsCache ?? stateRef.current.lessonsCache,
+            lessonsUpdatedAt:
+              resp.lessonsUpdatedAt ?? resp.state.lessonsUpdatedAt ?? stateRef.current.lessonsUpdatedAt,
+            agentLogs: resp.state.agentLogs ?? stateRef.current.agentLogs,
           });
           setState(merged);
           saveLocalState(merged);
@@ -745,6 +748,24 @@ export function useHQStore() {
     },
     [mutate, showToast]
   );
+
+  const deferAllTodayToTomorrow = useCallback(() => {
+    const today = todayISO();
+    const tomorrow = addDaysISO(today, 1);
+    const nowIso = new Date().toISOString();
+    let moved = 0;
+    mutate((prev) => {
+      const openIds = prev.tasks.filter((t) => t.date === today && !t.done).map((t) => t.id);
+      if (openIds.length === 0) return prev;
+      const allCal = getUnifiedCalendarEvents(prev);
+      const res = planBatchDeferral(openIds, tomorrow, allCal, prev.tasks, nowIso);
+      moved = res.movedCount;
+      return { ...prev, tasks: res.tasks };
+    });
+    if (moved > 0) {
+      showToast(`Перенесено на завтра: ${moved}`);
+    }
+  }, [mutate, showToast]);
 
   const moveTaskToToday = useCallback(
     (taskId: string) => {
@@ -1340,6 +1361,7 @@ export function useHQStore() {
     deleteCustomScheduleEvent,
     toggleTask,
     deferTask,
+    deferAllTodayToTomorrow,
     moveTaskToToday,
     updateTask,
     deleteTask,

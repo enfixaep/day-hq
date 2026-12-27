@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  CalendarDays,
   CalendarRange,
   Check,
   ChevronRight,
@@ -465,7 +466,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                             : ''
                         }`}
                       >
-                        <div className="h-7 w-[2.5px] rounded-full bg-[var(--accent)] shrink-0" />
+                        <CalendarDays className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.75} />
                         <div className="flex-1 min-w-0">
                           <div className="text-[14.5px] font-medium text-[var(--text)] truncate">
                             {event.title}

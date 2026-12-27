@@ -357,7 +357,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                     <div className="w-[88px] shrink-0 text-[12.5px] font-semibold tabular-nums text-[var(--text)]">
                       {event.startTime}–{event.endTime}
                     </div>
-                    <div className="h-8 w-[3px] rounded-full bg-[var(--accent)] shrink-0" />
+                    <Calendar className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.75} />
                     <div
                       onClick={() => {
                         if (event.source === 'manual') onSelectEvent(event);

@@ -329,6 +329,54 @@ export function findNextSlot(
   return null;
 }
 
+/**
+ * Atomically defers multiple tasks sequentially so each deferred task receives
+ * its own non-overlapping slot (preserving real task duration).
+ */
+export function planBatchDeferral(
+  taskIds: string[],
+  targetDate: string,
+  calendarEvents: LessonBlock[],
+  allTasks: ScheduledTask[],
+  nowIso: string,
+  now: Date = new Date()
+): { tasks: ScheduledTask[]; movedCount: number } {
+  const idSet = new Set(taskIds);
+  const runningTasks: ScheduledTask[] = allTasks.filter((t) => !idSet.has(t.id));
+  const deferredMap = new Map<string, ScheduledTask>();
+  let movedCount = 0;
+
+  for (const t of allTasks) {
+    if (!idSet.has(t.id)) continue;
+    const s0 = timeToMinutes(t.startTime);
+    const e0 = timeToMinutes(t.endTime);
+    const dur = s0 !== null && e0 !== null && e0 > s0 ? e0 - s0 : 60;
+    const slot = findNextSlot(targetDate, calendarEvents, runningTasks, dur, now);
+    if (!slot) {
+      runningTasks.push(t);
+      deferredMap.set(t.id, t);
+      continue;
+    }
+    const sNew = timeToMinutes(slot.startTime) ?? 540;
+    const updated: ScheduledTask = {
+      ...t,
+      date: slot.date,
+      startTime: slot.startTime,
+      endTime: minutesToTime(sNew + dur),
+      icloudUid: t.icloudUid || t.id,
+      updatedAt: nowIso,
+    };
+    runningTasks.push(updated);
+    deferredMap.set(t.id, updated);
+    movedCount++;
+  }
+
+  return {
+    tasks: allTasks.map((t) => deferredMap.get(t.id) ?? t),
+    movedCount,
+  };
+}
+
 export function deadlineWeightHours(size: DeadlineSize): number {
   switch (size) {
     case 'S':

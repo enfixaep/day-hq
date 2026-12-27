@@ -63,6 +63,31 @@ input,
 textarea,
 select {
   font-size: 16px !important;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--text);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 button:focus-visible,

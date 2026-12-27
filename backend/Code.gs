@@ -34,13 +34,19 @@ function jsonResponse(obj) {
   );
 }
 
+function safeEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0 && a.length > 0;
+}
+
 function checkKey(provided, cfg) {
-  return (
-    cfg &&
-    cfg.secretKey &&
-    typeof provided === 'string' &&
-    provided.trim() === String(cfg.secretKey).trim()
-  );
+  if (!cfg || !cfg.secretKey || typeof provided !== 'string') return false;
+  return safeEq(provided.trim(), String(cfg.secretKey).trim());
 }
 
 function readDriveState() {
@@ -177,7 +183,7 @@ function doPost(e) {
   // --- Ветка А: Вебхук от Telegram (прямой HTTP 200 без 302 редиректа + дедупликация update_id) ---
   if (typeof body.update_id === 'number' && cfg.telegramBotToken) {
     const expectedTgSecret = String(cfg.telegramWebhookSecret || '');
-    if (expectedTgSecret.length >= 32 && params.tg === expectedTgSecret) {
+    if (expectedTgSecret.length >= 32 && safeEq(String(params.tg || ''), expectedTgSecret)) {
       const cache = CacheService.getScriptCache();
       const dedupKey = 'tg_upd_' + body.update_id;
       if (!cache.get(dedupKey)) {
@@ -202,13 +208,19 @@ function doPost(e) {
   if (body.action === 'health') {
     const state = readDriveState();
     const triggers = ScriptApp.getProjectTriggers().map(function (t) {
-      return t.getHandlerFunction();
+      return {
+        handler: t.getHandlerFunction(),
+        source: String(t.getTriggerSource()),
+        eventType: String(t.getEventType()),
+      };
     });
     return jsonResponse({
       ok: true,
       version: 11,
+      reminderLeadMins: 60,
+      reminderWindowMins: [35, 68],
+      serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
       timezone: TIMEZONE,
-      now: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
       revision: state.revision || 1,
       triggers: triggers,
       counts: {
@@ -284,7 +296,7 @@ function doPost(e) {
         });
       }
 
-      const text = String(body.text || '').trim();
+      const text = String(body.text || '').trim().slice(0, 4000);
       if (!text) return jsonResponse({ ok: false, error: 'Пустой текст' });
       const forceInbox = Boolean(body.forceInbox) || text.indexOf('? ') === 0;
       const cleanText = text.indexOf('? ') === 0 ? text.slice(2).trim() : text;
@@ -3064,6 +3076,12 @@ function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
   }
   const src = sourceTag || 'icloud';
   const cleanUrl = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
+  if (
+    !/^https:\/\//i.test(cleanUrl) ||
+    /^https:\/\/(localhost|127\.|10\.|192\.168\.|169\.254\.|\[::1\])/i.test(cleanUrl)
+  ) {
+    throw new Error('Недопустимый URL календаря .ics');
+  }
   const cache = CacheService.getScriptCache();
   const cacheKey = 'ics_v2_' + src + '_' + Utilities.base64EncodeWebSafe(cleanUrl).slice(0, 70);
 
