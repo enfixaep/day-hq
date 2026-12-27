@@ -7,9 +7,10 @@ import {
   findSmartSlotForDay,
   getUnifiedCalendarEvents,
   planBatchDeferral,
+  pluralRu,
 } from '../dates';
 import { parseNaturalRussianTask } from '../nlp';
-import { normalizeState } from '../storage';
+import { extractSecretKey, normalizeState } from '../storage';
 
 describe('RFC 5545 iCloud .ics parser', () => {
   it('expands weekly RRULE classes and respects EXDATE cancellations', () => {
@@ -269,5 +270,24 @@ describe('Smart free-window slot scheduler', () => {
     const starts = out.map((t) => t.startTime);
     expect(new Set(starts).size).toBe(3);
     expect(starts).toEqual(['08:30', '09:45', '11:00']);
+  });
+
+  it('extracts secret keys cleanly from raw keys, #auth= URLs, and labeled Telegram lines', () => {
+    expect(extractSecretKey('dayhq-TEST-1234')).toBe('dayhq-TEST-1234');
+    expect(
+      extractSecretKey('https://enfixaep.github.io/day-hq/#auth=dayhq-TEST-1234')
+    ).toBe('dayhq-TEST-1234');
+    expect(extractSecretKey('Ключ: `dayhq-TEST-1234`')).toBe('dayhq-TEST-1234');
+    expect(extractSecretKey('  Секретный ключ: "dayhq-TEST-1234"  ')).toBe('dayhq-TEST-1234');
+  });
+
+  it('pluralizes Russian task counts accurately via pluralRu', () => {
+    expect(pluralRu(1, 'задача', 'задачи', 'задач')).toBe('задача');
+    expect(pluralRu(2, 'задача', 'задачи', 'задач')).toBe('задачи');
+    expect(pluralRu(5, 'задача', 'задачи', 'задач')).toBe('задач');
+    expect(pluralRu(11, 'задача', 'задачи', 'задач')).toBe('задач');
+    expect(pluralRu(21, 'задача', 'задачи', 'задач')).toBe('задача');
+    expect(pluralRu(22, 'задача', 'задачи', 'задач')).toBe('задачи');
+    expect(pluralRu(25, 'задача', 'задачи', 'задач')).toBe('задач');
   });
 });

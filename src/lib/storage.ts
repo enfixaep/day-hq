@@ -150,6 +150,45 @@ export function loadCloudSettings(): CloudSettings {
   return initial;
 }
 
+export function extractSecretKey(raw: string): string {
+  let cleaned = (raw || '').trim().replace(/^[`"'«»]+|[`"'«»]+$/g, '').trim();
+  if (!cleaned) return '';
+
+  const hashIdx = cleaned.indexOf('#');
+  const queryIdx = cleaned.indexOf('?');
+  if (cleaned.includes('#auth=') || cleaned.includes('?auth=') || (hashIdx !== -1 && cleaned.includes('auth='))) {
+    try {
+      const part =
+        hashIdx !== -1
+          ? cleaned.slice(hashIdx + 1)
+          : queryIdx !== -1
+          ? cleaned.slice(queryIdx + 1)
+          : cleaned;
+      const params = new URLSearchParams(part);
+      const fromUrl = params.get('auth')?.trim();
+      if (fromUrl) {
+        return fromUrl.replace(/^[`"'«»]+|[`"'«»]+$/g, '').trim();
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  cleaned = cleaned.replace(/^(?:секретный\s+ключ|ключ|secretkey|key)\s*[:=]\s*/i, '').trim();
+  cleaned = cleaned.replace(/^[`"'«»]+|[`"'«»]+$/g, '').trim();
+  return cleaned;
+}
+
+export function requestPersistentStorage(): void {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      void navigator.storage.persist().catch(() => {});
+    }
+  } catch {
+    // ignore unsupported environments
+  }
+}
+
 export function saveCloudSettings(settings: CloudSettings): void {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -157,6 +196,9 @@ export function saveCloudSettings(settings: CloudSettings): void {
     // ignore
   }
   void idbSet(SETTINGS_KEY, settings);
+  if (settings.secretKey && settings.secretKey.trim()) {
+    requestPersistentStorage();
+  }
 }
 
 export function isLocalDirty(): boolean {

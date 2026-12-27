@@ -28,6 +28,7 @@ import {
   FreeWindow,
   getLastNDays,
   minutesToTime,
+  parseLocalISO,
   timeToMinutes,
   todayISO,
 } from '../lib/dates';
@@ -115,8 +116,19 @@ export const TodayView: React.FC<TodayViewProps> = ({
       const d = new Date();
       setNowMins(d.getHours() * 60 + d.getMinutes());
     };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
     const id = window.setInterval(tick, 30000);
-    return () => window.clearInterval(id);
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pageshow', tick);
+    window.addEventListener('focus', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pageshow', tick);
+      window.removeEventListener('focus', tick);
+    };
   }, []);
 
   const last7Days = useMemo(() => getLastNDays(today, 7), [today]);
@@ -155,10 +167,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [tasks, today]
   );
 
-  const freeWindowsToday = useMemo(
-    () => computeFreeWindowsForDay(today, todayCalendar, todayTasks, 60).slice(0, 3),
-    [today, todayCalendar, todayTasks]
-  );
+  const freeWindowsToday = useMemo(() => {
+    const nowDate = parseLocalISO(today);
+    nowDate.setHours(Math.floor(nowMins / 60), nowMins % 60, 0, 0);
+    return computeFreeWindowsForDay(today, todayCalendar, todayTasks, 60, nowDate).slice(0, 3);
+  }, [today, todayCalendar, todayTasks, nowMins]);
 
   const timelineRows = useMemo<TimelineRow[]>(() => {
     const list: TimelineRow[] = [];
@@ -699,13 +712,13 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     >
                       {labelRight}
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-[3px] sm:gap-1">
                       {last7Days.map((d) => {
                         const hit = (habitLogs[d] || []).includes(habit.id);
                         return (
                           <span
                             key={d}
-                            className={`h-1.5 w-2.5 rounded-full transition-colors ${
+                            className={`h-1.5 w-2 sm:w-2.5 rounded-full transition-colors ${
                               hit
                                 ? targetReached
                                   ? 'bg-[var(--ok)]'

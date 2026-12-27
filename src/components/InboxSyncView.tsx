@@ -192,7 +192,7 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
           <form onSubmit={handleAdd} className="flex gap-2">
             <input
               type="text"
-              placeholder="Записать идею без привязки ко времени..."
+              placeholder="Быстрая идея или заметка..."
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
               className="flex-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-3 text-[var(--text)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--accent)]"

@@ -3,6 +3,7 @@ import {
   CalendarDays,
   CalendarRange,
   CheckCircle2,
+  CloudOff,
   Compass,
   Inbox,
   Moon,
@@ -35,6 +36,7 @@ export const App: React.FC = () => {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'habits' | 'cloud'>('habits');
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [eveningCheckInOpen, setEveningCheckInOpen] = useState(false);
@@ -49,6 +51,13 @@ export const App: React.FC = () => {
     (store.state.customEvents || []).find((e) => e.id === selectedEventId) || null;
 
   const hasCloudConfig = Boolean(store.settings.endpointUrl && store.settings.secretKey);
+  const openSettings = useCallback(
+    (tab?: 'habits' | 'cloud') => {
+      setSettingsInitialTab(tab ?? (hasCloudConfig ? 'habits' : 'cloud'));
+      setSettingsOpen(true);
+    },
+    [hasCloudConfig]
+  );
   const anyOverlayOpen =
     Boolean(activeTask) ||
     Boolean(activeEvent) ||
@@ -280,7 +289,7 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openSettings()}
               className="flex-1 h-9 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] flex items-center justify-center gap-1.5 transition-colors"
             >
               <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -339,7 +348,7 @@ export const App: React.FC = () => {
               )}
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => openSettings()}
                 aria-label="Настройки и синхронизация"
                 className="h-11 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] active:scale-95 transition-transform"
               >
@@ -352,10 +361,33 @@ export const App: React.FC = () => {
 
         {/* Main Content */}
         <main
-          className={`flex-1 w-full mx-auto px-4 lg:px-8 pt-4 lg:pt-6 pb-28 lg:pb-10 ${
+          className={`flex-1 w-full mx-auto px-4 lg:px-8 pt-4 lg:pt-6 pb-36 lg:pb-10 ${
             activeTab === 'today' ? 'max-w-lg lg:max-w-5xl' : 'max-w-lg lg:max-w-3xl'
           }`}
         >
+          {!hasCloudConfig && (
+            <div className="mb-4 rounded-2xl border border-[var(--accent)]/35 bg-[var(--bg-elevated)] px-3.5 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CloudOff className="w-4 h-4 text-[var(--accent)] shrink-0" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
+                    Облако не подключено
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-tertiary)] truncate">
+                    Вставьте ключ один раз для автосинхронизации
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => openSettings('cloud')}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12.5px] font-medium shrink-0 active:scale-95 transition-transform"
+              >
+                Подключить
+              </button>
+            </div>
+          )}
+
           {activeTab === 'today' && (
             <TodayView
               calendarEvents={store.calendarEvents}
@@ -373,7 +405,7 @@ export const App: React.FC = () => {
               onSelectTaskById={(id) => setSelectedTaskId(id)}
               onSelectEvent={(ev) => setSelectedEventId(ev.id)}
               onToggleHabit={store.toggleHabitToday}
-              onOpenHabitSettings={() => setSettingsOpen(true)}
+              onOpenHabitSettings={() => openSettings('habits')}
               onOpenScheduleTab={() => setActiveTab('schedule')}
               onOpenDeadlinesTab={() => setActiveTab('deadlines')}
               onOpenEveningCheckIn={() => setEveningCheckInOpen(true)}
@@ -513,7 +545,7 @@ export const App: React.FC = () => {
         onNavigate={setActiveTab}
         onOpenEveningCheckIn={() => setEveningCheckInOpen(true)}
         onSyncNow={() => void store.syncNow()}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings()}
         onToggleTheme={() => {
           const currentlyDark =
             store.settings.theme === 'dark' ||
@@ -554,6 +586,7 @@ export const App: React.FC = () => {
 
       <SettingsSheet
         open={settingsOpen}
+        initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
         habits={store.state.habits}
         icsUrl={store.state.icsUrl || ''}

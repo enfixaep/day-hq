@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -17,6 +17,8 @@ import {
   FreeWindow,
   getNextNDays,
   minutesToTime,
+  parseLocalISO,
+  pluralRu,
   timeToMinutes,
   todayISO,
 } from '../lib/dates';
@@ -80,6 +82,28 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const today = todayISO();
   const [selectedDate, setSelectedDate] = useState(today);
   const [showFreeWindows, setShowFreeWindows] = useState(true);
+  const [nowMins, setNowMins] = useState(() => {
+    const d = new Date();
+    return d.getHours() * 60 + d.getMinutes();
+  });
+
+  useEffect(() => {
+    const tick = () => {
+      const d = new Date();
+      setNowMins(d.getHours() * 60 + d.getMinutes());
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    const id = window.setInterval(tick, 60000);
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pageshow', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pageshow', tick);
+    };
+  }, []);
 
   // Add fixed calendar event sheet
   const [eventSheetOpen, setEventSheetOpen] = useState(false);
@@ -110,10 +134,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     [tasks, selectedDate]
   );
 
-  const freeWindows = useMemo(
-    () => computeFreeWindowsForDay(selectedDate, dayCalendar, dayTasks, 60),
-    [selectedDate, dayCalendar, dayTasks]
-  );
+  const freeWindows = useMemo(() => {
+    const nowDate = parseLocalISO(today);
+    nowDate.setHours(Math.floor(nowMins / 60), nowMins % 60, 0, 0);
+    return computeFreeWindowsForDay(selectedDate, dayCalendar, dayTasks, 60, nowDate);
+  }, [selectedDate, dayCalendar, dayTasks, today, nowMins]);
 
   const stats = useMemo(() => {
     let calMins = 0;
@@ -311,14 +336,14 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           </button>
         </div>
 
-        <div className="mt-3 pt-2.5 border-t border-[var(--border)] flex items-center justify-between text-[12px]">
-          <span className="text-[var(--text-tertiary)]">
-            Источники: iCloud (.ics) + Google Календарь
+        <div className="mt-3 pt-2.5 border-t border-[var(--border)] flex items-center justify-between gap-2 text-[12px]">
+          <span className="text-[var(--text-tertiary)] truncate min-w-0">
+            iCloud (.ics) + Google
           </span>
           <button
             type="button"
             onClick={() => setShowFreeWindows((v) => !v)}
-            className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
+            className={`shrink-0 whitespace-nowrap px-2.5 py-1 rounded-lg font-medium transition-colors ${
               showFreeWindows
                 ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                 : 'bg-[var(--bg-subtle)] text-[var(--text-tertiary)]'
@@ -333,7 +358,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       <section className="space-y-2">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-[14px] font-medium text-[var(--text-secondary)]">
-            Карта дня ({dayCalendar.length} в календаре · {dayTasks.length} задач)
+            Карта дня ({dayCalendar.length} в календаре · {dayTasks.length}{' '}
+            {pluralRu(dayTasks.length, 'задача', 'задачи', 'задач')})
           </h2>
         </div>
 

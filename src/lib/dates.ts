@@ -108,6 +108,15 @@ export function formatDurationRu(mins: number): string {
   return `${m} мин`;
 }
 
+export function pluralRu(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(n) % 100;
+  const n1 = abs % 10;
+  if (abs > 10 && abs < 20) return many;
+  if (n1 > 1 && n1 < 5) return few;
+  if (n1 === 1) return one;
+  return many;
+}
+
 /**
  * Combines iCloud .ics events, synced Google Calendar events, and manual fixed schedule events
  * into a single deduplicated chronological calendar list.

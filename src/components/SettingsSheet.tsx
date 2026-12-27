@@ -1,5 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Bell, CheckCircle2, Eye, EyeOff, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  ClipboardPaste,
+  Eye,
+  EyeOff,
+  Loader2,
+  Pencil,
+  Plus,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import {
   CloudHealthReport,
   CloudSettings,
@@ -7,11 +19,12 @@ import {
   HabitFrequency,
   ThemeMode,
 } from '../types';
-import { fetchCloudHealth, isLocalDirty } from '../lib/storage';
+import { extractSecretKey, fetchCloudHealth, isLocalDirty } from '../lib/storage';
 import { BottomSheet } from './BottomSheet';
 
 interface SettingsSheetProps {
   open: boolean;
+  initialTab?: 'habits' | 'cloud';
   onClose: () => void;
   habits: HabitConfig[];
   icsUrl: string;
@@ -29,6 +42,7 @@ interface SettingsSheetProps {
 
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   open,
+  initialTab,
   onClose,
   habits,
   icsUrl,
@@ -43,7 +57,17 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onSetTheme,
   onTestReminder,
 }) => {
-  const [tab, setTab] = useState<'habits' | 'cloud'>('habits');
+  const [tab, setTab] = useState<'habits' | 'cloud'>(() =>
+    initialTab ?? (settings.secretKey ? 'habits' : 'cloud')
+  );
+  const prevOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setTab(initialTab ?? (settings.secretKey ? 'habits' : 'cloud'));
+    }
+    prevOpenRef.current = open;
+  }, [open, initialTab, settings.secretKey]);
 
   // Habit editor form
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -142,7 +166,10 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const handleSaveCloud = (e: React.FormEvent) => {
     e.preventDefault();
     const nextEp = endpointInput.trim();
-    const nextKey = keyInput.trim();
+    const nextKey = extractSecretKey(keyInput);
+    if (nextKey !== keyInput) {
+      setKeyInput(nextKey);
+    }
     const authChanged = nextEp !== settings.endpointUrl || nextKey !== settings.secretKey;
     if (authChanged && isLocalDirty()) {
       const ok = window.confirm(
@@ -164,6 +191,24 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     });
     setSavedNotice('Настройки сохранены и запущена синхронизация');
     setTimeout(() => setSavedNotice(null), 3000);
+  };
+
+  const handlePasteKey = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      const extracted = extractSecretKey(clip);
+      if (extracted) {
+        setKeyInput(extracted);
+        setSavedNotice('Ключ вставлен — нажмите «Сохранить и синхронизировать»');
+        setTimeout(() => setSavedNotice(null), 3000);
+      } else {
+        setSavedNotice('Буфер обмена пуст');
+        setTimeout(() => setSavedNotice(null), 2500);
+      }
+    } catch {
+      setSavedNotice('Нажмите в поле ключа и выберите «Вставить»');
+      setTimeout(() => setSavedNotice(null), 3000);
+    }
   };
 
   const handleLocalIcsUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -418,15 +463,37 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
                 Секретный ключ доступа (сохраняется в Связке ключей iCloud)
               </label>
-              <input
-                type="password"
-                name="password"
-                autoComplete="current-password"
-                placeholder="Ваш бессрочный ключ синхронизации"
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  name="password"
+                  autoComplete="current-password"
+                  placeholder="Ключ или ссылка входа из Telegram"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text') || '';
+                    if (pasted.includes('#auth=') || pasted.includes('?auth=')) {
+                      e.preventDefault();
+                      setKeyInput(extractSecretKey(pasted));
+                    }
+                  }}
+                  className="flex-1 min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePasteKey()}
+                  className="min-h-[44px] px-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform"
+                >
+                  <ClipboardPaste className="w-4 h-4" strokeWidth={1.75} />
+                  <span>Вставить</span>
+                </button>
+              </div>
+              {!settings.secretKey && (
+                <p className="text-[11.5px] text-[var(--text-tertiary)] mt-1">
+                  Можно вставить ключ или целиком ссылку входа из @enfix_dayhq_bot — сохранится в приложении.
+                </p>
+              )}
             </div>
 
             <div>

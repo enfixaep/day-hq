@@ -102,23 +102,23 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
     <div className="space-y-6 pb-8">
       {/* 1. 14-Day Workload Strip */}
       <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-4">
-        <div className="flex items-center justify-between mb-3">
-          <div>
+        <div className="mb-3">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-[14px] font-medium text-[var(--text)]">
               Нагрузка на 14 дней
             </h2>
-            <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
-              Учитывает пары, слоты задач и вес дедлайнов
-            </p>
+            <div className="flex items-center gap-2.5 text-[11px] text-[var(--text-tertiary)] shrink-0 whitespace-nowrap">
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-[var(--accent)]" /> норма
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-[var(--terra)]" /> перегруз
+              </span>
+            </div>
           </div>
-          <div className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
-            <span className="flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-[var(--accent)]" /> норма
-            </span>
-            <span className="flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-[var(--terra)]" /> перегруз
-            </span>
-          </div>
+          <p className="text-[12px] text-[var(--text-tertiary)] mt-1">
+            Учитывает пары, слоты задач и вес дедлайнов
+          </p>
         </div>
 
         <div className="grid grid-cols-7 gap-1.5 sm:grid-cols-14">

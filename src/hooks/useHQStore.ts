@@ -27,6 +27,7 @@ import {
 import { parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
 import {
+  extractSecretKey,
   isLocalDirty,
   loadCloudSettings,
   loadLocalStateSync,
@@ -70,6 +71,8 @@ export function useHQStore() {
   const restoredIdsRef = useRef<string[]>([]);
   const mutationSeqRef = useRef(0);
   const inFlightRef = useRef(false);
+  const pullInFlightRef = useRef(false);
+  const lastWakeSyncRef = useRef(0);
   const schedulePushRef = useRef<(s: HQState) => void>(() => {});
 
   type UndoRestoreTarget =
@@ -239,7 +242,7 @@ export function useHQStore() {
   );
 
   const syncNow = useCallback(
-    async (overrideSettings?: CloudSettings, pullOnly = false) => {
+    async (overrideSettings?: CloudSettings, pullOnly = false, force = true) => {
       const cfg = overrideSettings ?? settingsRef.current;
       if (!cfg.endpointUrl || !cfg.secretKey) {
         setSyncStatus('local');
@@ -249,33 +252,46 @@ export function useHQStore() {
         setSyncStatus('offline');
         return;
       }
+      if (
+        !force &&
+        (pullInFlightRef.current || inFlightRef.current || Date.now() - lastWakeSyncRef.current < 1500)
+      ) {
+        return;
+      }
       setSyncStatus('syncing');
       setSyncError(null);
       try {
         if (!pullOnly && isLocalDirty() && stateRef.current.revision > 2) {
           await flushPush(stateRef.current, cfg);
+          lastWakeSyncRef.current = Date.now();
           return;
         }
-        const seqBeforePull = mutationSeqRef.current;
-        const resp = await pullCloudState(cfg);
-        if (!resp.ok) {
-          throw new Error(resp.error || 'Неверный ключ или URL');
-        }
-        if (resp.state && mutationSeqRef.current === seqBeforePull) {
-          const remote = normalizeState(resp.state);
-          const merged: HQState = {
-            ...remote,
-            lessonsCache: resp.lessons ?? remote.lessonsCache,
-            lessonsUpdatedAt: resp.lessonsUpdatedAt ?? remote.lessonsUpdatedAt,
-          };
-          if (pullOnly || !isLocalDirty() || merged.revision >= stateRef.current.revision) {
-            setState(merged);
-            saveLocalState(merged);
-            setLocalDirty(false);
+        pullInFlightRef.current = true;
+        try {
+          const seqBeforePull = mutationSeqRef.current;
+          const resp = await pullCloudState(cfg);
+          if (!resp.ok) {
+            throw new Error(resp.error || 'Неверный ключ или URL');
           }
+          if (resp.state && mutationSeqRef.current === seqBeforePull) {
+            const remote = normalizeState(resp.state);
+            const merged: HQState = {
+              ...remote,
+              lessonsCache: resp.lessons ?? remote.lessonsCache,
+              lessonsUpdatedAt: resp.lessonsUpdatedAt ?? remote.lessonsUpdatedAt,
+            };
+            if (pullOnly || !isLocalDirty() || merged.revision >= stateRef.current.revision) {
+              setState(merged);
+              saveLocalState(merged);
+              setLocalDirty(false);
+            }
+          }
+          setSyncStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+        } finally {
+          pullInFlightRef.current = false;
+          lastWakeSyncRef.current = Date.now();
         }
-        setSyncStatus('synced');
-        setLastSyncedAt(new Date().toISOString());
       } catch (err) {
         setSyncStatus(navigator.onLine ? 'error' : 'offline');
         setSyncError(err instanceof Error ? err.message : 'Ошибка подключения');
@@ -288,38 +304,41 @@ export function useHQStore() {
     if (settings.endpointUrl && settings.secretKey) {
       // Always pull-first on fresh mount when revision <= 2 so new tabs/devices never overwrite cloud
       const pullFirst = stateRef.current.revision <= 2;
-      void syncNow(undefined, pullFirst);
+      void syncNow(undefined, pullFirst, true);
     }
     const onOnline = () => {
       if (settingsRef.current.endpointUrl && settingsRef.current.secretKey) {
-        void syncNow();
+        void syncNow(undefined, false, true);
       }
     };
-    const onVis = () => {
+    const onWake = () => {
       if (
-        document.visibilityState === 'visible' &&
-        settingsRef.current.endpointUrl &&
-        settingsRef.current.secretKey
-      ) {
-        void syncNow();
-      }
-    };
-    const pollId = window.setInterval(() => {
-      if (
-        document.visibilityState === 'visible' &&
+        document.visibilityState !== 'hidden' &&
         navigator.onLine &&
         settingsRef.current.endpointUrl &&
         settingsRef.current.secretKey
       ) {
-        void syncNow();
+        void syncNow(undefined, false, false);
       }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        onWake();
+      }
+    };
+    const pollId = window.setInterval(() => {
+      onWake();
     }, 15000);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pageshow', onWake);
+    window.addEventListener('focus', onWake);
     return () => {
       window.clearInterval(pollId);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pageshow', onWake);
+      window.removeEventListener('focus', onWake);
     };
   }, [settings.endpointUrl, settings.secretKey, syncNow]);
 
@@ -1298,20 +1317,26 @@ export function useHQStore() {
 
   const updateCloudSettings = useCallback(
     (patch: Partial<CloudSettings>) => {
+      const normalizedPatch: Partial<CloudSettings> =
+        patch.secretKey !== undefined
+          ? { ...patch, secretKey: extractSecretKey(patch.secretKey) }
+          : patch;
       setSettings((prev) => {
-        const next: CloudSettings = { ...prev, ...patch };
+        const next: CloudSettings = { ...prev, ...normalizedPatch };
         saveCloudSettings(next);
         const keyChanged =
-          patch.secretKey !== undefined && patch.secretKey.trim() !== prev.secretKey.trim();
+          normalizedPatch.secretKey !== undefined &&
+          normalizedPatch.secretKey.trim() !== prev.secretKey.trim();
         const urlChanged =
-          patch.endpointUrl !== undefined && patch.endpointUrl.trim() !== prev.endpointUrl.trim();
+          normalizedPatch.endpointUrl !== undefined &&
+          normalizedPatch.endpointUrl.trim() !== prev.endpointUrl.trim();
         if ((keyChanged || urlChanged) && next.endpointUrl && next.secretKey) {
           if (pushTimerRef.current) {
             window.clearTimeout(pushTimerRef.current);
             pushTimerRef.current = null;
           }
           setLocalDirty(false);
-          void syncNow(next, true);
+          void syncNow(next, true, true);
         } else if (!next.endpointUrl || !next.secretKey) {
           setSyncStatus('local');
         }
