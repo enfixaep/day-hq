@@ -36,7 +36,7 @@ export const App: React.FC = () => {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'habits' | 'cloud'>('habits');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'habits' | 'routines' | 'cloud'>('habits');
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [eveningCheckInOpen, setEveningCheckInOpen] = useState(false);
@@ -52,7 +52,7 @@ export const App: React.FC = () => {
 
   const hasCloudConfig = Boolean(store.settings.endpointUrl && store.settings.secretKey);
   const openSettings = useCallback(
-    (tab?: 'habits' | 'cloud') => {
+    (tab?: 'habits' | 'routines' | 'cloud') => {
       setSettingsInitialTab(tab ?? (hasCloudConfig ? 'habits' : 'cloud'));
       setSettingsOpen(true);
     },
@@ -400,6 +400,7 @@ export const App: React.FC = () => {
               onQuickAdd={store.addQuickItem}
               onToggleTask={store.toggleTask}
               onDeferTask={store.deferTask}
+              onDeferTaskIds={store.deferTaskIdsToTomorrow}
               onMoveTaskToToday={store.moveTaskToToday}
               onSelectTask={(t) => setSelectedTaskId(t.id)}
               onSelectTaskById={(id) => setSelectedTaskId(id)}
@@ -433,6 +434,7 @@ export const App: React.FC = () => {
               onAddDeadline={store.addDeadline}
               onToggleSubtask={store.toggleDeadlineSubtask}
               onScheduleSubtask={store.scheduleDeadlineSubtask}
+              onAppendSubtasks={store.appendDeadlineSubtasks}
               onToggleDone={store.toggleDeadlineDone}
               onDelete={store.deleteDeadline}
             />
@@ -573,6 +575,7 @@ export const App: React.FC = () => {
         onClose={() => setSelectedTaskId(null)}
         onUpdate={store.updateTask}
         onToggleDone={store.toggleTask}
+        onToggleStar={store.toggleTaskStar}
         onDefer={store.deferTask}
         onDelete={store.deleteTask}
       />
@@ -589,12 +592,16 @@ export const App: React.FC = () => {
         initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
         habits={store.state.habits}
+        routines={store.state.routines || []}
         icsUrl={store.state.icsUrl || ''}
         extraIcsUrl={store.state.extraIcsUrl || ''}
         settings={store.settings}
         onSaveHabit={store.saveHabit}
         onToggleHabitHidden={store.toggleHabitHidden}
         onDeleteHabit={store.deleteHabit}
+        onSaveRoutine={store.saveRoutine}
+        onToggleRoutineEnabled={store.toggleRoutineEnabled}
+        onDeleteRoutine={store.deleteRoutine}
         onSaveCalendarUrls={store.setCalendarUrls}
         onImportIcsFile={store.importIcsTextLocally}
         onUpdateCloudSettings={store.updateCloudSettings}

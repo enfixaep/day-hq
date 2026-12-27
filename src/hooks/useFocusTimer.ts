@@ -42,7 +42,9 @@ function playGentleChime() {
   }
 }
 
-export function useFocusTimer(onFocusCompleted: () => void): FocusTimerController {
+export function useFocusTimer(
+  onFocusCompleted: (taskId: string | null, mins: number) => void
+): FocusTimerController {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeTaskTitle, setActiveTaskTitle] = useState('');
   const [presetMins, setPresetMins] = useState<FocusPresetMins>(25);
@@ -50,6 +52,10 @@ export function useFocusTimer(onFocusCompleted: () => void): FocusTimerControlle
   const [running, setRunning] = useState(false);
   const [focusDoneBanner, setFocusDoneBanner] = useState(false);
   const endTimestampRef = useRef<number | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+  activeTaskIdRef.current = activeTaskId;
+  const presetMinsRef = useRef<FocusPresetMins>(25);
+  presetMinsRef.current = presetMins;
 
   useEffect(() => {
     if (!running) return;
@@ -67,7 +73,7 @@ export function useFocusTimer(onFocusCompleted: () => void): FocusTimerControlle
         } catch {
           // ignore
         }
-        onFocusCompleted();
+        onFocusCompleted(activeTaskIdRef.current, presetMinsRef.current);
       }
     };
     const id = window.setInterval(tick, 500);

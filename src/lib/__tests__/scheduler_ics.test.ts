@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { parseICSLessons } from '../ics';
 import {
   compute14DayWorkload,
+  computeDayRealism,
   computeFreeWindowsForDay,
   findNextSlot,
   findSmartSlotForDay,
   getUnifiedCalendarEvents,
+  materializeRoutinesForDates,
   planBatchDeferral,
   pluralRu,
 } from '../dates';
 import { parseNaturalRussianTask } from '../nlp';
 import { extractSecretKey, normalizeState } from '../storage';
+import { STUDIO_DEADLINE_TEMPLATES } from '../studioTemplates';
 
 describe('RFC 5545 iCloud .ics parser', () => {
   it('expands weekly RRULE classes and respects EXDATE cancellations', () => {
@@ -289,5 +292,71 @@ describe('Smart free-window slot scheduler', () => {
     expect(pluralRu(21, 'задача', 'задачи', 'задач')).toBe('задача');
     expect(pluralRu(22, 'задача', 'задачи', 'задач')).toBe('задачи');
     expect(pluralRu(25, 'задача', 'задачи', 'задач')).toBe('задач');
+  });
+
+  it('provides studio deadline templates and pre-flight checklist items', () => {
+    expect(STUDIO_DEADLINE_TEMPLATES.submission.size).toBe('L');
+    expect(STUDIO_DEADLINE_TEMPLATES.submission.subtasks.length).toBeGreaterThanOrEqual(5);
+    expect(STUDIO_DEADLINE_TEMPLATES.preflight.subtasks.some((s) => s.includes('300 DPI'))).toBe(true);
+    expect(STUDIO_DEADLINE_TEMPLATES.preflight.subtasks.some((s) => s.includes('CMYK'))).toBe(true);
+  });
+
+  it('detects overload in computeDayRealism and protects starred focus tasks first', () => {
+    const day = '2026-12-28';
+    const now = new Date(2026, 11, 28, 19, 0, 0); // remaining waking time ~3h15m (195m)
+    const tasks = [
+      {
+        id: 't-star',
+        title: 'Главный чертёж',
+        tag: 'Учёба' as const,
+        date: day,
+        startTime: '20:00',
+        endTime: '22:00',
+        done: false,
+        starred: true,
+        subtasks: [],
+        createdAt: '2026-12-28T00:00:00Z',
+      },
+      {
+        id: 't-regular',
+        title: 'Мелкое дело',
+        tag: 'Быт' as const,
+        date: day,
+        startTime: '19:30',
+        endTime: '21:30',
+        done: false,
+        starred: false,
+        subtasks: [],
+        createdAt: '2026-12-28T00:00:00Z',
+      },
+    ];
+    const realism = computeDayRealism(day, [], tasks, now);
+    expect(realism.overloadMins).toBeGreaterThanOrEqual(30);
+    expect(realism.overflowTaskIds).toEqual(['t-regular']);
+  });
+
+  it('materializes enabled routines for matching weekdays and respects deletedIds tombstones', () => {
+    const routines = [
+      {
+        id: 'gym',
+        title: 'Тренировка в зале',
+        tag: 'Зал' as const,
+        daysOfWeek: [1, 3, 5], // Mon, Wed, Fri
+        startTime: '18:30',
+        endTime: '19:45',
+        enabled: true,
+      },
+    ];
+    // 2026-12-28 is Monday (1), 2026-12-29 is Tuesday (2), 2026-12-30 is Wednesday (3)
+    const created = materializeRoutinesForDates(
+      routines,
+      [],
+      ['tsk-rt-gym-2026-12-30'],
+      ['2026-12-28', '2026-12-29', '2026-12-30'],
+      '2026-12-28T06:00:00.000Z'
+    );
+    expect(created).toHaveLength(1);
+    expect(created[0].id).toBe('tsk-rt-gym-2026-12-28');
+    expect(created[0].date).toBe('2026-12-28');
   });
 });

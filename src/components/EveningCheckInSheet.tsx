@@ -1,7 +1,7 @@
 import React from 'react';
-import { ArrowRight, Check } from 'lucide-react';
+import { ArrowRight, Check, Star } from 'lucide-react';
 import { HabitConfig, ScheduledTask } from '../types';
-import { todayISO } from '../lib/dates';
+import { formatDurationRu, todayISO } from '../lib/dates';
 import { BottomSheet } from './BottomSheet';
 
 interface EveningCheckInSheetProps {
@@ -29,6 +29,7 @@ export const EveningCheckInSheet: React.FC<EveningCheckInSheetProps> = ({
   const todayTasks = tasks.filter((t) => t.date === today);
   const doneCount = todayTasks.filter((t) => t.done).length;
   const openTasks = todayTasks.filter((t) => !t.done);
+  const todayFocusMins = todayTasks.reduce((acc, t) => acc + (t.focusMinutes || 0), 0);
   const pct = todayTasks.length > 0 ? Math.round((doneCount / todayTasks.length) * 100) : 100;
 
   const todayHabitIds = habitLogs[today] || [];
@@ -52,6 +53,11 @@ export const EveningCheckInSheet: React.FC<EveningCheckInSheetProps> = ({
               className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
             />
           </div>
+          {todayFocusMins > 0 && (
+            <div className="mt-2 font-mono-num text-[12px] text-[var(--text-secondary)]">
+              Фокус сегодня: {formatDurationRu(todayFocusMins)}
+            </div>
+          )}
         </div>
 
         {/* Remaining habits */}
@@ -95,6 +101,12 @@ export const EveningCheckInSheet: React.FC<EveningCheckInSheetProps> = ({
                       <span className="h-5 w-5 rounded-full border border-[var(--border-strong)] flex items-center justify-center shrink-0">
                         {t.done && <Check className="w-3 h-3" strokeWidth={2.5} />}
                       </span>
+                      {t.starred && (
+                        <Star
+                          className="w-3.5 h-3.5 text-[var(--warn)] fill-current shrink-0"
+                          strokeWidth={1.75}
+                        />
+                      )}
                       <span className="text-[14px] text-[var(--text)] truncate">{t.title}</span>
                     </span>
                     {t.startTime && (

@@ -5,9 +5,11 @@ import {
   addDaysISO,
   compute14DayWorkload,
   daysUntil,
+  formatDurationRu,
   formatShortDay,
   todayISO,
 } from '../lib/dates';
+import { STUDIO_DEADLINE_TEMPLATES, StudioTemplateKey } from '../lib/studioTemplates';
 import { BottomSheet } from './BottomSheet';
 
 const SIZE_META: Record<DeadlineSize, { label: string; badge: string; hint: string }> = {
@@ -55,6 +57,7 @@ interface DeadlinesViewProps {
   }) => void;
   onToggleSubtask: (deadlineId: string, subtaskId: string) => void;
   onScheduleSubtask: (deadlineId: string, subtaskId: string) => void;
+  onAppendSubtasks: (deadlineId: string, titles: string[]) => void;
   onToggleDone: (deadlineId: string) => void;
   onDelete: (deadlineId: string) => void;
 }
@@ -66,6 +69,7 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
   onAddDeadline,
   onToggleSubtask,
   onScheduleSubtask,
+  onAppendSubtasks,
   onToggleDone,
   onDelete,
 }) => {
@@ -96,6 +100,21 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
     setSubject('');
     setSubtasksText('');
     setAddOpen(false);
+  };
+
+  const applyTemplate = (key: StudioTemplateKey) => {
+    const tpl = STUDIO_DEADLINE_TEMPLATES[key];
+    if (key === 'submission') setSize('L');
+    const currentLines = subtasksText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const existing = new Set(currentLines.map((s) => s.toLowerCase()));
+    const merged = [...currentLines];
+    for (const st of tpl.subtasks) {
+      if (!existing.has(st.toLowerCase())) merged.push(st);
+    }
+    setSubtasksText(merged.join('\n'));
   };
 
   return (
@@ -253,6 +272,11 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                         >
                           {dl.dueDate} · {dueLabel}
                         </span>
+                        {(dl.focusMinutes || 0) > 0 && (
+                          <span className="font-mono-num px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
+                            Факт: {formatDurationRu(dl.focusMinutes || 0)}
+                          </span>
+                        )}
                       </div>
 
                       <button
@@ -346,7 +370,20 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                           </div>
                         ))
                       )}
-                      <div className="pt-1 flex justify-end">
+                      <div className="pt-1 flex items-center justify-between gap-2">
+                        {!dl.done ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAppendSubtasks(dl.id, STUDIO_DEADLINE_TEMPLATES.preflight.subtasks)
+                            }
+                            className="min-h-[36px] text-[12px] font-medium text-[var(--accent)] px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] active:scale-95 transition-transform"
+                          >
+                            + Pre-flight печати
+                          </button>
+                        ) : (
+                          <span />
+                        )}
                         <button
                           type="button"
                           onClick={() => onDelete(dl.id)}
@@ -440,9 +477,23 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-              Этапы (каждый с новой строки, опционально)
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+              <label className="text-[12px] font-medium text-[var(--text-secondary)]">
+                Этапы (каждый с новой строки)
+              </label>
+              <div className="flex items-center gap-1">
+                {(['submission', 'model', 'preflight'] as StudioTemplateKey[]).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => applyTemplate(key)}
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"
+                  >
+                    + {key === 'submission' ? 'Курсовой' : key === 'model' ? 'Макет' : 'Pre-flight'}
+                  </button>
+                ))}
+              </div>
+            </div>
             <textarea
               rows={3}
               placeholder={'Черновой план в AutoCAD\nМодель в SketchUp / Revit\nПодача в Illustrator'}

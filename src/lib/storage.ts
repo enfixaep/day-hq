@@ -235,6 +235,7 @@ export function normalizeState(s: Partial<HQState>): HQState {
     gcalEventsCache: Array.isArray(s.gcalEventsCache) ? s.gcalEventsCache : [],
     customEvents: Array.isArray(s.customEvents) ? s.customEvents : [],
     memory: Array.isArray(s.memory) ? s.memory : [],
+    routines: Array.isArray(s.routines) ? s.routines : [],
     deletedIds: Array.isArray(s.deletedIds) ? s.deletedIds.slice(-300) : [],
     lessonsUpdatedAt: s.lessonsUpdatedAt,
     agentLogs: Array.isArray(s.agentLogs) ? s.agentLogs : [],

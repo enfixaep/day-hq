@@ -49,6 +49,12 @@ export interface ScheduledTask {
   endTime?: string;
   done: boolean;
   doneAt?: string;
+  /** 1-3 daily top focus priorities */
+  starred?: boolean;
+  /** Logged real focus minutes from Focus Timer */
+  focusMinutes?: number;
+  /** Optional recurring routine ID */
+  routineId?: string;
   notes?: string;
   subtasks: Subtask[];
   deadlineId?: string;
@@ -67,8 +73,22 @@ export interface DeadlineItem {
   size: DeadlineSize;
   subtasks: Subtask[];
   done: boolean;
+  /** Accumulated real focus minutes from linked tasks */
+  focusMinutes?: number;
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface RoutineRule {
+  id: string;
+  title: string;
+  tag: TaskTag;
+  /** 0=Sun .. 6=Sat (matches Date.getDay()) */
+  daysOfWeek: number[];
+  startTime: string;
+  endTime: string;
+  enabled: boolean;
   updatedAt?: string;
 }
 
@@ -135,6 +155,8 @@ export interface HQState {
   customEvents?: LessonBlock[];
   /** Persistent long-term personal memory shared with @enfix_dayhq_bot (up to 250 facts) */
   memory?: MemoryFact[];
+  /** Recurring routine rules materialized daily */
+  routines?: RoutineRule[];
   /** Rolling tombstone IDs (last 300) preventing stale-device resurrections */
   deletedIds?: string[];
   lessonsUpdatedAt?: string;

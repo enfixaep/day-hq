@@ -133,7 +133,7 @@ function doGet(e) {
       });
       return jsonResponse({
         ok: true,
-        version: 11,
+        version: 12,
         reminderLeadMins: 60,
         reminderWindowMins: [35, 68],
         serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
@@ -159,7 +159,7 @@ function doGet(e) {
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
-      version: 11,
+      version: 12,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -216,7 +216,7 @@ function doPost(e) {
     });
     return jsonResponse({
       ok: true,
-      version: 11,
+      version: 12,
       reminderLeadMins: 60,
       reminderWindowMins: [35, 68],
       serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
@@ -244,7 +244,7 @@ function doPost(e) {
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
-      version: 11,
+      version: 12,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -442,6 +442,7 @@ function doPost(e) {
       });
       const mergedInbox = mergeEntityArray(current.inbox, incoming.inbox, deletedMap, stripDemo);
       const mergedHabits = mergeEntityArray(current.habits, incoming.habits, deletedMap, false);
+      const mergedRoutines = mergeEntityArray(current.routines, incoming.routines, deletedMap, false);
       const mergedMemory = mergeEntityArray(current.memory, incoming.memory, deletedMap, false).slice(
         -MAX_MEMORY_FACTS
       );
@@ -529,6 +530,7 @@ function doPost(e) {
         habitLogsUpdatedAt: mergedHabitTs,
         customEvents: mergedCustomEvents,
         memory: mergedMemory,
+        routines: mergedRoutines,
         deletedIds: cleanDeletedList.slice(-300),
         gcalEventsCache: mergedGcal,
         gcalUpdatedAt: current.gcalUpdatedAt,
@@ -563,7 +565,7 @@ function doPost(e) {
       delete responseState.agentLogs;
       return jsonResponse({
         ok: true,
-        version: 11,
+        version: 12,
         revision: mergedState.revision,
         state: responseState,
         inbox: mergedState.inbox,
@@ -1045,7 +1047,16 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
         data: audioBase64,
       },
     });
-    parts.push({ text: 'Расшифруй голосовое сообщение на русском и верни JSON по схеме выше.' });
+    if (String(audioMime).indexOf('image/') === 0) {
+      parts.push({
+        text:
+          'Проанализируй изображение (фото объявления, расписания, правок преподавателя или списка дел)' +
+          (text ? ' и подпись пользователя: ' + String(text) : '') +
+          '. Извлеки все задачи, события или дедлайны и верни JSON по схеме выше.',
+      });
+    } else {
+      parts.push({ text: 'Расшифруй голосовое сообщение на русском и верни JSON по схеме выше.' });
+    }
   } else {
     parts.push({ text: 'Сообщение пользователя: ' + String(text || '') });
   }
@@ -1700,6 +1711,13 @@ function setupTelegramAndTriggers() {
   const hookUrl = String(webUrl).trim() + '?tg=' + encodeURIComponent(tgSecret);
 
   tgApi(cfg.telegramBotToken, 'setWebhook', { url: hookUrl });
+  tgApi(cfg.telegramBotToken, 'setChatMenuButton', {
+    menu_button: {
+      type: 'web_app',
+      text: 'Штаб дня',
+      web_app: { url: 'https://enfixaep.github.io/day-hq/' },
+    },
+  });
   tgApi(cfg.telegramBotToken, 'setMyCommands', {
     commands: [
       { command: 'today', description: 'План и расписание на сегодня' },
@@ -2046,6 +2064,59 @@ function generateDefaultSubtasksForDeadline(title, size) {
   ];
 }
 
+function materializeRoutinesCloud(state, cfg, dateIsos) {
+  const routines = Array.isArray(state.routines) ? state.routines : [];
+  if (!routines.length) return 0;
+  state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
+  const existingMap = {};
+  state.tasks.forEach(function (t) {
+    if (t && t.id) existingMap[t.id] = true;
+  });
+  const deletedMap = {};
+  (state.deletedIds || []).forEach(function (d) {
+    if (d) deletedMap[d] = true;
+  });
+
+  const nowIso = new Date().toISOString();
+  let createdCount = 0;
+
+  routines.forEach(function (r) {
+    if (!r || !r.enabled || !Array.isArray(r.daysOfWeek) || !r.daysOfWeek.length) return;
+    (dateIsos || []).forEach(function (dateIso) {
+      const dow = parseIsoLocalDay(dateIso).getDay();
+      if (r.daysOfWeek.indexOf(dow) === -1) return;
+      const id = 'tsk-rt-' + r.id + '-' + dateIso;
+      if (existingMap[id] || deletedMap[id]) return;
+      existingMap[id] = true;
+      const icRes = icloudPutEvent(cfg, {
+        uid: id,
+        title: '▫️ ' + r.title,
+        date: dateIso,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        description: 'Рутина (' + (r.tag || 'Учёба') + ') · Штаб дня',
+      });
+      state.tasks.push({
+        id: id,
+        title: r.title,
+        tag: r.tag || 'Учёба',
+        date: dateIso,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        done: false,
+        subtasks: [],
+        routineId: r.id,
+        icloudUid: icRes && icRes.ok ? icRes.icloudUid : id,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      createdCount++;
+    });
+  });
+
+  return createdCount;
+}
+
 /**
  * Утренняя сводка дня (06:00) + доразбор, если что-то всё же лежало во Входящих (или по /plan).
  */
@@ -2057,10 +2128,12 @@ function runCloudTriageInternal(sendTelegramReport, skipInbox) {
     const state = readDriveState();
     const now = new Date();
     const todayIso = fmtISO(now);
+    const tomorrowIso = fmtISO(addDaysDate(now, 1));
     const icsInfo = getCombinedIcsLessons(state, false);
     const lessons = icsInfo.lessons;
     state.lessonsCache = lessons;
     state.lessonsUpdatedAt = icsInfo.updatedAt;
+    materializeRoutinesCloud(state, cfg, [todayIso, tomorrowIso]);
 
     const pendingInbox = skipInbox ? [] : (state.inbox || []).slice();
     const startedAt = Date.now();
@@ -2231,10 +2304,22 @@ function pruneOldReminderKeys(todayIso) {
   try {
     const props = PropertiesService.getScriptProperties();
     const all = props.getProperties();
+    const cutoffMs = Date.now() - 86400000;
     Object.keys(all).forEach(function (k) {
       const m = k.match(/^rem60_(\d{4}-\d{2}-\d{2})_/);
       if (m && m[1] < todayIso) {
         props.deleteProperty(k);
+        return;
+      }
+      if (k.indexOf('snz_') === 0) {
+        try {
+          const parsed = JSON.parse(all[k] || '{}');
+          if (!parsed.dueMs || parsed.dueMs < cutoffMs) {
+            props.deleteProperty(k);
+          }
+        } catch (_) {
+          props.deleteProperty(k);
+        }
       }
     });
   } catch (e) {
@@ -2415,6 +2500,104 @@ function buildHabitsKeyboard(state, todayIso) {
   return { inline_keyboard: inline_keyboard };
 }
 
+function buildReminderKeyboard(kind, itemId) {
+  if (!kind || !itemId) return null;
+  if (kind === 'tk') {
+    return {
+      inline_keyboard: [
+        [
+          { text: '✅ Готово', callback_data: 'done:tk:' + itemId },
+          { text: '⏰ +15 мин', callback_data: 'snz:tk:' + itemId },
+        ],
+        [{ text: '📅 На завтра', callback_data: 'mvt:tk:' + itemId }],
+      ],
+    };
+  }
+  if (kind === 'ev') {
+    return {
+      inline_keyboard: [
+        [
+          { text: '⏰ +15 мин', callback_data: 'snz:ev:' + itemId },
+          { text: '📅 На завтра', callback_data: 'mvt:ev:' + itemId },
+        ],
+      ],
+    };
+  }
+  return {
+    inline_keyboard: [[{ text: '⏰ +15 мин', callback_data: 'snz:ls:' + itemId }]],
+  };
+}
+
+function getOrCreateSubfolder(parentFolder, name) {
+  const it = parentFolder.getFoldersByName(name);
+  if (it && it.hasNext()) return it.next();
+  return parentFolder.createFolder(name);
+}
+
+function savePortfolioPhotoToDrive(token, fileId, caption, state) {
+  const info = tgApi(token, 'getFile', { file_id: fileId });
+  if (!info || !info.ok || !info.result || !info.result.file_path) {
+    return { ok: false, error: 'Не удалось получить файл из Telegram' };
+  }
+  const fileUrl = 'https://api.telegram.org/file/bot' + token + '/' + info.result.file_path;
+  const resp = UrlFetchApp.fetch(fileUrl, { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) {
+    return { ok: false, error: 'Ошибка загрузки фото: HTTP ' + resp.getResponseCode() };
+  }
+
+  const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+  const parents = stateFile.getParents();
+  if (!parents || !parents.hasNext()) {
+    return { ok: false, error: 'Не найдена папка Штаба дня на Google Диске' };
+  }
+  const rootFolder = parents.next();
+  const portfolioRoot = getOrCreateSubfolder(rootFolder, 'Портфолио');
+
+  const cleanedCaption = String(caption || '')
+    .replace(/(?:^|\s)#?портфолио(?=$|[\s:.,—-])/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let projectName = 'Общее';
+  let noteSlug = '';
+  if (cleanedCaption) {
+    const split = cleanedCaption.split(/\s*[—–-]\s*|\n/);
+    const cand = String(split[0] || '').trim().replace(/[\\/:*?"<>|]/g, '').slice(0, 48);
+    if (cand) projectName = cand;
+    if (split.length > 1) {
+      noteSlug = String(split.slice(1).join(' ')).trim().replace(/[\\/:*?"<>|]/g, '').slice(0, 40);
+    }
+  }
+
+  const projFolder = getOrCreateSubfolder(portfolioRoot, projectName);
+  const now = new Date();
+  const stamp = fmtISO(now) + '_' + fmtHHMM(now).replace(':', '');
+  const fileName = stamp + (noteSlug ? '_' + noteSlug.replace(/\s+/g, '_') : '') + '.jpg';
+  const blob = resp.getBlob().setName(fileName);
+  const created = projFolder.createFile(blob);
+
+  if (state) {
+    state.agentLogs = [
+      {
+        id: uid('alog'),
+        timestamp: now.toISOString(),
+        summary: 'Портфолио (' + projectName + '): ' + fileName,
+        details: cleanedCaption || 'Сохранено фото из Telegram',
+      },
+    ].concat((state.agentLogs || []).slice(0, 24));
+    state.revision = (state.revision || 1) + 1;
+    state.updatedAt = now.toISOString();
+    writeDriveState(state);
+  }
+
+  return {
+    ok: true,
+    folderName: projectName,
+    fileName: fileName,
+    fileUrl: typeof created.getUrl === 'function' ? created.getUrl() : '',
+  };
+}
+
 function buildItemQuickActionsKeyboard(placedItem) {
   if (!placedItem || !placedItem.id) return null;
   const k = placedItem.kind === 'event' ? 'ev' : placedItem.kind === 'task' ? 'tk' : placedItem.kind === 'deadline' ? 'dl' : '';
@@ -2479,8 +2662,101 @@ function handleTelegramUpdate(upd, cfg) {
         return;
       }
 
-      // Быстрые кнопки под добавленной записью: del / inb / mvt
+      // Быстрые кнопки под добавленной записью и напоминаниями: done / snz / del / inb / mvt
       const parts = data.split(':');
+      if (parts.length === 3 && parts[0] === 'done' && parts[1] === 'tk') {
+        const itemId = parts[2];
+        const nowIso = new Date().toISOString();
+        let doneTitle = '';
+        (state.tasks || []).forEach(function (t) {
+          if (t.id === itemId) {
+            t.done = true;
+            t.doneAt = nowIso;
+            t.updatedAt = nowIso;
+            doneTitle = t.title;
+            if (t.icloudUid && t.startTime && t.endTime) {
+              icloudPutEvent(cfg, {
+                uid: t.icloudUid,
+                title: '▫️ ' + t.title,
+                date: t.date,
+                startTime: t.startTime,
+                endTime: t.endTime,
+                description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
+                skipAlarms: true,
+              });
+            }
+          }
+        });
+        state.revision = (state.revision || 1) + 1;
+        state.updatedAt = nowIso;
+        writeDriveState(state);
+        tgApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: cb.message.message_id,
+          text: '✅ Выполнено: «' + (doneTitle || 'задача') + '»',
+        });
+        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Отмечено выполненным' });
+        return;
+      }
+
+      if (parts.length === 3 && parts[0] === 'snz') {
+        const kind = parts[1];
+        const itemId = parts[2];
+        let title = 'Напоминание';
+        let startTime = '';
+        let endTime = '';
+        let label = 'Штаб дня';
+        if (kind === 'tk') {
+          (state.tasks || []).forEach(function (t) {
+            if (t.id === itemId) {
+              title = t.title;
+              startTime = t.startTime || '';
+              endTime = t.endTime || '';
+              label = 'Слот · ' + (t.tag || 'Учёба');
+            }
+          });
+        } else if (kind === 'ev') {
+          (state.customEvents || []).forEach(function (e) {
+            if (e.id === itemId) {
+              title = e.title;
+              startTime = e.startTime || '';
+              endTime = e.endTime || '';
+              label = 'Календарь';
+            }
+          });
+        } else {
+          (state.lessonsCache || []).forEach(function (l) {
+            if (l.id === itemId) {
+              title = l.title;
+              startTime = l.startTime || '';
+              endTime = l.endTime || '';
+              label = 'Пара · iCloud';
+            }
+          });
+        }
+        const dueMs = Date.now() + 15 * 60000;
+        const props = PropertiesService.getScriptProperties();
+        props.setProperty(
+          'snz_' + dueMs + '_' + kind + '_' + itemId,
+          JSON.stringify({
+            dueMs: dueMs,
+            kind: kind,
+            id: itemId,
+            title: title,
+            startTime: startTime,
+            endTime: endTime,
+            label: label,
+          })
+        );
+        tgApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: cb.message.message_id,
+          text: '⏰ Напомню ещё раз через 15 минут: «' + title + '»',
+        });
+        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Отложено на 15 мин' });
+        return;
+      }
+
       if (parts.length === 3 && (parts[0] === 'del' || parts[0] === 'inb' || parts[0] === 'mvt')) {
         const act = parts[0];
         const kind = parts[1];
@@ -2743,12 +3019,54 @@ function handleTelegramUpdate(upd, cfg) {
     return;
   }
 
-  // --- ГОЛОСОВОЕ ИЛИ ОБЫЧНОЕ ТЕКСТОВОЕ СООБЩЕНИЕ -> МГНОВЕННЫЙ ИИ-РАЗБОР + ICLOUD ---
+  // --- ФОТО (ПОРТФОЛИО НА GOOGLE ДИСК ИЛИ GEMINI VISION), ГОЛОСОВОЕ ИЛИ ТЕКСТ ---
   let audioB64 = null;
   let audioMime = null;
   let inputText = text;
+  let isPhotoInput = false;
 
-  if (msg.voice && msg.voice.file_id) {
+  if (msg.photo && msg.photo.length > 0) {
+    const bestPhoto = msg.photo[msg.photo.length - 1];
+    const caption = String(msg.caption || '').trim();
+    const isPortfolio = /(?:^|\s)#?портфолио(?=$|[\s:.,—-])/i.test(caption);
+    if (isPortfolio) {
+      tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'upload_photo' });
+      const lockPort = LockService.getScriptLock();
+      lockPort.waitLock(15000);
+      try {
+        const stPort = readDriveState();
+        const saved = savePortfolioPhotoToDrive(token, bestPhoto.file_id, caption, stPort);
+        if (saved.ok) {
+          tgSend(
+            token,
+            chatId,
+            '🎨 *Сохранено в портфолио* (Google Диск)\n📁 Папка: *Портфолио / ' +
+              saved.folderName +
+              '*\n📄 Файл: `' +
+              saved.fileName +
+              '`' +
+              (saved.fileUrl ? '\n🔗 ' + saved.fileUrl : ''),
+            null
+          );
+        } else {
+          tgSend(token, chatId, '⚠️ Не удалось сохранить в портфолио: ' + (saved.error || 'ошибка'), null);
+        }
+      } finally {
+        lockPort.releaseLock();
+      }
+      return;
+    }
+
+    tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' });
+    audioB64 = downloadTelegramFileBase64(token, bestPhoto.file_id);
+    audioMime = 'image/jpeg';
+    inputText = caption;
+    isPhotoInput = true;
+    if (!audioB64) {
+      tgSend(token, chatId, '⚠️ Не удалось скачать фото. Попробуй ещё раз.', null);
+      return;
+    }
+  } else if (msg.voice && msg.voice.file_id) {
     tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' });
     audioB64 = downloadTelegramFileBase64(token, msg.voice.file_id);
     audioMime = msg.voice.mime_type || 'audio/ogg';
@@ -2805,7 +3123,7 @@ function handleTelegramUpdate(upd, cfg) {
       inputText,
       audioB64,
       audioMime,
-      audioB64 ? 'Telegram-голос' : 'Telegram',
+      isPhotoInput ? 'Telegram-фото' : audioB64 ? 'Telegram-голос' : 'Telegram',
       replyContext,
       preClassifiedTg
     );
@@ -2821,7 +3139,9 @@ function handleTelegramUpdate(upd, cfg) {
     }
 
     const replyLines = [];
-    if (audioB64 && res.transcript) {
+    if (isPhotoInput) {
+      replyLines.push('🖼 _Распознано с фото_\n');
+    } else if (audioB64 && res.transcript) {
       replyLines.push('🎙 _«' + res.transcript + '»_\n');
     }
 
@@ -2914,6 +3234,36 @@ function checkUpcomingSlotsTrigger() {
   const lessons = getCombinedIcsLessons(state, false).lessons;
   const props = PropertiesService.getScriptProperties();
 
+  // 1. Проверяем отложенные напоминания (+15 мин Snooze)
+  const allProps = props.getProperties();
+  const nowMs = Date.now();
+  Object.keys(allProps).forEach(function (k) {
+    if (k.indexOf('snz_') !== 0) return;
+    try {
+      const snz = JSON.parse(allProps[k] || '{}');
+      if (snz.dueMs && nowMs >= snz.dueMs) {
+        const timeRange = snz.startTime
+          ? ' (' + snz.startTime + (snz.endTime ? '–' + snz.endTime : '') + ')'
+          : '';
+        const resSnz = tgSend(
+          cfg.telegramBotToken,
+          cfg.telegramChatId,
+          '⏰ *Повторное напоминание' +
+            timeRange +
+            '*\n' +
+            (snz.title || 'Задача') +
+            '\n_' +
+            (snz.label || 'Штаб дня') +
+            '_',
+          buildReminderKeyboard(snz.kind, snz.id)
+        );
+        if (resSnz && resSnz.ok) props.deleteProperty(k);
+      }
+    } catch (_) {
+      props.deleteProperty(k);
+    }
+  });
+
   const itemsToCheck = [];
 
   function collectForDay(dayIso, dayOffsetMins) {
@@ -2921,6 +3271,7 @@ function checkUpcomingSlotsTrigger() {
       if (e.date === dayIso && e.startTime) {
         itemsToCheck.push({
           id: e.id,
+          kind: 'ev',
           date: dayIso,
           title: e.title,
           location: e.location || '',
@@ -2936,6 +3287,7 @@ function checkUpcomingSlotsTrigger() {
       if (t.date === dayIso && !t.done && t.startTime) {
         itemsToCheck.push({
           id: t.id,
+          kind: 'tk',
           date: dayIso,
           title: t.title,
           location: '',
@@ -2951,6 +3303,7 @@ function checkUpcomingSlotsTrigger() {
       if (l.date === dayIso && l.startTime) {
         itemsToCheck.push({
           id: l.id,
+          kind: 'ls',
           date: dayIso,
           title: l.title,
           location: l.location || '',
@@ -2994,7 +3347,7 @@ function checkUpcomingSlotsTrigger() {
             '\n_' +
             item.label +
             '_',
-          null
+          buildReminderKeyboard(item.kind, item.id)
         );
         if (sentRes && sentRes.ok) props.setProperty(sentKey, '1');
       }

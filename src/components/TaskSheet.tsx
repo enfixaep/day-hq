@@ -8,10 +8,11 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { ScheduledTask, TaskTag } from '../types';
-import { timeToMinutes } from '../lib/dates';
+import { formatDurationRu, timeToMinutes } from '../lib/dates';
 import { FocusTimerController } from '../hooks/useFocusTimer';
 import { BottomSheet } from './BottomSheet';
 
@@ -23,6 +24,7 @@ interface TaskSheetProps {
   onClose: () => void;
   onUpdate: (taskId: string, patch: Partial<ScheduledTask>) => void;
   onToggleDone: (taskId: string) => void;
+  onToggleStar: (taskId: string) => void;
   onDefer: (taskId: string, target: 'tomorrow' | 'inbox') => void;
   onDelete: (taskId: string) => void;
 }
@@ -33,6 +35,7 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
   onClose,
   onUpdate,
   onToggleDone,
+  onToggleStar,
   onDefer,
   onDelete,
 }) => {
@@ -146,7 +149,22 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap">
+            <button
+              type="button"
+              onClick={() => onToggleStar(task.id)}
+              className={`px-2.5 py-1.5 rounded-lg text-[12px] font-medium flex items-center gap-1 transition-colors ${
+                task.starred
+                  ? 'bg-[var(--warn-soft)] text-[var(--warn)]'
+                  : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+              }`}
+            >
+              <Star
+                className={`w-3.5 h-3.5 ${task.starred ? 'fill-current' : ''}`}
+                strokeWidth={1.75}
+              />
+              <span>Фокус</span>
+            </button>
             {TAGS.map((tg) => (
               <button
                 key={tg}
@@ -169,10 +187,17 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
 
         {/* Shared Global Focus Timer */}
         <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-4">
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[13px] font-medium text-[var(--text-secondary)]">
-              Фокус-таймер
-            </span>
+          <div className="flex items-center justify-between mb-3 gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                Фокус-таймер
+              </span>
+              {(task.focusMinutes || 0) > 0 && (
+                <span className="font-mono-num text-[11.5px] px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
+                  Факт: {formatDurationRu(task.focusMinutes || 0)}
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1">
               {([10, 25, 45] as const).map((m) => (
                 <button

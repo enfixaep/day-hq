@@ -17,6 +17,8 @@ import {
   CloudSettings,
   HabitConfig,
   HabitFrequency,
+  RoutineRule,
+  TaskTag,
   ThemeMode,
 } from '../types';
 import { extractSecretKey, fetchCloudHealth, isLocalDirty } from '../lib/storage';
@@ -24,15 +26,19 @@ import { BottomSheet } from './BottomSheet';
 
 interface SettingsSheetProps {
   open: boolean;
-  initialTab?: 'habits' | 'cloud';
+  initialTab?: 'habits' | 'routines' | 'cloud';
   onClose: () => void;
   habits: HabitConfig[];
+  routines: RoutineRule[];
   icsUrl: string;
   extraIcsUrl: string;
   settings: CloudSettings;
   onSaveHabit: (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => void;
   onToggleHabitHidden: (habitId: string) => void;
   onDeleteHabit: (habitId: string) => void;
+  onSaveRoutine: (routine: Omit<RoutineRule, 'id'> & { id?: string }) => void;
+  onToggleRoutineEnabled: (routineId: string) => void;
+  onDeleteRoutine: (routineId: string) => void;
   onSaveCalendarUrls: (icsUrl: string, extraIcsUrl: string) => void;
   onImportIcsFile: (icsText: string) => number;
   onUpdateCloudSettings: (patch: Partial<CloudSettings>) => void;
@@ -40,27 +46,50 @@ interface SettingsSheetProps {
   onTestReminder: () => Promise<boolean>;
 }
 
+const ROUTINE_TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
+const ROUTINE_DAYS: Array<{ dow: number; label: string }> = [
+  { dow: 1, label: 'Пн' },
+  { dow: 2, label: 'Вт' },
+  { dow: 3, label: 'Ср' },
+  { dow: 4, label: 'Чт' },
+  { dow: 5, label: 'Пт' },
+  { dow: 6, label: 'Сб' },
+  { dow: 0, label: 'Вс' },
+];
+
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   open,
   initialTab,
   onClose,
   habits,
+  routines,
   icsUrl,
   extraIcsUrl,
   settings,
   onSaveHabit,
   onToggleHabitHidden,
   onDeleteHabit,
+  onSaveRoutine,
+  onToggleRoutineEnabled,
+  onDeleteRoutine,
   onSaveCalendarUrls,
   onImportIcsFile,
   onUpdateCloudSettings,
   onSetTheme,
   onTestReminder,
 }) => {
-  const [tab, setTab] = useState<'habits' | 'cloud'>(() =>
+  const [tab, setTab] = useState<'habits' | 'routines' | 'cloud'>(() =>
     initialTab ?? (settings.secretKey ? 'habits' : 'cloud')
   );
   const prevOpenRef = useRef(false);
+
+  // Routine editor form
+  const [editRoutineId, setEditRoutineId] = useState<string | null>(null);
+  const [rTitle, setRTitle] = useState('');
+  const [rTag, setRTag] = useState<TaskTag>('Зал');
+  const [rDays, setRDays] = useState<number[]>([1, 3, 5]);
+  const [rStart, setRStart] = useState('18:30');
+  const [rEnd, setREnd] = useState('19:45');
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -163,6 +192,46 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     resetHabitForm();
   };
 
+  const startEditRoutine = (r: RoutineRule) => {
+    setEditRoutineId(r.id);
+    setRTitle(r.title);
+    setRTag(r.tag);
+    setRDays(r.daysOfWeek);
+    setRStart(r.startTime);
+    setREnd(r.endTime);
+  };
+
+  const resetRoutineForm = () => {
+    setEditRoutineId(null);
+    setRTitle('');
+    setRTag('Зал');
+    setRDays([1, 3, 5]);
+    setRStart('18:30');
+    setREnd('19:45');
+  };
+
+  const toggleRoutineDay = (dow: number) => {
+    setRDays((prev) =>
+      prev.includes(dow) ? prev.filter((d) => d !== dow) : [...prev, dow]
+    );
+  };
+
+  const submitRoutine = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rTitle.trim() || rDays.length === 0) return;
+    const existing = routines.find((r) => r.id === editRoutineId);
+    onSaveRoutine({
+      id: editRoutineId || undefined,
+      title: rTitle.trim(),
+      tag: rTag,
+      daysOfWeek: rDays,
+      startTime: rStart,
+      endTime: rEnd,
+      enabled: existing ? existing.enabled : true,
+    });
+    resetRoutineForm();
+  };
+
   const handleSaveCloud = (e: React.FormEvent) => {
     e.preventDefault();
     const nextEp = endpointInput.trim();
@@ -251,11 +320,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         </div>
 
         {/* Section Switcher */}
-        <div className="flex border-b border-[var(--border)] gap-4">
+        <div className="flex border-b border-[var(--border)] gap-4 overflow-x-auto no-scrollbar">
           <button
             type="button"
             onClick={() => setTab('habits')}
-            className={`pb-2 text-[13.5px] font-medium border-b-2 transition-colors ${
+            className={`pb-2 text-[13.5px] font-medium border-b-2 whitespace-nowrap transition-colors ${
               tab === 'habits'
                 ? 'border-[var(--text)] text-[var(--text)]'
                 : 'border-transparent text-[var(--text-tertiary)]'
@@ -265,8 +334,19 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setTab('routines')}
+            className={`pb-2 text-[13.5px] font-medium border-b-2 whitespace-nowrap transition-colors ${
+              tab === 'routines'
+                ? 'border-[var(--text)] text-[var(--text)]'
+                : 'border-transparent text-[var(--text-tertiary)]'
+            }`}
+          >
+            Рутины ({routines.length})
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('cloud')}
-            className={`pb-2 text-[13.5px] font-medium border-b-2 transition-colors ${
+            className={`pb-2 text-[13.5px] font-medium border-b-2 whitespace-nowrap transition-colors ${
               tab === 'cloud'
                 ? 'border-[var(--text)] text-[var(--text)]'
                 : 'border-transparent text-[var(--text-tertiary)]'
@@ -276,7 +356,156 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           </button>
         </div>
 
-        {tab === 'habits' ? (
+        {tab === 'routines' ? (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              {routines.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-4 text-center text-[13px] text-[var(--text-tertiary)]">
+                  Повторяющихся рутин пока нет — добавьте регулярные слоты (зал, обзор недели).
+                </div>
+              ) : (
+                routines.map((r) => (
+                  <div
+                    key={r.id}
+                    className={`rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 flex items-center justify-between gap-2 ${
+                      !r.enabled ? 'opacity-50' : ''
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-medium text-[var(--text)] truncate">
+                        {r.title}
+                      </div>
+                      <div className="font-mono-num text-[11.5px] text-[var(--text-tertiary)]">
+                        {ROUTINE_DAYS.filter((d) => r.daysOfWeek.includes(d.dow))
+                          .map((d) => d.label)
+                          .join(', ')}{' '}
+                        · {r.startTime}–{r.endTime} · {r.tag}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => startEditRoutine(r)}
+                        aria-label="Редактировать рутину"
+                        className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleRoutineEnabled(r.id)}
+                        aria-label={r.enabled ? 'Отключить рутину' : 'Включить рутину'}
+                        className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
+                      >
+                        {r.enabled ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRoutine(r.id)}
+                        aria-label="Удалить рутину"
+                        className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--terra)] active:bg-[var(--terra-soft)]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <form
+              onSubmit={submitRoutine}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[12.5px] font-semibold text-[var(--text)]">
+                  {editRoutineId ? 'Редактировать рутину' : 'Новая повторяющаяся рутина'}
+                </span>
+                {editRoutineId && (
+                  <button
+                    type="button"
+                    onClick={resetRoutineForm}
+                    className="text-[12px] text-[var(--text-tertiary)]"
+                  >
+                    Отмена
+                  </button>
+                )}
+              </div>
+
+              <input
+                type="text"
+                required
+                placeholder="Напр.: Тренировка в зале / Обзор недели"
+                value={rTitle}
+                onChange={(e) => setRTitle(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+
+              <div className="flex items-center justify-between gap-1">
+                {ROUTINE_DAYS.map((d) => {
+                  const active = rDays.includes(d.dow);
+                  return (
+                    <button
+                      key={d.dow}
+                      type="button"
+                      onClick={() => toggleRoutineDay(d.dow)}
+                      className={`h-10 flex-1 rounded-lg text-[12px] font-medium transition-colors ${
+                        active
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="time"
+                  required
+                  value={rStart}
+                  onChange={(e) => setRStart(e.target.value)}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 font-mono-num text-[var(--text)]"
+                />
+                <input
+                  type="time"
+                  required
+                  value={rEnd}
+                  onChange={(e) => setREnd(e.target.value)}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 font-mono-num text-[var(--text)]"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {ROUTINE_TAGS.map((tg) => (
+                  <button
+                    key={tg}
+                    type="button"
+                    onClick={() => setRTag(tg)}
+                    className={`px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
+                      rTag === tg
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {tg}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                disabled={!rTitle.trim() || rDays.length === 0}
+                className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13.5px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
+              >
+                <Plus className="w-4 h-4" />
+                {editRoutineId ? 'Сохранить рутину' : 'Добавить рутину'}
+              </button>
+            </form>
+          </div>
+        ) : tab === 'habits' ? (
           <div className="space-y-4">
             <div className="space-y-2">
               {habits.map((h) => (

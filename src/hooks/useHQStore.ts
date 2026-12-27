@@ -10,6 +10,7 @@ import {
   LessonBlock,
   MemoryCategory,
   MemoryFact,
+  RoutineRule,
   ScheduledTask,
   SyncStatus,
   TaskTag,
@@ -19,6 +20,7 @@ import {
   addDaysISO,
   findNextSlot,
   getUnifiedCalendarEvents,
+  materializeRoutinesForDates,
   minutesToTime,
   planBatchDeferral,
   timeToMinutes,
@@ -786,6 +788,49 @@ export function useHQStore() {
     }
   }, [mutate, showToast]);
 
+  const deferTaskIdsToTomorrow = useCallback(
+    (taskIds: string[]) => {
+      if (!taskIds.length) return;
+      const tomorrow = addDaysISO(todayISO(), 1);
+      const nowIso = new Date().toISOString();
+      let moved = 0;
+      mutate((prev) => {
+        const allCal = getUnifiedCalendarEvents(prev);
+        const res = planBatchDeferral(taskIds, tomorrow, allCal, prev.tasks, nowIso);
+        moved = res.movedCount;
+        return { ...prev, tasks: res.tasks };
+      });
+      if (moved > 0) {
+        showToast(`Разгружено на завтра: ${moved}`);
+      }
+    },
+    [mutate, showToast]
+  );
+
+  const toggleTaskStar = useCallback(
+    (taskId: string) => {
+      const target = stateRef.current.tasks.find((t) => t.id === taskId);
+      if (!target) return;
+      if (!target.starred) {
+        const starredCount = stateRef.current.tasks.filter(
+          (t) => t.date === target.date && !t.done && t.starred
+        ).length;
+        if (starredCount >= 3) {
+          showToast('На день можно выбрать до 3 главных фокусов');
+          return;
+        }
+      }
+      const now = new Date().toISOString();
+      mutate((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) =>
+          t.id === taskId ? { ...t, starred: !t.starred, updatedAt: now } : t
+        ),
+      }));
+    },
+    [mutate, showToast]
+  );
+
   const moveTaskToToday = useCallback(
     (taskId: string) => {
       const prevSnap = stateRef.current;
@@ -1102,34 +1147,71 @@ export function useHQStore() {
     [mutate]
   );
 
-  const completeFocusSession = useCallback(() => {
-    const today = todayISO();
-    const now = new Date().toISOString();
-    mutate((prev) => {
-      const focusHabits = prev.habits
-        .filter((h) => !h.hidden && h.autoOnFocusComplete)
-        .map((h) => h.id);
-      if (focusHabits.length === 0) return prev;
-      const cur = new Set(prev.habitLogs[today] || []);
-      const perHabitTs: Record<string, string> = {};
-      for (const fId of focusHabits) {
-        cur.add(fId);
-        perHabitTs[`${today}|${fId}`] = now;
-      }
-      return {
-        ...prev,
-        habitLogs: {
-          ...prev.habitLogs,
-          [today]: Array.from(cur),
-        },
-        habitLogsUpdatedAt: {
-          ...(prev.habitLogsUpdatedAt || {}),
-          [today]: now,
-          ...perHabitTs,
-        },
-      };
-    });
-  }, [mutate]);
+  const completeFocusSession = useCallback(
+    (taskId?: string | null, mins = 25) => {
+      const today = todayISO();
+      const now = new Date().toISOString();
+      const safeMins = Math.max(1, Math.round(mins));
+      mutate((prev) => {
+        const focusHabits = prev.habits
+          .filter((h) => !h.hidden && h.autoOnFocusComplete)
+          .map((h) => h.id);
+        const cur = new Set(prev.habitLogs[today] || []);
+        const perHabitTs: Record<string, string> = {};
+        for (const fId of focusHabits) {
+          cur.add(fId);
+          perHabitTs[`${today}|${fId}`] = now;
+        }
+
+        let linkedDeadlineId: string | undefined;
+        const nextTasks = taskId
+          ? prev.tasks.map((t) => {
+              if (t.id !== taskId) return t;
+              linkedDeadlineId = t.deadlineId;
+              return {
+                ...t,
+                focusMinutes: (t.focusMinutes || 0) + safeMins,
+                updatedAt: now,
+              };
+            })
+          : prev.tasks;
+
+        const nextDeadlines = linkedDeadlineId
+          ? prev.deadlines.map((dl) =>
+              dl.id === linkedDeadlineId
+                ? {
+                    ...dl,
+                    focusMinutes: (dl.focusMinutes || 0) + safeMins,
+                    updatedAt: now,
+                  }
+                : dl
+            )
+          : prev.deadlines;
+
+        return {
+          ...prev,
+          tasks: nextTasks,
+          deadlines: nextDeadlines,
+          habitLogs:
+            focusHabits.length > 0
+              ? {
+                  ...prev.habitLogs,
+                  [today]: Array.from(cur),
+                }
+              : prev.habitLogs,
+          habitLogsUpdatedAt:
+            focusHabits.length > 0
+              ? {
+                  ...(prev.habitLogsUpdatedAt || {}),
+                  [today]: now,
+                  ...perHabitTs,
+                }
+              : prev.habitLogsUpdatedAt,
+        };
+      });
+    },
+    [mutate]
+  );
 
   const saveHabit = useCallback(
     (habit: Omit<HabitConfig, 'id' | 'order'> & { id?: string }) => {
@@ -1288,6 +1370,120 @@ export function useHQStore() {
     [mutate, showToast]
   );
 
+  const appendDeadlineSubtasks = useCallback(
+    (deadlineId: string, titles: string[]) => {
+      const now = new Date().toISOString();
+      let addedCount = 0;
+      mutate((prev) => ({
+        ...prev,
+        deadlines: prev.deadlines.map((dl) => {
+          if (dl.id !== deadlineId) return dl;
+          const existing = new Set(dl.subtasks.map((s) => s.title.trim().toLowerCase()));
+          const toAdd = titles
+            .map((t) => t.trim())
+            .filter((t) => t && !existing.has(t.toLowerCase()))
+            .map((title) => ({ id: uid('dsub'), title, done: false }));
+          addedCount = toAdd.length;
+          if (!toAdd.length) return dl;
+          return {
+            ...dl,
+            subtasks: [...dl.subtasks, ...toAdd],
+            updatedAt: now,
+          };
+        }),
+      }));
+      if (addedCount > 0) {
+        showToast(`Добавлено проверок: ${addedCount}`);
+      } else {
+        showToast('Все пункты Pre-flight уже есть в списке');
+      }
+    },
+    [mutate, showToast]
+  );
+
+  // --- Recurring Routines ---
+  const saveRoutine = useCallback(
+    (payload: Omit<RoutineRule, 'id'> & { id?: string }) => {
+      const now = new Date().toISOString();
+      const today = todayISO();
+      const tomorrow = addDaysISO(today, 1);
+      mutate((prev) => {
+        const list = prev.routines || [];
+        const nextRoutines = payload.id
+          ? list.map((r) =>
+              r.id === payload.id
+                ? { ...r, ...payload, title: payload.title.trim() || r.title, updatedAt: now }
+                : r
+            )
+          : [
+              ...list,
+              {
+                id: uid('rt'),
+                title: payload.title.trim(),
+                tag: payload.tag,
+                daysOfWeek: payload.daysOfWeek,
+                startTime: payload.startTime,
+                endTime: payload.endTime,
+                enabled: payload.enabled,
+                updatedAt: now,
+              },
+            ];
+        const generated = materializeRoutinesForDates(
+          nextRoutines,
+          prev.tasks,
+          prev.deletedIds || [],
+          [today, tomorrow],
+          now
+        );
+        return {
+          ...prev,
+          routines: nextRoutines,
+          tasks: generated.length ? [...prev.tasks, ...generated] : prev.tasks,
+        };
+      });
+      showToast('Рутина сохранена');
+    },
+    [mutate, showToast]
+  );
+
+  const toggleRoutineEnabled = useCallback(
+    (routineId: string) => {
+      const now = new Date().toISOString();
+      const today = todayISO();
+      const tomorrow = addDaysISO(today, 1);
+      mutate((prev) => {
+        const nextRoutines = (prev.routines || []).map((r) =>
+          r.id === routineId ? { ...r, enabled: !r.enabled, updatedAt: now } : r
+        );
+        const generated = materializeRoutinesForDates(
+          nextRoutines,
+          prev.tasks,
+          prev.deletedIds || [],
+          [today, tomorrow],
+          now
+        );
+        return {
+          ...prev,
+          routines: nextRoutines,
+          tasks: generated.length ? [...prev.tasks, ...generated] : prev.tasks,
+        };
+      });
+    },
+    [mutate]
+  );
+
+  const deleteRoutine = useCallback(
+    (routineId: string) => {
+      mutate((prev) => ({
+        ...prev,
+        routines: (prev.routines || []).filter((r) => r.id !== routineId),
+        deletedIds: withTombstone(prev, routineId),
+      }));
+      showToast('Рутина удалена');
+    },
+    [mutate, showToast]
+  );
+
   const setCalendarUrls = useCallback(
     (icsUrl: string, extraIcsUrl?: string) => {
       const norm1 = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
@@ -1385,8 +1581,10 @@ export function useHQStore() {
     updateCustomScheduleEvent,
     deleteCustomScheduleEvent,
     toggleTask,
+    toggleTaskStar,
     deferTask,
     deferAllTodayToTomorrow,
+    deferTaskIdsToTomorrow,
     moveTaskToToday,
     updateTask,
     deleteTask,
@@ -1404,6 +1602,10 @@ export function useHQStore() {
     toggleDeadlineSubtask,
     toggleDeadlineDone,
     deleteDeadline,
+    appendDeadlineSubtasks,
+    saveRoutine,
+    toggleRoutineEnabled,
+    deleteRoutine,
     setCalendarUrls,
     importIcsTextLocally,
     updateCloudSettings,

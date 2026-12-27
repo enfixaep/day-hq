@@ -1,4 +1,11 @@
-import { DeadlineItem, DeadlineSize, HQState, LessonBlock, ScheduledTask } from '../types';
+import {
+  DeadlineItem,
+  DeadlineSize,
+  HQState,
+  LessonBlock,
+  RoutineRule,
+  ScheduledTask,
+} from '../types';
 
 export function formatLocalISO(d: Date): string {
   const y = d.getFullYear();
@@ -493,4 +500,139 @@ export function compute14DayWorkload(
       dueDeadlines: deadlines.filter((dl) => dl.dueDate === date && !dl.done),
     };
   });
+}
+
+export interface DayRealismReport {
+  availableMins: number;
+  remainingTaskMins: number;
+  overloadMins: number;
+  overflowTaskIds: string[];
+}
+
+/**
+ * Sunsama-style Workload Realism Guard: compares remaining open task minutes on `dateIso`
+ * against actual remaining free waking minutes (08:30-22:30 minus calendar events & 25m buffers).
+ * Protects starred ("Главный фокус") tasks when picking trailing overflow tasks to defer.
+ */
+export function computeDayRealism(
+  dateIso: string,
+  calendarEvents: LessonBlock[],
+  tasks: ScheduledTask[],
+  now: Date = new Date()
+): DayRealismReport {
+  const DAY_START = 8 * 60 + 30;
+  const DAY_END = 22 * 60 + 30;
+  const CAL_BUFFER = 25;
+
+  const isToday = dateIso === formatLocalISO(now);
+  const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
+  let effectiveStart = DAY_START;
+  if (isToday && currentMins + 15 > effectiveStart) {
+    effectiveStart = Math.ceil((currentMins + 15) / 15) * 15;
+  }
+
+  let availableMins = 0;
+  if (effectiveStart < DAY_END) {
+    const blocked: Array<[number, number]> = [];
+    for (const ev of calendarEvents) {
+      if (ev.date !== dateIso) continue;
+      const s = timeToMinutes(ev.startTime);
+      const e = timeToMinutes(ev.endTime);
+      if (s !== null && e !== null && e > s) {
+        const bs = Math.max(effectiveStart, s - CAL_BUFFER);
+        const be = Math.min(DAY_END, e + CAL_BUFFER);
+        if (be > bs) blocked.push([bs, be]);
+      }
+    }
+    blocked.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const iv of blocked) {
+      if (!merged.length || iv[0] > merged[merged.length - 1][1]) {
+        merged.push([...iv]);
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+      }
+    }
+    let blockedTotal = 0;
+    for (const [s, e] of merged) blockedTotal += e - s;
+    availableMins = Math.max(0, DAY_END - effectiveStart - blockedTotal);
+  }
+
+  const openTasks = tasks.filter((t) => t.date === dateIso && !t.done);
+  const taskDurs = openTasks.map((t) => {
+    const s = timeToMinutes(t.startTime);
+    const e = timeToMinutes(t.endTime);
+    const dur = s !== null && e !== null && e > s ? e - s : 60;
+    return { task: t, dur, sortStart: s ?? 1400 };
+  });
+
+  const remainingTaskMins = taskDurs.reduce((acc, item) => acc + item.dur, 0);
+  const overloadMins = Math.max(0, remainingTaskMins - availableMins);
+
+  const overflowTaskIds: string[] = [];
+  if (overloadMins >= 30 && taskDurs.length > 0) {
+    // Non-starred trailing tasks first; starred focus tasks last
+    const candidates = [...taskDurs].sort((a, b) => {
+      const starA = a.task.starred ? 1 : 0;
+      const starB = b.task.starred ? 1 : 0;
+      if (starA !== starB) return starA - starB;
+      return b.sortStart - a.sortStart;
+    });
+    let deferred = 0;
+    for (const c of candidates) {
+      if (remainingTaskMins - deferred <= availableMins) break;
+      overflowTaskIds.push(c.task.id);
+      deferred += c.dur;
+    }
+  }
+
+  return {
+    availableMins,
+    remainingTaskMins,
+    overloadMins,
+    overflowTaskIds,
+  };
+}
+
+/**
+ * Deterministically materializes enabled recurring routines for the given `dateIsos`,
+ * skipping any instance already present in `tasks` or tombstoned in `deletedIds`.
+ */
+export function materializeRoutinesForDates(
+  routines: RoutineRule[],
+  tasks: ScheduledTask[],
+  deletedIds: string[],
+  dateIsos: string[],
+  nowIso: string
+): ScheduledTask[] {
+  const existingIds = new Set(tasks.map((t) => t.id));
+  const deletedSet = new Set(deletedIds);
+  const created: ScheduledTask[] = [];
+
+  for (const r of routines) {
+    if (!r.enabled || !Array.isArray(r.daysOfWeek) || r.daysOfWeek.length === 0) continue;
+    for (const dateIso of dateIsos) {
+      const dow = parseLocalISO(dateIso).getDay();
+      if (!r.daysOfWeek.includes(dow)) continue;
+      const id = `tsk-rt-${r.id}-${dateIso}`;
+      if (existingIds.has(id) || deletedSet.has(id)) continue;
+      existingIds.add(id);
+      created.push({
+        id,
+        title: r.title,
+        tag: r.tag,
+        date: dateIso,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        done: false,
+        subtasks: [],
+        routineId: r.id,
+        icloudUid: id,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  return created;
 }

@@ -33,6 +33,8 @@ function createGasEnv(opts: EnvOptions = {}) {
   const propMap = new Map<string, string>();
   const icloudCalls: Array<{ method: string; url: string; payload?: string }> = [];
   const tgCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  const geminiCalls: Array<{ url: string; payload: Record<string, unknown> }> = [];
+  const driveCreatedFiles: Array<{ folder: string; name: string }> = [];
 
   const cfg = {
     secretKey: 'test-secret-key',
@@ -122,10 +124,48 @@ function createGasEnv(opts: EnvOptions = {}) {
         if (String(id).includes('CONFIG')) {
           return { getBlob: () => ({ getDataAsString: () => JSON.stringify(cfg) }) };
         }
+        const makeFolder = (folderName: string) => {
+          const children = new Map<string, ReturnType<typeof makeFolder>>();
+          return {
+            getName: () => folderName,
+            getFoldersByName: (n: string) => {
+              const hit = children.get(n);
+              let read = false;
+              return {
+                hasNext: () => Boolean(hit) && !read,
+                next: () => {
+                  read = true;
+                  return hit;
+                },
+              };
+            },
+            createFolder: (n: string) => {
+              const sub = makeFolder(n);
+              children.set(n, sub);
+              return sub;
+            },
+            createFile: (blob: { getName?: () => string }) => {
+              const fname = blob && typeof blob.getName === 'function' ? blob.getName() : 'file.jpg';
+              driveCreatedFiles.push({ folder: folderName, name: fname });
+              return { getUrl: () => `https://drive.google.com/file/d/mock-${fname}` };
+            },
+          };
+        };
+        const rootFolder = makeFolder('Day HQ');
         return {
           getBlob: () => ({ getDataAsString: () => stored }),
           setContent: (txt: string) => {
             stored = txt;
+          },
+          getParents: () => {
+            let used = false;
+            return {
+              hasNext: () => !used,
+              next: () => {
+                used = true;
+                return rootFolder;
+              },
+            };
           },
         };
       },
@@ -133,10 +173,32 @@ function createGasEnv(opts: EnvOptions = {}) {
     UrlFetchApp: {
       fetch: (url: string, fetchOpts?: { method?: string; payload?: string }) => {
         const u = String(url);
+        if (u.includes('api.telegram.org/file/bot')) {
+          return {
+            getResponseCode: () => 200,
+            getBlob: () => ({
+              _name: 'photo.jpg',
+              getBytes: () => [1, 2, 3],
+              setName(n: string) {
+                this._name = n;
+                return this;
+              },
+              getName() {
+                return this._name;
+              },
+            }),
+          };
+        }
         if (u.includes('api.telegram.org')) {
           const method = u.split('/').pop() || '';
           const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
           tgCalls.push({ method, payload });
+          if (method === 'getFile') {
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({ ok: true, result: { file_path: 'photos/file_1.jpg' } }),
+            };
+          }
           if (payload.parse_mode === 'Markdown' && String(payload.text || '').includes('_bad_')) {
             return {
               getResponseCode: () => 400,
@@ -146,6 +208,45 @@ function createGasEnv(opts: EnvOptions = {}) {
           return {
             getResponseCode: () => 200,
             getContentText: () => JSON.stringify({ ok: true, result: { message_id: 1 } }),
+          };
+        }
+        if (u.includes('generativelanguage.googleapis.com')) {
+          const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
+          geminiCalls.push({ url: u, payload });
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            transcript: 'Фото правок',
+                            items: [
+                              {
+                                op: 'create',
+                                targetId: null,
+                                kind: 'task',
+                                title: 'Исправить отметки разреза',
+                                tag: 'Учёба',
+                                date: '2026-12-28',
+                                startTime: '15:00',
+                                endTime: '16:00',
+                                durationMins: 60,
+                                size: 'M',
+                                location: null,
+                                subtasks: [],
+                              },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
           };
         }
         if (u.includes('caldav.icloud.com')) {
@@ -180,6 +281,8 @@ function createGasEnv(opts: EnvOptions = {}) {
     cfg,
     icloudCalls,
     tgCalls,
+    geminiCalls,
+    driveCreatedFiles,
     propMap,
     getState: () => JSON.parse(stored),
   };
@@ -526,5 +629,140 @@ describe('Code.gs server sync, iCloud diff queue, bot, and calendar parsing', ()
 
     expect(() => env.ctx.getLessonsFromIcs('http://169.254.169.254/latest/meta-data', true, 'icloud')).toThrow();
     expect(() => env.ctx.getLessonsFromIcs('https://127.0.0.1/cal.ics', true, 'icloud')).toThrow();
+  });
+
+  it('merges routines on push and materializes enabled routines without resurrecting tombstones', () => {
+    const env = createGasEnv({
+      initialState: {
+        deletedIds: ['tsk-rt-rt1-2026-12-30'],
+      },
+    });
+    const pushRes = JSON.parse(
+      env.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env.cfg.secretKey,
+            state: {
+              revision: 11,
+              routines: [
+                {
+                  id: 'rt1',
+                  title: 'Зал',
+                  tag: 'Зал',
+                  daysOfWeek: [1, 3],
+                  startTime: '18:30',
+                  endTime: '19:45',
+                  enabled: true,
+                  updatedAt: '2026-12-27T10:00:00Z',
+                },
+              ],
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(pushRes.ok).toBe(true);
+    expect(pushRes.state.routines).toHaveLength(1);
+
+    const st = env.getState();
+    const created = env.ctx.materializeRoutinesCloud(st, env.cfg, ['2026-12-28', '2026-12-30']);
+    expect(created).toBe(1);
+    expect(st.tasks.some((t: { id: string }) => t.id === 'tsk-rt-rt1-2026-12-28')).toBe(true);
+    expect(st.tasks.some((t: { id: string }) => t.id === 'tsk-rt-rt1-2026-12-30')).toBe(false);
+  });
+
+  it('handles done:tk and snz:tk reminder callbacks and delivers due snoozed reminders', () => {
+    const env = createGasEnv({
+      initialState: {
+        tasks: [
+          {
+            id: 'tsk-rem-1',
+            title: 'Вычертить фасад',
+            tag: 'Учёба',
+            date: '2026-12-27',
+            startTime: '16:00',
+            endTime: '17:00',
+            done: false,
+            icloudUid: 'tsk-rem-1',
+          },
+        ],
+      },
+    });
+
+    // Snooze +15m
+    env.ctx.handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb1',
+          data: 'snz:tk:tsk-rem-1',
+          message: { chat: { id: 99999 }, message_id: 50 },
+        },
+      },
+      env.cfg
+    );
+    const snzKeys = Array.from(env.propMap.keys()).filter((k) => k.startsWith('snz_'));
+    expect(snzKeys).toHaveLength(1);
+
+    // Force snooze due now and trigger checkUpcomingSlotsTrigger
+    const snzVal = JSON.parse(env.propMap.get(snzKeys[0]) || '{}');
+    snzVal.dueMs = Date.now() - 1000;
+    env.propMap.set(snzKeys[0], JSON.stringify(snzVal));
+    env.ctx.checkUpcomingSlotsTrigger();
+    expect(env.propMap.has(snzKeys[0])).toBe(false);
+    expect(
+      env.tgCalls.some(
+        (c) => c.method === 'sendMessage' && String(c.payload.text || '').includes('Повторное напоминание')
+      )
+    ).toBe(true);
+
+    // Mark Done callback
+    env.ctx.handleTelegramUpdate(
+      {
+        callback_query: {
+          id: 'cb2',
+          data: 'done:tk:tsk-rem-1',
+          message: { chat: { id: 99999 }, message_id: 51 },
+        },
+      },
+      env.cfg
+    );
+    expect(env.getState().tasks[0].done).toBe(true);
+    expect(env.icloudCalls.some((c) => c.method === 'PUT' && !String(c.payload || '').includes('BEGIN:VALARM'))).toBe(
+      true
+    );
+  });
+
+  it('routes #портфолио photos to Google Drive vault and regular photos to Gemini Vision', () => {
+    const env = createGasEnv();
+
+    // 1) Portfolio photo -> Drive, no Gemini call
+    env.ctx.handleTelegramUpdate(
+      {
+        message: {
+          chat: { id: 99999 },
+          caption: '#портфолио Коттедж — вечерний рендер',
+          photo: [{ file_id: 'ph-small' }, { file_id: 'ph-large' }],
+        },
+      },
+      env.cfg
+    );
+    expect(env.driveCreatedFiles).toHaveLength(1);
+    expect(env.driveCreatedFiles[0].folder).toBe('Коттедж');
+    expect(env.geminiCalls).toHaveLength(0);
+
+    // 2) Regular photo -> Gemini Vision with image/jpeg
+    env.ctx.handleTelegramUpdate(
+      {
+        message: {
+          chat: { id: 99999 },
+          caption: 'правки от препода',
+          photo: [{ file_id: 'ph-notes' }],
+        },
+      },
+      env.cfg
+    );
+    expect(env.geminiCalls).toHaveLength(1);
+    expect(env.getState().tasks.some((t: { title: string }) => t.title === 'Исправить отметки разреза')).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CalendarDays,
   CalendarRange,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Plus,
   SlidersHorizontal,
+  Star,
 } from 'lucide-react';
 import {
   CalendarSource,
@@ -22,6 +24,7 @@ import {
   TaskTag,
 } from '../types';
 import {
+  computeDayRealism,
   computeFreeWindowsForDay,
   daysUntil,
   formatDurationRu,
@@ -68,6 +71,7 @@ interface TodayViewProps {
   onQuickAdd: (text: string, autoPlace: boolean, tag: TaskTag) => void;
   onToggleTask: (taskId: string) => void;
   onDeferTask: (taskId: string, target: 'tomorrow' | 'inbox') => void;
+  onDeferTaskIds: (taskIds: string[]) => void;
   onMoveTaskToToday: (taskId: string) => void;
   onSelectTask: (task: ScheduledTask) => void;
   onSelectTaskById: (taskId: string) => void;
@@ -90,6 +94,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onQuickAdd,
   onToggleTask,
   onDeferTask,
+  onDeferTaskIds,
   onMoveTaskToToday,
   onSelectTask,
   onSelectTaskById,
@@ -172,6 +177,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
     nowDate.setHours(Math.floor(nowMins / 60), nowMins % 60, 0, 0);
     return computeFreeWindowsForDay(today, todayCalendar, todayTasks, 60, nowDate).slice(0, 3);
   }, [today, todayCalendar, todayTasks, nowMins]);
+
+  const realism = useMemo(() => {
+    const nowDate = parseLocalISO(today);
+    nowDate.setHours(Math.floor(nowMins / 60), nowMins % 60, 0, 0);
+    return computeDayRealism(today, todayCalendar, todayTasks, nowDate);
+  }, [today, todayCalendar, todayTasks, nowMins]);
+
+  const starredToday = useMemo(() => todayTasks.filter((t) => t.starred), [todayTasks]);
+  const starredDoneCount = useMemo(
+    () => starredToday.filter((t) => t.done).length,
+    [starredToday]
+  );
 
   const timelineRows = useMemo<TimelineRow[]>(() => {
     const list: TimelineRow[] = [];
@@ -382,10 +399,37 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </section>
         )}
 
+        {/* Sunsama Workload Realism Guard */}
+        {realism.overloadMins >= 30 && realism.overflowTaskIds.length > 0 && (
+          <section className="rounded-2xl border border-[var(--warn)]/40 bg-[var(--bg-elevated)] px-3.5 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertTriangle
+                className="w-4 h-4 text-[var(--warn)] shrink-0"
+                strokeWidth={1.75}
+              />
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
+                  План превышает свободное время на ~{formatDurationRu(realism.overloadMins)}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-tertiary)] truncate">
+                  Главные фокусы останутся на сегодня, хвост перенесётся на завтра
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onDeferTaskIds(realism.overflowTaskIds)}
+              className="min-h-[44px] px-3 rounded-xl bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px] font-medium shrink-0 active:scale-95 transition-transform"
+            >
+              Разгрузить ({realism.overflowTaskIds.length})
+            </button>
+          </section>
+        )}
+
         {/* Unified Architectural Day Timeline */}
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <div className="inline-flex rounded-xl bg-[var(--bg-subtle)] p-1 border border-[var(--border)]">
                 <button
                   type="button"
@@ -410,6 +454,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   Задачи ({doneCount}/{todayTasks.length})
                 </button>
               </div>
+              {starredToday.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] font-mono-num text-[11.5px] font-medium">
+                  <Star className="w-3 h-3 fill-current" strokeWidth={1.75} />
+                  {starredDoneCount}/{starredToday.length}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -583,15 +633,28 @@ export const TodayView: React.FC<TodayViewProps> = ({
                             onClick={() => onSelectTask(task)}
                             className="flex-1 min-w-0 text-left py-1 pr-1"
                           >
-                            <div className="flex items-center gap-2 mb-0.5">
+                            <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                               <span
                                 className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${TAG_STYLE[task.tag]}`}
                               >
                                 {task.tag}
                               </span>
+                              {task.starred && (
+                                <span
+                                  title="Главный фокус дня"
+                                  className="inline-flex items-center text-[var(--warn)]"
+                                >
+                                  <Star className="w-3.5 h-3.5 fill-current" strokeWidth={1.75} />
+                                </span>
+                              )}
                               {subTotal > 0 && (
                                 <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
                                   {subDone}/{subTotal}
+                                </span>
+                              )}
+                              {(task.focusMinutes || 0) > 0 && (
+                                <span className="font-mono-num text-[11px] text-[var(--accent)]">
+                                  {formatDurationRu(task.focusMinutes || 0)}
                                 </span>
                               )}
                             </div>
