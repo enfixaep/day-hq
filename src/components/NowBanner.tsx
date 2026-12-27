@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock } from 'lucide-react';
+import { Clock, Pause, Play, X } from 'lucide-react';
 import { LessonBlock, ScheduledTask } from '../types';
 import { timeToMinutes, todayISO } from '../lib/dates';
+import { FocusTimerController } from '../hooks/useFocusTimer';
 
 interface NowBannerProps {
   calendarEvents: LessonBlock[];
   tasks: ScheduledTask[];
+  focusTimer?: FocusTimerController;
+  onOpenFocusTask?: (taskId: string) => void;
 }
 
 interface TimelineEntry {
@@ -26,7 +29,12 @@ function formatRemainingRu(mins: number): string {
   return rem === 0 ? `${h} ч` : `${h} ч ${rem} мин`;
 }
 
-export const NowBanner: React.FC<NowBannerProps> = ({ calendarEvents, tasks }) => {
+export const NowBanner: React.FC<NowBannerProps> = ({
+  calendarEvents,
+  tasks,
+  focusTimer,
+  onOpenFocusTask,
+}) => {
   const [nowMins, setNowMins] = useState(() => {
     const d = new Date();
     return d.getHours() * 60 + d.getMinutes();
@@ -108,49 +116,94 @@ export const NowBanner: React.FC<NowBannerProps> = ({ calendarEvents, tasks }) =
     return null;
   }, [calendarEvents, tasks, today, nowMins]);
 
-  if (!status) return null;
+  const showFocusBar = Boolean(focusTimer?.hasActiveSession && focusTimer.activeTaskId);
+  const mm = focusTimer ? String(Math.floor(focusTimer.remainingSec / 60)).padStart(2, '0') : '00';
+  const ss = focusTimer ? String(focusTimer.remainingSec % 60).padStart(2, '0') : '00';
 
-  if (status.mode === 'active') {
-    return (
-      <section className="rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-3.5 py-2.5">
-        <div className="flex items-center justify-between gap-2">
+  if (!showFocusBar && !status) return null;
+
+  return (
+    <div className="space-y-2">
+      {showFocusBar && focusTimer && (
+        <section className="rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-2.5 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => focusTimer.activeTaskId && onOpenFocusTask?.(focusTimer.activeTaskId)}
+            className="flex items-center gap-3 min-w-0 text-left flex-1"
+          >
+            <span className="font-mono-num text-[15px] font-semibold text-[var(--accent)] shrink-0">
+              {mm}:{ss}
+            </span>
+            <span className="text-[13.5px] font-medium text-[var(--text)] truncate">
+              {focusTimer.activeTaskTitle}
+            </span>
+          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={focusTimer.toggleCurrent}
+              aria-label={focusTimer.running ? 'Пауза' : 'Продолжить фокус'}
+              className="h-9 w-9 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border)] flex items-center justify-center text-[var(--text)] active:scale-95 transition-transform"
+            >
+              {focusTimer.running ? (
+                <Pause className="w-4 h-4" strokeWidth={1.75} />
+              ) : (
+                <Play className="w-4 h-4" strokeWidth={1.75} />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={focusTimer.clearSession}
+              aria-label="Завершить фокус"
+              className="h-9 w-9 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"
+            >
+              <X className="w-4 h-4" strokeWidth={1.75} />
+            </button>
+          </div>
+        </section>
+      )}
+
+      {status?.mode === 'active' && (
+        <section className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0" />
+              <span className="text-[12.5px] font-medium text-[var(--accent)] shrink-0">
+                Сейчас
+              </span>
+              <span className="text-[14px] font-medium text-[var(--text)] truncate">
+                {status.item.title}
+              </span>
+            </div>
+            <span className="font-mono-num text-[12px] text-[var(--text-secondary)] shrink-0">
+              ещё {formatRemainingRu(status.remainingMins)}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+            <div
+              style={{ width: `${status.pct}%` }}
+              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
+            />
+          </div>
+        </section>
+      )}
+
+      {status?.mode === 'upcoming' && (
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
-            <span className="text-[12.5px] font-semibold text-[var(--accent)] shrink-0">
-              Сейчас
+            <Clock className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.75} />
+            <span className="text-[13px] text-[var(--text-secondary)] shrink-0">
+              Через {formatRemainingRu(status.untilMins)}
             </span>
             <span className="text-[13.5px] font-medium text-[var(--text)] truncate">
               {status.item.title}
             </span>
           </div>
-          <span className="text-[12px] font-medium tabular-nums text-[var(--text-secondary)] shrink-0">
-            осталось {formatRemainingRu(status.remainingMins)}
+          <span className="font-mono-num text-[12.5px] font-medium text-[var(--accent)] shrink-0">
+            {status.item.startTime}
           </span>
-        </div>
-        <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-elevated)]/80 overflow-hidden">
-          <div
-            style={{ width: `${status.pct}%` }}
-            className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
-          />
-        </div>
-      </section>
-    );
-  }
-
-  return (
-    <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 py-2.5 flex items-center justify-between gap-2">
-      <div className="flex items-center gap-2 min-w-0">
-        <Clock className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-        <span className="text-[12.5px] text-[var(--text-secondary)] shrink-0">
-          Через {formatRemainingRu(status.untilMins)}
-        </span>
-        <span className="text-[13.5px] font-medium text-[var(--text)] truncate">
-          → {status.item.title}
-        </span>
-      </div>
-      <span className="text-[12px] font-semibold tabular-nums text-[var(--accent)] shrink-0">
-        {status.item.startTime}
-      </span>
-    </section>
+        </section>
+      )}
+    </div>
   );
 };

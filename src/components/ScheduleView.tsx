@@ -6,7 +6,6 @@ import {
   Clock,
   MapPin,
   Plus,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { CalendarSource, LessonBlock, ScheduledTask, TaskTag } from '../types';
@@ -222,8 +221,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     <div className="space-y-5 pb-8">
       {/* 1. 14-Day Selector Strip */}
       <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3">
-        <div className="flex items-center justify-between mb-2 px-0.5">
-          <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+        <div className="flex items-center justify-between mb-2 px-1">
+          <span className="text-[13px] font-medium text-[var(--text-secondary)]">
             Календарь на 14 дней
           </span>
           {selectedDate !== today && (
@@ -249,7 +248,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                 key={d}
                 type="button"
                 onClick={() => setSelectedDate(d)}
-                className={`min-w-[46px] shrink-0 rounded-xl py-2 px-1.5 flex flex-col items-center transition-all ${
+                className={`min-w-[46px] shrink-0 rounded-xl py-2 px-1.5 flex flex-col items-center transition-colors ${
                   isSelected
                     ? 'bg-[var(--text)] text-[var(--bg-elevated)] shadow-xs'
                     : 'bg-[var(--bg)] text-[var(--text)] border border-[var(--border)]'
@@ -332,8 +331,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
       {/* 3. Chronological Day Schedule (Calendar Events + Tasks + Free Windows) */}
       <section className="space-y-2">
-        <div className="flex items-center justify-between px-0.5">
-          <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-[14px] font-medium text-[var(--text-secondary)]">
             Карта дня ({dayCalendar.length} в календаре · {dayTasks.length} задач)
           </h2>
         </div>
@@ -387,9 +386,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         type="button"
                         onClick={() => onDeleteCustomEvent(event.id)}
                         aria-label="Удалить событие"
-                        className="h-9 w-9 rounded-xl flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--terra)]"
+                        className="h-11 w-11 rounded-xl flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--terra)] transition-colors"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                       </button>
                     )}
                   </div>
@@ -446,15 +445,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               return (
                 <div
                   key={`fw-${fw.startTime}-${fw.endTime}`}
-                  className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)]/60 px-3.5 py-2.5 flex items-center justify-between gap-2"
+                  className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)]/60 px-4 py-3 flex items-center justify-between gap-2"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Sparkles className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                    <Clock className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.75} />
                     <div>
-                      <div className="text-[12.5px] font-medium tabular-nums text-[var(--text-secondary)]">
+                      <div className="font-mono-num text-[12.5px] font-medium text-[var(--text-secondary)]">
                         Свободное окно · {fw.startTime}–{fw.endTime}
                       </div>
-                      <div className="text-[11px] text-[var(--text-tertiary)]">
+                      <div className="text-[11.5px] text-[var(--text-tertiary)]">
                         Чистое время с учётом буферов: {formatDurationRu(fw.durationMins)}
                       </div>
                     </div>
@@ -462,9 +461,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   <button
                     type="button"
                     onClick={() => openSlotBuilder(fw)}
-                    className="h-8 px-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border)] text-[12px] font-medium text-[var(--text)] shrink-0 active:scale-96"
+                    className="min-h-[40px] px-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] shrink-0 active:scale-95 transition-transform"
                   >
-                    + Слот сюда
+                    + Слот
                   </button>
                 </div>
               );

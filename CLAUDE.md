@@ -55,7 +55,10 @@ cd C:\Users\enfix\.gemini\antigravity\scratch\day-hq
 - Не менять пары (`lessonsCache`) — они только читаются из iCloud .ics.
 
 ## Локальные автоматизации Antigravity (сайдкар-агенты)
-- `day-hq-morning` (`05:30`) и `day-hq-evening` (`21:30`): только read-only синхронизация Google Календаря (`gcalendar readonly events` → `hq_cli.py sync-gcal --cloud`). Утреннюю сводку (06:00, без авторазбора `inbox`), напоминания за 1 час, привычки (21:30) и перенос хвостов (22:00) выполняет исключительно Google Apps Script; основной календарь для записи — iCloud CalDAV.
-- Отложенные автоматизации (Gmail→Штаб дня, радар арх-конкурсов, недельный аналитик) — пока не созданы.
+- `day-hq-morning` (`05:30`) и `day-hq-evening` (`21:30`): read-only синхронизация Google Календаря (`gcalendar readonly events` → `hq_cli.py sync-gcal --cloud`).
+- `day-hq-gmail-triage` (`10:00` и `18:00`, `flash`): разбор важных писем Gmail → `hq_cli.py cloud-smart-add` + черновики ответов (`create-draft`, без автоотправки) + тихий Telegram-дайджест.
+- `day-hq-arch-radar` (Сб `12:00`, `flash`): поиск открытых студенческих/международных арх-конкурсов и грантов → отчёт + дайджест в Telegram.
+- `day-hq-weekly-review` (Вс `20:00`, `pro`): выгрузка `cloud-pull` → `weekly-stats` → аналитический отчёт за 7 дней и прогноз на следующую неделю в Telegram.
+- Отчёты и реестры дедупликации: `~/.gemini/config/day-hq-automations/` (`reports/`, `gmail-seen.json`, `competitions-seen.json`).
 </Parameter>
 </invoke>

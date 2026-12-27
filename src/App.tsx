@@ -14,6 +14,7 @@ import {
 import { LessonBlock, ScheduledTask } from './types';
 import { formatRussianHeaderDate, todayISO } from './lib/dates';
 import { useHQStore } from './hooks/useHQStore';
+import { useFocusTimer } from './hooks/useFocusTimer';
 import { TodayView } from './components/TodayView';
 import { ScheduleView } from './components/ScheduleView';
 import { DeadlinesView } from './components/DeadlinesView';
@@ -21,15 +22,22 @@ import { InboxSyncView } from './components/InboxSyncView';
 import { TaskSheet } from './components/TaskSheet';
 import { EventSheet } from './components/EventSheet';
 import { SettingsSheet } from './components/SettingsSheet';
+import { QuickCaptureSheet } from './components/QuickCaptureSheet';
+import { CommandPalette } from './components/CommandPalette';
+import { EveningCheckInSheet } from './components/EveningCheckInSheet';
 
 type ActiveTab = 'today' | 'schedule' | 'deadlines' | 'inbox';
 
 export const App: React.FC = () => {
   const store = useHQStore();
+  const focusTimer = useFocusTimer(store.completeFocusSession);
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [eveningCheckInOpen, setEveningCheckInOpen] = useState(false);
   const quickInputRef = useRef<HTMLInputElement | null>(null);
 
   const today = todayISO();
@@ -41,23 +49,34 @@ export const App: React.FC = () => {
     (store.state.customEvents || []).find((e) => e.id === selectedEventId) || null;
 
   const hasCloudConfig = Boolean(store.settings.endpointUrl && store.settings.secretKey);
+  const anyOverlayOpen =
+    Boolean(activeTask) ||
+    Boolean(activeEvent) ||
+    settingsOpen ||
+    quickCaptureOpen ||
+    commandPaletteOpen ||
+    eveningCheckInOpen;
 
-  const focusQuickCapture = useCallback(() => {
-    setActiveTab('today');
-    window.setTimeout(() => {
-      quickInputRef.current?.focus();
-    }, 30);
+  const openCommandPalette = useCallback(() => {
+    setSettingsOpen(false);
+    setSelectedTaskId(null);
+    setSelectedEventId(null);
+    setQuickCaptureOpen(false);
+    setEveningCheckInOpen(false);
+    setCommandPaletteOpen(true);
   }, []);
+
+  const deferAllTodayToTomorrow = useCallback(() => {
+    const openToday = store.state.tasks.filter((t) => t.date === today && !t.done);
+    openToday.forEach((t) => store.deferTask(t.id, 'tomorrow'));
+  }, [store, today]);
 
   // Global Desktop Keyboard Shortcuts (Akiflow / Things 3 ergonomics)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setSettingsOpen(false);
-        setSelectedTaskId(null);
-        setSelectedEventId(null);
-        focusQuickCapture();
+        openCommandPalette();
         return;
       }
 
@@ -70,7 +89,7 @@ export const App: React.FC = () => {
 
       if (e.key === '/') {
         e.preventDefault();
-        focusQuickCapture();
+        openCommandPalette();
       } else if (e.key === '1') {
         setActiveTab('today');
       } else if (e.key === '2') {
@@ -85,13 +104,13 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focusQuickCapture, hasCloudConfig, store]);
+  }, [openCommandPalette, hasCloudConfig, store]);
 
   const syncDotColor =
     store.syncStatus === 'synced'
       ? 'bg-[var(--ok)]'
       : store.syncStatus === 'syncing'
-      ? 'bg-[var(--accent)] animate-pulse'
+      ? 'bg-[var(--accent)]'
       : store.syncStatus === 'error'
       ? 'bg-[var(--terra)]'
       : 'bg-[var(--border-strong)]';
@@ -119,7 +138,7 @@ export const App: React.FC = () => {
     hotkey: string;
     badge?: number;
     badgeAlert?: boolean;
-    Icon: React.ComponentType<{ className?: string }>;
+    Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
   }> = [
     {
       id: 'today',
@@ -157,35 +176,35 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-[100dvh] flex flex-col lg:flex-row bg-[var(--bg)] text-[var(--text)]">
-      {/* DESKTOP ARCHITECTURAL LEFT SIDEBAR (visible on >= 1024px) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-[258px] lg:shrink-0 lg:sticky lg:top-0 lg:h-[100dvh] border-r border-[var(--border)] bg-[var(--bg-elevated)]/80 backdrop-blur-md p-4 justify-between">
+      {/* DESKTOP ARCHITECTURAL LEFT SIDEBAR */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-[256px] lg:shrink-0 lg:sticky lg:top-0 lg:h-[100dvh] border-r border-[var(--border)] bg-[var(--bg-elevated)]/90 backdrop-blur-md p-4 justify-between">
         <div className="space-y-5">
           {/* Brand & Date */}
-          <div className="flex items-center gap-3 px-1 pt-0.5">
-            <div className="h-9 w-9 rounded-xl bg-[#1E2E3E] text-[#F7F6F3] flex items-center justify-center shadow-xs shrink-0">
-              <Compass className="w-5 h-5" />
+          <div className="flex items-center gap-3 px-1 pt-1">
+            <div className="h-9 w-9 rounded-xl bg-[#1E2E3E] text-[#F7F6F3] flex items-center justify-center shrink-0">
+              <Compass className="w-5 h-5" strokeWidth={1.75} />
             </div>
             <div className="min-w-0">
-              <div className="text-[15.5px] font-semibold tracking-tight leading-tight">
+              <div className="text-[15px] font-semibold tracking-tight leading-tight">
                 Штаб дня
               </div>
-              <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
+              <div className="text-[12px] text-[var(--text-secondary)] truncate">
                 {weekday}, {dayMonth}
               </div>
             </div>
           </div>
 
-          {/* Quick AI Capture Trigger */}
+          {/* Command Palette Trigger */}
           <button
             type="button"
-            onClick={focusQuickCapture}
-            className="w-full h-10 px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13px] font-medium flex items-center justify-between hover:opacity-92 active:scale-98 transition-all"
+            onClick={openCommandPalette}
+            className="w-full h-10 px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13px] font-medium flex items-center justify-between hover:opacity-90 active:scale-98 transition-opacity"
           >
             <span className="flex items-center gap-2">
-              <Plus className="w-4 h-4" />
-              Быстрый ИИ-ввод
+              <Plus className="w-4 h-4" strokeWidth={2} />
+              Быстрая команда
             </span>
-            <kbd className="text-[10.5px] opacity-75 font-mono">Ctrl+K</kbd>
+            <kbd className="font-mono-num text-[11px] opacity-75">Ctrl+K</kbd>
           </button>
 
           {/* Navigation Links */}
@@ -204,13 +223,13 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <span className="flex items-center gap-2.5 truncate">
-                    <Icon className="w-4 h-4 shrink-0" />
+                    <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                     <span className="truncate">{label}</span>
                   </span>
-                  <span className="flex items-center gap-1.5 shrink-0">
+                  <span className="flex items-center gap-2 shrink-0">
                     {badge !== undefined && (
                       <span
-                        className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] tabular-nums flex items-center justify-center ${
+                        className={`font-mono-num min-w-[20px] h-5 px-1.5 rounded-md text-[11px] flex items-center justify-center ${
                           badgeAlert
                             ? 'bg-[var(--terra)] text-white font-semibold'
                             : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
@@ -219,7 +238,7 @@ export const App: React.FC = () => {
                         {badge}
                       </span>
                     )}
-                    <kbd className="text-[10.5px] text-[var(--text-tertiary)] font-mono w-3.5 text-right">
+                    <kbd className="font-mono-num text-[11px] text-[var(--text-tertiary)] w-3 text-right">
                       {hotkey}
                     </kbd>
                   </span>
@@ -229,9 +248,9 @@ export const App: React.FC = () => {
           </nav>
         </div>
 
-        {/* Sidebar Footer: Cloud Status, Theme & Settings */}
+        {/* Sidebar Footer */}
         <div className="space-y-2 pt-3 border-t border-[var(--border)]">
-          <div className="px-2 py-1.5 rounded-xl bg-[var(--bg)] border border-[var(--border)] flex items-center justify-between gap-2">
+          <div className="px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className={`h-2 w-2 rounded-full shrink-0 ${syncDotColor}`} />
               <div className="min-w-0">
@@ -242,8 +261,8 @@ export const App: React.FC = () => {
                     ? 'iCloud + Telegram 24/7'
                     : 'Локальный режим'}
                 </div>
-                <div className="text-[10.5px] text-[var(--text-tertiary)] truncate">
-                  Память бота: {memoryCount}/250 · пуш за 1 ч
+                <div className="font-mono-num text-[11px] text-[var(--text-tertiary)] truncate">
+                  Память: {memoryCount}/250
                 </div>
               </div>
             </div>
@@ -253,22 +272,23 @@ export const App: React.FC = () => {
                 onClick={() => void store.syncNow()}
                 title="Обновить (R)"
                 aria-label="Синхронизировать"
-                className="h-7 w-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${store.syncStatus === 'syncing' ? 'animate-spin' : ''}`}
+                  strokeWidth={1.75}
                 />
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              className="flex-1 h-9 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] flex items-center justify-center gap-1.5"
+              className="flex-1 h-9 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] flex items-center justify-center gap-1.5 transition-colors"
             >
-              <Settings className="w-3.5 h-3.5" />
+              <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />
               Настройки
             </button>
             <button
@@ -278,12 +298,12 @@ export const App: React.FC = () => {
               }
               title="Переключить тему"
               aria-label="Переключить тему"
-              className="h-9 w-9 rounded-xl border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text)]"
+              className="h-9 w-9 rounded-xl border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"
             >
               {store.settings.theme === 'dark' ? (
-                <Sun className="w-3.5 h-3.5" />
+                <Sun className="w-4 h-4" strokeWidth={1.75} />
               ) : (
-                <Moon className="w-3.5 h-3.5" />
+                <Moon className="w-4 h-4" strokeWidth={1.75} />
               )}
             </button>
           </div>
@@ -292,32 +312,33 @@ export const App: React.FC = () => {
 
       {/* MAIN COLUMN */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Header (Mobile sticky header + Desktop clean section header) */}
-        <header className="sticky top-0 z-30 bg-[var(--bg)]/90 backdrop-blur-md border-b border-[var(--border)]/70 safe-top lg:pt-4">
+        {/* Top Header */}
+        <header className="sticky top-0 z-30 bg-[var(--bg)]/92 backdrop-blur-md border-b border-[var(--border)] safe-top lg:pt-4">
           <div
-            className={`mx-auto px-4 lg:px-8 py-2.5 lg:pb-3.5 flex items-center justify-between ${
+            className={`mx-auto px-4 lg:px-8 py-3 lg:pb-4 flex items-center justify-between ${
               activeTab === 'today' ? 'max-w-lg lg:max-w-5xl' : 'max-w-lg lg:max-w-3xl'
             }`}
           >
             <div>
-              <div className="text-[11.5px] font-medium uppercase tracking-wider text-[var(--text-secondary)]">
-                {weekday} · {dayMonth}
+              <div className="text-[12.5px] text-[var(--text-secondary)]">
+                {weekday}, {dayMonth}
               </div>
-              <h1 className="text-[21px] lg:text-[24px] font-semibold tracking-tight leading-tight">
+              <h1 className="text-[22px] lg:text-[24px] font-semibold tracking-tight leading-tight">
                 {pageTitle}
               </h1>
             </div>
 
-            <div className="flex items-center gap-1.5 lg:hidden">
+            <div className="flex items-center gap-2 lg:hidden">
               {hasCloudConfig && (
                 <button
                   type="button"
                   onClick={() => void store.syncNow()}
                   aria-label="Синхронизировать с облаком"
-                  className="h-10 w-10 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center justify-center text-[var(--text-secondary)] active:scale-96"
+                  className="h-11 w-11 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center justify-center text-[var(--text-secondary)] active:scale-95 transition-transform"
                 >
                   <RefreshCw
                     className={`w-4 h-4 ${store.syncStatus === 'syncing' ? 'animate-spin' : ''}`}
+                    strokeWidth={1.75}
                   />
                 </button>
               )}
@@ -325,17 +346,10 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 aria-label="Настройки и синхронизация"
-                className="h-10 px-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 text-[12px] text-[var(--text-secondary)] active:scale-96"
+                className="h-11 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] active:scale-95 transition-transform"
               >
                 <span className={`h-2 w-2 rounded-full ${syncDotColor}`} />
-                <span className="hidden xs:inline">
-                  {store.syncStatus === 'syncing'
-                    ? 'Синхр.'
-                    : hasCloudConfig
-                    ? 'Облако'
-                    : 'Локально'}
-                </span>
-                <Settings className="w-3.5 h-3.5" />
+                <Settings className="w-4 h-4" strokeWidth={1.75} />
               </button>
             </div>
           </div>
@@ -343,7 +357,7 @@ export const App: React.FC = () => {
 
         {/* Main Content */}
         <main
-          className={`flex-1 w-full mx-auto px-4 lg:px-8 pt-4 lg:pt-6 pb-24 lg:pb-10 ${
+          className={`flex-1 w-full mx-auto px-4 lg:px-8 pt-4 lg:pt-6 pb-28 lg:pb-10 ${
             activeTab === 'today' ? 'max-w-lg lg:max-w-5xl' : 'max-w-lg lg:max-w-3xl'
           }`}
         >
@@ -354,17 +368,20 @@ export const App: React.FC = () => {
               deadlines={store.state.deadlines}
               habits={store.state.habits}
               habitLogs={store.state.habitLogs}
+              focusTimer={focusTimer}
               quickInputRef={quickInputRef}
               onQuickAdd={store.addQuickItem}
               onToggleTask={store.toggleTask}
               onDeferTask={store.deferTask}
               onMoveTaskToToday={store.moveTaskToToday}
               onSelectTask={(t) => setSelectedTaskId(t.id)}
+              onSelectTaskById={(id) => setSelectedTaskId(id)}
               onSelectEvent={(ev) => setSelectedEventId(ev.id)}
               onToggleHabit={store.toggleHabitToday}
               onOpenHabitSettings={() => setSettingsOpen(true)}
               onOpenScheduleTab={() => setActiveTab('schedule')}
               onOpenDeadlinesTab={() => setActiveTab('deadlines')}
+              onOpenEveningCheckIn={() => setEveningCheckInOpen(true)}
             />
           )}
 
@@ -403,21 +420,31 @@ export const App: React.FC = () => {
               lastSyncedAt={store.lastSyncedAt}
               syncError={store.syncError}
               hasCloudConfig={hasCloudConfig}
-              lessonsCount={store.calendarEvents.length}
               onAddInbox={(txt, tag) => store.addQuickItem(txt, false, tag)}
               onPromoteToToday={store.promoteInboxToToday}
               onRemoveInbox={store.removeInboxItem}
               onSaveMemory={store.saveMemoryFact}
               onDeleteMemory={store.deleteMemoryFact}
               onSyncNow={() => void store.syncNow()}
-              onOpenSettings={() => setSettingsOpen(true)}
             />
           )}
         </main>
       </div>
 
-      {/* iOS Bottom Tab Bar (4 tabs — hidden on Desktop >= 1024px) */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] bg-[var(--bg-elevated)]/92 backdrop-blur-md safe-bottom-nav">
+      {/* Mobile Floating Thumb-Zone '+' Button (Things 3) */}
+      {!anyOverlayOpen && (
+        <button
+          type="button"
+          onClick={() => setQuickCaptureOpen(true)}
+          aria-label="Добавить задачу или событие"
+          className="lg:hidden fixed right-4 bottom-[84px] z-30 h-14 w-14 rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] shadow-lg flex items-center justify-center active:scale-95 transition-transform"
+        >
+          <Plus className="w-6 h-6" strokeWidth={2} />
+        </button>
+      )}
+
+      {/* iOS Bottom Tab Bar */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] bg-[var(--bg-elevated)]/94 backdrop-blur-md safe-bottom-nav">
         <div className="max-w-lg mx-auto px-2 pt-1.5 grid grid-cols-4 gap-1">
           {navItems.map(({ id, shortLabel, badge, badgeAlert, Icon }) => (
             <button
@@ -429,14 +456,14 @@ export const App: React.FC = () => {
               }`}
             >
               <div className="relative">
-                <Icon className="w-5 h-5" />
+                <Icon className="w-5 h-5" strokeWidth={1.75} />
                 {badge !== undefined && badgeAlert && (
-                  <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--terra)] text-white text-[10px] font-semibold tabular-nums flex items-center justify-center">
+                  <span className="font-mono-num absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--terra)] text-white text-[10px] font-semibold flex items-center justify-center">
                     {badge}
                   </span>
                 )}
               </div>
-              <span className="text-[10.5px] font-medium">{shortLabel}</span>
+              <span className="text-[11px] font-medium">{shortLabel}</span>
             </button>
           ))}
         </div>
@@ -444,15 +471,15 @@ export const App: React.FC = () => {
 
       {/* Floating Undo / Info Toast */}
       {store.toast && (
-        <div className="fixed bottom-20 lg:bottom-6 inset-x-0 lg:left-[258px] z-50 px-4 pointer-events-none flex justify-center">
-          <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] px-4 py-2.5 shadow-lg flex items-center justify-between gap-3 text-[13px]">
+        <div className="fixed bottom-24 lg:bottom-6 inset-x-0 lg:left-[256px] z-50 px-4 pointer-events-none flex justify-center">
+          <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] px-4 py-3 shadow-lg flex items-center justify-between gap-3 text-[13px]">
             <span className="truncate">{store.toast.message}</span>
             <div className="flex items-center gap-2 shrink-0">
               {store.toast.canUndo && (
                 <button
                   type="button"
                   onClick={store.undoLast}
-                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)]/18 font-semibold text-[12.5px] active:scale-95"
+                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)]/20 font-medium text-[12.5px] active:scale-95 transition-transform"
                 >
                   Отменить
                 </button>
@@ -461,7 +488,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={store.dismissToast}
                 aria-label="Закрыть"
-                className="opacity-70 hover:opacity-100 text-[12px] px-1"
+                className="opacity-70 hover:opacity-100 text-[12px] px-1.5 py-1"
               >
                 ✕
               </button>
@@ -470,15 +497,57 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Sheets / Modals */}
+      {/* Sheets & Modals */}
+      <QuickCaptureSheet
+        open={quickCaptureOpen}
+        onClose={() => setQuickCaptureOpen(false)}
+        onQuickAdd={store.addQuickItem}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        hasCloudConfig={hasCloudConfig}
+        isDark={
+          store.settings.theme === 'dark' ||
+          (store.settings.theme === 'system' &&
+            typeof document !== 'undefined' &&
+            document.documentElement.classList.contains('dark'))
+        }
+        onQuickAdd={store.addQuickItem}
+        onNavigate={setActiveTab}
+        onOpenEveningCheckIn={() => setEveningCheckInOpen(true)}
+        onSyncNow={() => void store.syncNow()}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleTheme={() => {
+          const currentlyDark =
+            store.settings.theme === 'dark' ||
+            (store.settings.theme === 'system' &&
+              typeof document !== 'undefined' &&
+              document.documentElement.classList.contains('dark'));
+          store.setTheme(currentlyDark ? 'light' : 'dark');
+        }}
+      />
+
+      <EveningCheckInSheet
+        open={eveningCheckInOpen}
+        onClose={() => setEveningCheckInOpen(false)}
+        tasks={store.state.tasks}
+        habits={store.state.habits}
+        habitLogs={store.state.habitLogs}
+        onToggleTask={store.toggleTask}
+        onToggleHabit={store.toggleHabitToday}
+        onDeferAllToTomorrow={deferAllTodayToTomorrow}
+      />
+
       <TaskSheet
         task={activeTask}
+        focusTimer={focusTimer}
         onClose={() => setSelectedTaskId(null)}
         onUpdate={store.updateTask}
         onToggleDone={store.toggleTask}
         onDefer={store.deferTask}
         onDelete={store.deleteTask}
-        onFocusCompleted={store.completeFocusSession}
       />
 
       <EventSheet

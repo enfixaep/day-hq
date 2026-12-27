@@ -48,7 +48,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({ open, onClose, title, 
           )}
         </div>
 
-        <div className="overflow-y-auto px-5 pt-3 pb-4">{children}</div>
+        <div className="overflow-y-auto sheet-scroll px-5 pt-3 pb-4">{children}</div>
       </div>
     </div>
   );

@@ -455,48 +455,50 @@ describe('Code.gs server sync, iCloud diff queue, bot, and calendar parsing', ()
 
   it('parses RECURRENCE-ID, COUNT, and STATUS:CANCELLED accurately in parseIcs16Days', () => {
     const env = createGasEnv();
+    const todayStr = env.ctx.fmtISO(new Date()).replace(/-/g, '');
     const ics = [
       'BEGIN:VCALENDAR',
       'BEGIN:VEVENT',
       'UID:series-1',
       'SUMMARY:Лекция',
-      'DTSTART:20261226T090000',
-      'DTEND:20261226T103000',
+      `DTSTART:${todayStr}T090000`,
+      `DTEND:${todayStr}T103000`,
       'RRULE:FREQ=DAILY;COUNT=2',
       'END:VEVENT',
       'BEGIN:VEVENT',
       'UID:cancel-1',
       'SUMMARY:Отменено',
       'STATUS:CANCELLED',
-      'DTSTART:20261226T120000',
-      'DTEND:20261226T130000',
+      `DTSTART:${todayStr}T120000`,
+      `DTEND:${todayStr}T130000`,
       'END:VEVENT',
       'END:VCALENDAR',
     ].join('\r\n');
-    const items = env.ctx.parseIcs16Days(ics, '2026-12-26', 10);
+    const items = env.ctx.parseIcs16Days(ics);
     expect(items).toHaveLength(2);
     expect(items.every((x: { title: string }) => x.title === 'Лекция')).toBe(true);
   });
 
   it('skips @dayhq.app events in parseIcs16Days, supports POST pull, and prunes old rem60 keys', () => {
     const env = createGasEnv();
+    const todayStr = env.ctx.fmtISO(new Date()).replace(/-/g, '');
     const ics = [
       'BEGIN:VCALENDAR',
       'BEGIN:VEVENT',
       'UID:cal-own-1@dayhq.app',
       'SUMMARY:Своё событие',
-      'DTSTART:20261226T140000',
-      'DTEND:20261226T150000',
+      `DTSTART:${todayStr}T140000`,
+      `DTEND:${todayStr}T150000`,
       'END:VEVENT',
       'BEGIN:VEVENT',
       'UID:uni-1',
       'SUMMARY:Пара',
-      'DTSTART:20261226T100000',
-      'DTEND:20261226T113000',
+      `DTSTART:${todayStr}T100000`,
+      `DTEND:${todayStr}T113000`,
       'END:VEVENT',
       'END:VCALENDAR',
     ].join('\r\n');
-    const parsed = env.ctx.parseIcs16Days(ics, '2026-12-26', 5);
+    const parsed = env.ctx.parseIcs16Days(ics);
     expect(parsed).toHaveLength(1);
     expect(parsed[0].title).toBe('Пара');
 

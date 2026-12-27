@@ -104,10 +104,10 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
       <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-4">
         <div className="flex items-center justify-between mb-3">
           <div>
-            <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+            <h2 className="text-[14px] font-medium text-[var(--text)]">
               Нагрузка на 14 дней
             </h2>
-            <p className="text-[11.5px] text-[var(--text-tertiary)] mt-0.5">
+            <p className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
               Учитывает пары, слоты задач и вес дедлайнов
             </p>
           </div>
@@ -145,7 +145,7 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                 <div className="h-12 w-3 rounded-full bg-[var(--bg-subtle)] flex items-end overflow-hidden p-[1px]">
                   <div
                     style={{ height: `${heightPct}%` }}
-                    className={`w-full rounded-full transition-all ${LEVEL_BAR_COLOR[day.level]}`}
+                    className={`w-full rounded-full transition-[height] duration-300 ${LEVEL_BAR_COLOR[day.level]}`}
                   />
                 </div>
                 <span className="mt-1 h-1.5 flex items-center justify-center">
@@ -177,16 +177,16 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
 
       {/* 2. Deadlines List */}
       <section>
-        <div className="flex items-center justify-between mb-2.5 px-0.5">
-          <h2 className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+        <div className="flex items-center justify-between mb-3 px-1">
+          <h2 className="text-[14px] font-medium text-[var(--text-secondary)]">
             Сдачи и курсовые ({deadlines.filter((d) => !d.done).length})
           </h2>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="h-9 px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12.5px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+            className="min-h-[40px] px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-4 h-4" strokeWidth={2} />
             Дедлайн
           </button>
         </div>
@@ -287,10 +287,10 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                           <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
                             <div
                               style={{ width: `${pct}%` }}
-                              className="h-full rounded-full bg-[var(--accent)] transition-all"
+                              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
                             />
                           </div>
-                          <span className="text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+                          <span className="font-mono-num text-[11.5px] text-[var(--text-secondary)]">
                             {subDone}/{subTotal}
                           </span>
                         </div>
@@ -338,7 +338,7 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => onScheduleSubtask(dl.id, st.id)}
-                                className="h-7 px-2 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11.5px] font-medium shrink-0 active:scale-95"
+                                className="min-h-[36px] px-3 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-[12px] font-medium shrink-0 active:scale-95 transition-transform"
                               >
                                 + В слот
                               </button>
