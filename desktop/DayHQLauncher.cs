@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -8,26 +9,33 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Штаб дня")]
 [assembly: AssemblyDescription("Штаб дня — личный десктоп-планировщик с синхронизацией iCloud и Telegram")]
 [assembly: AssemblyProduct("Штаб дня (Day HQ)")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace DayHQDesktop
 {
     internal static class Program
     {
         private const string BaseAppUrl = "https://enfixaep.github.io/day-hq/";
+        private const string ConnectedMarkerFile = ".dayhq-profile-connected";
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             try
             {
+                bool forceReauth = args != null && args.Any(a =>
+                    string.Equals(a, "--reauth", StringComparison.OrdinalIgnoreCase));
+
                 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string profileDir = Path.Combine(localAppData, "DayHQ", "Profile");
                 Directory.CreateDirectory(profileDir);
 
-                string targetUrl = BuildLaunchUrl();
+                string markerPath = Path.Combine(profileDir, ConnectedMarkerFile);
+                bool needsBootstrapAuth = forceReauth || !File.Exists(markerPath);
+
                 string browserExe = FindAppHostExecutable();
+                string targetUrl = needsBootstrapAuth ? BuildBootstrapLaunchUrl() : BaseAppUrl;
 
                 if (!string.IsNullOrEmpty(browserExe))
                 {
@@ -42,13 +50,25 @@ namespace DayHQDesktop
                         UseShellExecute = false
                     };
                     Process.Start(psi);
+
+                    if (needsBootstrapAuth && !string.Equals(targetUrl, BaseAppUrl, StringComparison.Ordinal))
+                    {
+                        try
+                        {
+                            File.WriteAllText(markerPath, DateTime.UtcNow.ToString("O"));
+                        }
+                        catch
+                        {
+                            // Non-fatal: marker write failure only means next launch may re-bootstrap
+                        }
+                    }
                     return;
                 }
 
-                // Fallback to default system browser if Edge/Chrome is relocated
+                // Fallback to default system browser if Edge/Chrome is relocated (never leak secret into external browser URL)
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = targetUrl,
+                    FileName = BaseAppUrl,
                     UseShellExecute = true
                 });
             }
@@ -63,7 +83,7 @@ namespace DayHQDesktop
             }
         }
 
-        private static string BuildLaunchUrl()
+        private static string BuildBootstrapLaunchUrl()
         {
             try
             {

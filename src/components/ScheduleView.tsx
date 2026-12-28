@@ -433,7 +433,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onToggleTask(task.id)}
-                      className="h-10 w-10 shrink-0 flex items-center justify-center rounded-xl"
+                      aria-label={
+                        task.done
+                          ? `Вернуть задачу «${task.title}» в активные`
+                          : `Отметить выполненной задачу «${task.title}»`
+                      }
+                      aria-pressed={task.done}
+                      className="min-h-[44px] min-w-[44px] shrink-0 flex items-center justify-center rounded-xl transition-colors"
                     >
                       <span
                         className={`h-5 w-5 rounded-full border flex items-center justify-center ${

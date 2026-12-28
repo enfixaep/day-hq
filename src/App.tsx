@@ -75,9 +75,11 @@ export const App: React.FC = () => {
     setCommandPaletteOpen(true);
   }, []);
 
-  // Global Desktop Keyboard Shortcuts (Akiflow / Things 3 ergonomics)
+  // Global Desktop Keyboard Shortcuts (disabled while any dialog/sheet overlay is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (anyOverlayOpen) return;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         openCommandPalette();
@@ -108,7 +110,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openCommandPalette, hasCloudConfig, store]);
+  }, [anyOverlayOpen, openCommandPalette, hasCloudConfig, store]);
 
   const syncDotColor =
     store.syncStatus === 'synced'
@@ -261,12 +263,16 @@ export const App: React.FC = () => {
                 <div className="text-[12px] font-medium text-[var(--text)] truncate">
                   {store.syncStatus === 'syncing'
                     ? 'Синхронизация...'
+                    : store.pendingOpsCount > 0
+                    ? `В очереди: ${store.pendingOpsCount}`
                     : hasCloudConfig
                     ? 'iCloud + Telegram 24/7'
                     : 'Локальный режим'}
                 </div>
                 <div className="font-mono-num text-[11px] text-[var(--text-tertiary)] truncate">
-                  Память: {memoryCount}/250
+                  {store.lastSyncedAt
+                    ? `Синхр: ${store.lastSyncedAt.slice(11, 16)} · Память ${memoryCount}/250`
+                    : `Память: ${memoryCount}/250`}
                 </div>
               </div>
             </div>
@@ -365,6 +371,83 @@ export const App: React.FC = () => {
             activeTab === 'today' ? 'max-w-lg lg:max-w-5xl' : 'max-w-lg lg:max-w-3xl'
           }`}
         >
+          {store.storageError && (
+            <div
+              role="alert"
+              className="mb-4 rounded-2xl border border-[var(--terra)]/45 bg-[var(--bg-elevated)] px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--terra)]">
+                  Ошибка локального сохранения
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {store.storageError}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void store.retryStorageSave()}
+                  className="min-h-[40px] px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12px] font-medium"
+                >
+                  Повторить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([store.exportLocalBackupJson()], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `day-hq-backup-${today}.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl border border-[var(--border)] text-[12px] font-medium text-[var(--text)]"
+                >
+                  Экспорт JSON
+                </button>
+              </div>
+            </div>
+          )}
+
+          {store.conflicts.length > 0 && (
+            <div
+              role="alert"
+              className="mb-4 rounded-2xl border border-[var(--terra)]/40 bg-[var(--bg-elevated)] px-3.5 py-3 space-y-2"
+            >
+              <div className="text-[13px] font-medium text-[var(--text)]">
+                Конфликт синхронизации ({store.conflicts.length})
+              </div>
+              {store.conflicts.slice(0, 3).map((cf) => (
+                <div
+                  key={cf.id}
+                  className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)]"
+                >
+                  <div className="text-[12px] text-[var(--text-secondary)] truncate">
+                    {cf.entityType}: {cf.field || cf.entityId}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => store.resolveConflict(cf.id, 'local')}
+                      className="min-h-[36px] px-2.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[12px] font-medium"
+                    >
+                      Оставить локальную
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => store.resolveConflict(cf.id, 'remote')}
+                      className="min-h-[36px] px-2.5 rounded-lg border border-[var(--border)] text-[12px] font-medium text-[var(--text-secondary)]"
+                    >
+                      Принять облачную
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {!hasCloudConfig && (
             <div className="mb-4 rounded-2xl border border-[var(--accent)]/35 bg-[var(--bg-elevated)] px-3.5 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">

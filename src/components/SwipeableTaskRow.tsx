@@ -73,6 +73,12 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
     }
   };
 
+  const onTouchCancel = () => {
+    startRef.current = null;
+    setDragging(false);
+    setOffsetX(0);
+  };
+
   const showRight = offsetX > 12;
   const showLeft = offsetX < -12 && !done;
 
@@ -104,7 +110,7 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        onTouchCancel={onTouchEnd}
+        onTouchCancel={onTouchCancel}
         style={{ transform: offsetX ? `translate3d(${offsetX}px, 0, 0)` : undefined }}
         className={dragging ? '' : 'transition-transform duration-200 ease-out'}
       >

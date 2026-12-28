@@ -245,13 +245,23 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onToggleDone(dl.id)}
-                      className={`mt-0.5 h-5.5 w-5.5 shrink-0 rounded-full border flex items-center justify-center ${
+                      aria-label={
                         dl.done
-                          ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                          : 'border-[var(--border-strong)]'
-                      }`}
+                          ? `Вернуть дедлайн «${dl.title}» в активные`
+                          : `Отметить выполненным дедлайн «${dl.title}»`
+                      }
+                      aria-pressed={dl.done}
+                      className="-m-2.5 min-h-[44px] min-w-[44px] shrink-0 flex items-center justify-center rounded-xl transition-colors"
                     >
-                      {dl.done && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+                      <span
+                        className={`h-5.5 w-5.5 rounded-full border flex items-center justify-center ${
+                          dl.done
+                            ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                            : 'border-[var(--border-strong)]'
+                        }`}
+                      >
+                        {dl.done && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+                      </span>
                     </button>
 
                     <div className="flex-1 min-w-0">

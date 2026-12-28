@@ -16,6 +16,89 @@ export interface FocusTimerController {
   clearSession: () => void;
 }
 
+export const FOCUS_SESSION_KEY = 'day_hq_focus_session_v1';
+export const FOCUS_CREDITED_KEY = 'day_hq_focus_credited_v1';
+
+interface PersistedFocusSession {
+  sessionId: string;
+  activeTaskId: string | null;
+  activeTaskTitle: string;
+  presetMins: FocusPresetMins;
+  remainingSec: number;
+  running: boolean;
+  endTimestamp: number | null;
+}
+
+function genSessionId(): string {
+  return `foc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function loadPersistedFocusSession(): PersistedFocusSession | null {
+  try {
+    const raw = localStorage.getItem(FOCUS_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedFocusSession>;
+    const preset: FocusPresetMins =
+      parsed.presetMins === 10 || parsed.presetMins === 45 ? parsed.presetMins : 25;
+    return {
+      sessionId: typeof parsed.sessionId === 'string' && parsed.sessionId ? parsed.sessionId : genSessionId(),
+      activeTaskId: typeof parsed.activeTaskId === 'string' ? parsed.activeTaskId : null,
+      activeTaskTitle: typeof parsed.activeTaskTitle === 'string' ? parsed.activeTaskTitle : '',
+      presetMins: preset,
+      remainingSec:
+        typeof parsed.remainingSec === 'number' && Number.isFinite(parsed.remainingSec)
+          ? Math.max(0, Math.round(parsed.remainingSec))
+          : preset * 60,
+      running: Boolean(parsed.running),
+      endTimestamp:
+        typeof parsed.endTimestamp === 'number' && Number.isFinite(parsed.endTimestamp)
+          ? parsed.endTimestamp
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedFocusSession(session: PersistedFocusSession | null): void {
+  try {
+    if (!session) {
+      localStorage.removeItem(FOCUS_SESSION_KEY);
+    } else {
+      localStorage.setItem(FOCUS_SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function hasCreditedSession(sessionId: string): boolean {
+  if (!sessionId) return false;
+  try {
+    const raw = localStorage.getItem(FOCUS_CREDITED_KEY);
+    if (!raw) return false;
+    const list = JSON.parse(raw);
+    return Array.isArray(list) && list.includes(sessionId);
+  } catch {
+    return false;
+  }
+}
+
+export function markSessionCredited(sessionId: string): boolean {
+  if (!sessionId) return false;
+  try {
+    const raw = localStorage.getItem(FOCUS_CREDITED_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    const safeList = Array.isArray(list) ? list : [];
+    if (safeList.includes(sessionId)) return false;
+    const next = [...safeList, sessionId].slice(-50);
+    localStorage.setItem(FOCUS_CREDITED_KEY, JSON.stringify(next));
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 function playGentleChime() {
   try {
     const AudioCtx =
@@ -45,17 +128,69 @@ function playGentleChime() {
 export function useFocusTimer(
   onFocusCompleted: (taskId: string | null, mins: number) => void
 ): FocusTimerController {
-  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [activeTaskTitle, setActiveTaskTitle] = useState('');
-  const [presetMins, setPresetMins] = useState<FocusPresetMins>(25);
-  const [remainingSec, setRemainingSec] = useState(25 * 60);
-  const [running, setRunning] = useState(false);
+  const initial = loadPersistedFocusSession();
+  const initialRemaining =
+    initial && initial.running && initial.endTimestamp
+      ? Math.max(0, Math.round((initial.endTimestamp - Date.now()) / 1000))
+      : initial?.remainingSec ?? 25 * 60;
+
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(initial?.activeTaskId ?? null);
+  const [activeTaskTitle, setActiveTaskTitle] = useState(initial?.activeTaskTitle ?? '');
+  const [presetMins, setPresetMins] = useState<FocusPresetMins>(initial?.presetMins ?? 25);
+  const [remainingSec, setRemainingSec] = useState(initialRemaining);
+  const [running, setRunning] = useState(Boolean(initial?.running && initial?.endTimestamp));
   const [focusDoneBanner, setFocusDoneBanner] = useState(false);
-  const endTimestampRef = useRef<number | null>(null);
-  const activeTaskIdRef = useRef<string | null>(null);
+
+  const sessionIdRef = useRef<string>(initial?.sessionId || genSessionId());
+  const endTimestampRef = useRef<number | null>(
+    initial?.running && initial?.endTimestamp ? initial.endTimestamp : null
+  );
+  const activeTaskIdRef = useRef<string | null>(activeTaskId);
   activeTaskIdRef.current = activeTaskId;
-  const presetMinsRef = useRef<FocusPresetMins>(25);
+  const activeTaskTitleRef = useRef<string>(activeTaskTitle);
+  activeTaskTitleRef.current = activeTaskTitle;
+  const presetMinsRef = useRef<FocusPresetMins>(presetMins);
   presetMinsRef.current = presetMins;
+
+  const persistState = useCallback(
+    (
+      nextRunning: boolean,
+      nextRemaining: number,
+      nextEndTs: number | null,
+      nextTaskId: string | null = activeTaskIdRef.current,
+      nextTaskTitle: string = activeTaskTitleRef.current,
+      nextPreset: FocusPresetMins = presetMinsRef.current
+    ) => {
+      savePersistedFocusSession({
+        sessionId: sessionIdRef.current,
+        activeTaskId: nextTaskId,
+        activeTaskTitle: nextTaskTitle,
+        presetMins: nextPreset,
+        remainingSec: nextRemaining,
+        running: nextRunning,
+        endTimestamp: nextEndTs,
+      });
+    },
+    []
+  );
+
+  const finalizeSessionOnce = useCallback(() => {
+    const sid = sessionIdRef.current;
+    endTimestampRef.current = null;
+    setRunning(false);
+    setRemainingSec(0);
+    setFocusDoneBanner(true);
+    persistState(false, 0, null);
+    if (!hasCreditedSession(sid) && markSessionCredited(sid)) {
+      playGentleChime();
+      try {
+        navigator.vibrate?.([15, 40, 15]);
+      } catch {
+        // ignore
+      }
+      onFocusCompleted(activeTaskIdRef.current, presetMinsRef.current);
+    }
+  }, [onFocusCompleted, persistState]);
 
   useEffect(() => {
     if (!running) return;
@@ -64,46 +199,47 @@ export function useFocusTimer(
       const left = Math.max(0, Math.round((endTimestampRef.current - Date.now()) / 1000));
       setRemainingSec(left);
       if (left <= 0) {
-        endTimestampRef.current = null;
-        setRunning(false);
-        setFocusDoneBanner(true);
-        playGentleChime();
-        try {
-          navigator.vibrate?.([15, 40, 15]);
-        } catch {
-          // ignore
-        }
-        onFocusCompleted(activeTaskIdRef.current, presetMinsRef.current);
+        finalizeSessionOnce();
       }
     };
+    // Immediate tick on mount/resume so expired sessions after SW update/reload finish cleanly once
+    tick();
     const id = window.setInterval(tick, 500);
     document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [running, onFocusCompleted]);
+  }, [running, finalizeSessionOnce]);
 
   const toggleForTask = useCallback(
     (taskId: string, taskTitle: string) => {
       if (running && activeTaskId === taskId) {
-        if (endTimestampRef.current) {
-          setRemainingSec(Math.max(0, Math.round((endTimestampRef.current - Date.now()) / 1000)));
-        }
+        const left = endTimestampRef.current
+          ? Math.max(0, Math.round((endTimestampRef.current - Date.now()) / 1000))
+          : remainingSec;
+        setRemainingSec(left);
         endTimestampRef.current = null;
         setRunning(false);
+        persistState(false, left, null, taskId, taskTitle, presetMins);
         return;
       }
       const switching = activeTaskId !== taskId;
-      const startFrom = switching || remainingSec <= 0 ? presetMins * 60 : remainingSec;
+      const startingFresh = switching || remainingSec <= 0;
+      if (startingFresh) {
+        sessionIdRef.current = genSessionId();
+      }
+      const startFrom = startingFresh ? presetMins * 60 : remainingSec;
+      const endTs = Date.now() + startFrom * 1000;
       setActiveTaskId(taskId);
       setActiveTaskTitle(taskTitle);
       setRemainingSec(startFrom);
-      endTimestampRef.current = Date.now() + startFrom * 1000;
+      endTimestampRef.current = endTs;
       setFocusDoneBanner(false);
       setRunning(true);
+      persistState(true, startFrom, endTs, taskId, taskTitle, presetMins);
     },
-    [running, activeTaskId, remainingSec, presetMins]
+    [running, activeTaskId, remainingSec, presetMins, persistState]
   );
 
   const toggleCurrent = useCallback(() => {
@@ -113,22 +249,26 @@ export function useFocusTimer(
 
   const reset = useCallback(
     (mins: FocusPresetMins = presetMins) => {
+      sessionIdRef.current = genSessionId();
       endTimestampRef.current = null;
       setRunning(false);
       setPresetMins(mins);
       setRemainingSec(mins * 60);
       setFocusDoneBanner(false);
+      persistState(false, mins * 60, null, activeTaskIdRef.current, activeTaskTitleRef.current, mins);
     },
-    [presetMins]
+    [presetMins, persistState]
   );
 
   const clearSession = useCallback(() => {
+    sessionIdRef.current = genSessionId();
     endTimestampRef.current = null;
     setRunning(false);
     setActiveTaskId(null);
     setActiveTaskTitle('');
     setRemainingSec(presetMins * 60);
     setFocusDoneBanner(false);
+    savePersistedFocusSession(null);
   }, [presetMins]);
 
   const hasActiveSession =
