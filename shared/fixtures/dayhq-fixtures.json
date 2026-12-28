@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 2,
+  "timezone": "Asia/Qyzylorda",
+  "tzOffsetMinutes": 300,
+  "icsCases": [
+    {
+      "name": "daily_count_1",
+      "windowStart": "2030-01-01",
+      "daysAhead": 3,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:class-count-1\nSUMMARY:A\nDTSTART:20300101T090000\nDTEND:20300101T100000\nRRULE:FREQ=DAILY;COUNT=1\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedDates": ["2030-01-01"]
+    },
+    {
+      "name": "cancelled_status",
+      "windowStart": "2030-01-01",
+      "daysAhead": 3,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:class-cancelled\nSUMMARY:A\nDTSTART:20300101T090000\nDTEND:20300101T100000\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedDates": []
+    },
+    {
+      "name": "own_dayhq_uid",
+      "windowStart": "2030-01-01",
+      "daysAhead": 3,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:abc@dayhq.app\nSUMMARY:Own Slot\nDTSTART:20300101T090000\nDTEND:20300101T100000\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedDates": []
+    },
+    {
+      "name": "exdate_and_recurrence_id_override",
+      "windowStart": "2030-01-01",
+      "daysAhead": 4,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:series-1\nSUMMARY:Лекция\nDTSTART:20300101T090000\nDTEND:20300101T103000\nRRULE:FREQ=DAILY;COUNT=4\nEXDATE:20300102T090000\nEND:VEVENT\nBEGIN:VEVENT\nUID:series-1\nRECURRENCE-ID:20300103T090000\nSUMMARY:Лекция (перенос)\nDTSTART:20300103T140000\nDTEND:20300103T153000\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedEvents": [
+        { "date": "2030-01-01", "startTime": "09:00", "endTime": "10:30", "title": "Лекция" },
+        { "date": "2030-01-03", "startTime": "14:00", "endTime": "15:30", "title": "Лекция (перенос)" },
+        { "date": "2030-01-04", "startTime": "09:00", "endTime": "10:30", "title": "Лекция" }
+      ]
+    },
+    {
+      "name": "tzid_utc_and_almaty",
+      "windowStart": "2030-01-01",
+      "daysAhead": 2,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:tz-utc\nSUMMARY:UTC Call\nDTSTART:20300101T050000Z\nDTEND:20300101T060000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:tz-moscow\nSUMMARY:Moscow Call\nDTSTART;TZID=Europe/Moscow:20300101T100000\nDTEND;TZID=Europe/Moscow:20300101T110000\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedEvents": [
+        { "date": "2030-01-01", "startTime": "10:00", "endTime": "11:00", "title": "UTC Call" },
+        { "date": "2030-01-01", "startTime": "12:00", "endTime": "13:00", "title": "Moscow Call" }
+      ]
+    },
+    {
+      "name": "leap_day_feb_29",
+      "windowStart": "2028-02-28",
+      "daysAhead": 3,
+      "ics": "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:leap-2028\nSUMMARY:Leap Studio\nDTSTART:20280229T110000\nDTEND:20280229T123000\nEND:VEVENT\nEND:VCALENDAR",
+      "expectedDates": ["2028-02-29"]
+    }
+  ],
+  "nlpCases": [
+    {
+      "input": "Читать завтра в 23:59",
+      "createdAt": "2026-12-28T07:00:00Z",
+      "expectHasTime": false,
+      "expectZeroLength": false,
+      "expectNeedsClarification": true
+    },
+    {
+      "input": "Читать завтра в 23:30",
+      "createdAt": "2026-12-28T07:00:00Z",
+      "expectHasTime": true,
+      "expectStartTime": "23:30",
+      "expectEndTime": "23:59",
+      "expectZeroLength": false
+    },
+    {
+      "input": "Созвон завтра в 12:70",
+      "createdAt": "2026-12-28T07:00:00Z",
+      "expectHasTime": false,
+      "expectZeroLength": false
+    },
+    {
+      "input": "Проект завтра с 10:75 до 11:30",
+      "createdAt": "2026-12-28T07:00:00Z",
+      "expectHasTime": false,
+      "expectZeroLength": false
+    }
+  ]
+}

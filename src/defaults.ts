@@ -55,8 +55,9 @@ export function createInitialState(): HQState {
   const now = new Date().toISOString();
 
   return {
-    version: 1,
+    version: 2,
     revision: 1,
+    isDemo: true,
     updatedAt: now,
     icsUrl: '',
     inbox: [],

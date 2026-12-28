@@ -18,17 +18,20 @@ export function detectRussianTag(text: string, fallback: TaskTag = 'Учёба')
 const B_START = '(?:^|[\\s,;(])';
 const B_END = '(?=$|[\\s,;.!?)])';
 
-export function parseNaturalRussianTask(
-  rawText: string,
-  createdAtIso?: string,
-  fallbackTag: TaskTag = 'Учёба'
-): {
+export interface ParsedRussianTask {
   title: string;
   tag: TaskTag;
   date?: string;
   startTime?: string;
   endTime?: string;
-} {
+  needsTimeClarification?: boolean;
+}
+
+export function parseNaturalRussianTask(
+  rawText: string,
+  createdAtIso?: string,
+  fallbackTag: TaskTag = 'Учёба'
+): ParsedRussianTask {
   const text = rawText.trim();
   const low = text.toLowerCase();
   const today = todayISO();
@@ -58,6 +61,7 @@ export function parseNaturalRussianTask(
 
   let startTime: string | undefined;
   let endTime: string | undefined;
+  let needsTimeClarification = false;
 
   const rangeMatch = low.match(
     /(?:(?:^|\s)с\s+)?(\d{1,2})(?:[:.\s](\d{2}))?\s*(?:до|[-–—])\s*(\d{1,2})(?:[:.\s](\d{2}))?(?=$|[\s,;.!?)])/
@@ -67,13 +71,16 @@ export function parseNaturalRussianTask(
     const m1 = rangeMatch[2] ? Number(rangeMatch[2]) : 0;
     const h2 = Number(rangeMatch[3]);
     const m2 = rangeMatch[4] ? Number(rangeMatch[4]) : 0;
-    if (h1 <= 23 && h2 <= 23 && h2 * 60 + m2 > h1 * 60 + m1) {
+    // Strict validation: hours 0..23, minutes 0..59, positive duration within day
+    if (h1 <= 23 && h2 <= 23 && m1 <= 59 && m2 <= 59 && h2 * 60 + m2 > h1 * 60 + m1) {
       startTime = minutesToTime(h1 * 60 + m1);
       endTime = minutesToTime(h2 * 60 + m2);
+    } else if (h1 <= 23 && h2 <= 23 && m1 <= 59 && m2 <= 59) {
+      needsTimeClarification = true;
     }
   }
 
-  if (!startTime) {
+  if (!startTime && !rangeMatch) {
     const atMatch = low.match(
       /(?:^|[\s,;(])в\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/i
     );
@@ -81,8 +88,15 @@ export function parseNaturalRussianTask(
       const hh = Number(atMatch[1]);
       const mm = atMatch[2] ? Number(atMatch[2]) : 0;
       if (hh <= 23 && mm <= 59) {
-        startTime = minutesToTime(hh * 60 + mm);
-        endTime = minutesToTime(Math.min(23 * 60 + 59, hh * 60 + mm + 60));
+        const startMins = hh * 60 + mm;
+        const endMins = Math.min(23 * 60 + 59, startMins + 60);
+        // Prevent zero-length or sub-5-minute intervals at the 23:59 day boundary (P2 #8)
+        if (endMins - startMins < 5) {
+          needsTimeClarification = true;
+        } else {
+          startTime = minutesToTime(startMins);
+          endTime = minutesToTime(endMins);
+        }
       }
     }
   }
@@ -105,5 +119,6 @@ export function parseNaturalRussianTask(
     date,
     startTime,
     endTime,
+    ...(needsTimeClarification ? { needsTimeClarification: true } : {}),
   };
 }

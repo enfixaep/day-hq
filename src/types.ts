@@ -60,8 +60,10 @@ export interface ScheduledTask {
   deadlineId?: string;
   gcalEventId?: string;
   icloudUid?: string;
+  icloudSyncStatus?: 'saved_local' | 'saved_hq' | 'pending_icloud' | 'in_calendar' | 'failed_icloud';
   createdAt: string;
   updatedAt?: string;
+  fieldUpdatedAt?: Record<string, string>;
 }
 
 export interface DeadlineItem {
@@ -159,6 +161,12 @@ export interface HQState {
   routines?: RoutineRule[];
   /** Rolling tombstone IDs (last 300) preventing stale-device resurrections */
   deletedIds?: string[];
+  /** Minimum server revision still covered by tombstones */
+  minSupportedRevision?: number;
+  /** True only for untouched starter/demo state */
+  isDemo?: boolean;
+  /** Server-managed CalDAV pending queue */
+  icloudPending?: Array<Record<string, unknown>>;
   lessonsUpdatedAt?: string;
   agentLogs: AgentLogEntry[];
 }

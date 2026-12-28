@@ -1,4 +1,5 @@
 import { createInitialState } from '../defaults';
+import { normalizeStatePure } from '../core/merge';
 import { CloudHealthReport, CloudSettings, HQState, LessonBlock } from '../types';
 
 const STATE_KEY = 'day_hq_state_v1';
@@ -214,32 +215,7 @@ export function setLocalDirty(dirty: boolean): void {
 }
 
 export function normalizeState(s: Partial<HQState>): HQState {
-  const fallback = createInitialState();
-  return {
-    version: s.version ?? 1,
-    revision: typeof s.revision === 'number' ? s.revision : 1,
-    updatedAt: s.updatedAt || new Date().toISOString(),
-    icsUrl: s.icsUrl ?? '',
-    extraIcsUrl: s.extraIcsUrl ?? '',
-    calendarUrlsUpdatedAt: s.calendarUrlsUpdatedAt,
-    inbox: Array.isArray(s.inbox) ? s.inbox : [],
-    tasks: Array.isArray(s.tasks) ? s.tasks : [],
-    deadlines: Array.isArray(s.deadlines) ? s.deadlines : [],
-    habits: Array.isArray(s.habits) && s.habits.length > 0 ? s.habits : fallback.habits,
-    habitLogs: s.habitLogs && typeof s.habitLogs === 'object' ? s.habitLogs : {},
-    habitLogsUpdatedAt:
-      s.habitLogsUpdatedAt && typeof s.habitLogsUpdatedAt === 'object'
-        ? s.habitLogsUpdatedAt
-        : {},
-    lessonsCache: Array.isArray(s.lessonsCache) ? s.lessonsCache : [],
-    gcalEventsCache: Array.isArray(s.gcalEventsCache) ? s.gcalEventsCache : [],
-    customEvents: Array.isArray(s.customEvents) ? s.customEvents : [],
-    memory: Array.isArray(s.memory) ? s.memory : [],
-    routines: Array.isArray(s.routines) ? s.routines : [],
-    deletedIds: Array.isArray(s.deletedIds) ? s.deletedIds.slice(-300) : [],
-    lessonsUpdatedAt: s.lessonsUpdatedAt,
-    agentLogs: Array.isArray(s.agentLogs) ? s.agentLogs : [],
-  };
+  return normalizeStatePure(s as Partial<HQState> & Record<string, unknown>);
 }
 
 export interface RemoteSyncResponse {
