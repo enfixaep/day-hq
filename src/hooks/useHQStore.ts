@@ -29,10 +29,28 @@ import {
 import { parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
 import {
+  computeConnectionId,
+  DiagnosticEvent,
+  generateOpId,
+  LocalDatabaseRecord,
+  OpEntry,
+  STATE_SCHEMA_VERSION,
+  SyncConflict,
+} from '../core/contracts';
+import { applyPendingOpsToSnapshot } from '../core/merge';
+import {
+  buildDiagnosticEvent,
+  createBackupBeforeSwitch,
+  migrateLegacyLocalStorageSync,
+  persistLocalTransaction,
+  readRecordFromIDB,
+  saveRestoredIdsSync,
+} from '../core/localRepo';
+import {
+  checkCloudRevision,
   extractSecretKey,
   isLocalDirty,
   loadCloudSettings,
-  loadLocalStateSync,
   normalizeState,
   pullCloudState,
   pushCloudState,
@@ -40,7 +58,6 @@ import {
   saveCloudSettings,
   saveLocalState,
   sendTestTelegramReminder,
-  setLocalDirty,
   smartAddCloudItem,
 } from '../lib/storage';
 
@@ -55,12 +72,25 @@ function withTombstone(prev: HQState, deletedId: string): string[] {
 }
 
 export function useHQStore() {
-  const [state, setState] = useState<HQState>(() => loadLocalStateSync());
-  const [settings, setSettings] = useState<CloudSettings>(() => loadCloudSettings());
+  const initialSettingsRef = useRef<CloudSettings | null>(null);
+  if (!initialSettingsRef.current) {
+    initialSettingsRef.current = loadCloudSettings();
+  }
+  const initialRecordRef = useRef<LocalDatabaseRecord | null>(null);
+  if (!initialRecordRef.current) {
+    initialRecordRef.current = migrateLegacyLocalStorageSync(initialSettingsRef.current);
+  }
+
+  const [settings, setSettings] = useState<CloudSettings>(() => initialSettingsRef.current!);
+  const [state, setState] = useState<HQState>(() => initialRecordRef.current!.state);
+  const [pendingOps, setPendingOps] = useState<OpEntry[]>(() => initialRecordRef.current!.pendingOps);
+  const [conflicts, setConflicts] = useState<SyncConflict[]>(() => initialRecordRef.current!.conflicts);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticEvent[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(
     settings.endpointUrl && settings.secretKey ? 'synced' : 'local'
   );
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => initialRecordRef.current!.lastSyncedAt);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
 
@@ -68,14 +98,63 @@ export function useHQStore() {
   stateRef.current = state;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const pendingOpsRef = useRef<OpEntry[]>(pendingOps);
+  pendingOpsRef.current = pendingOps;
+  const conflictsRef = useRef<SyncConflict[]>(conflicts);
+  conflictsRef.current = conflicts;
+  const serverRevisionRef = useRef<number>(initialRecordRef.current!.serverRevision);
+  const localSeqRef = useRef<number>(initialRecordRef.current!.localSeq);
+  const isDemoRef = useRef<boolean>(initialRecordRef.current!.isDemo);
+  const restoredIdsRef = useRef<string[]>(initialRecordRef.current!.restoredIds.slice());
+  const lastSyncedAtRef = useRef<string | null>(lastSyncedAt);
+  lastSyncedAtRef.current = lastSyncedAt;
   const pushTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const restoredIdsRef = useRef<string[]>([]);
   const mutationSeqRef = useRef(0);
   const inFlightRef = useRef(false);
   const pullInFlightRef = useRef(false);
   const lastWakeSyncRef = useRef(0);
+  const backoffStepRef = useRef(0);
+  const nextPollAllowedAtRef = useRef(0);
   const schedulePushRef = useRef<(s: HQState) => void>(() => {});
+
+  const recordDiagnostic = useCallback((opId: string, code: string, durationMs: number) => {
+    const ev = buildDiagnosticEvent(opId, code, durationMs, pendingOpsRef.current);
+    setDiagnostics((prev) => [ev, ...prev].slice(0, 30));
+  }, []);
+
+  const persistCurrent = useCallback(
+    async (
+      nextState: HQState,
+      nextOps: OpEntry[],
+      nextRestored: string[],
+      nextConflicts: SyncConflict[],
+      nextLastSynced: string | null,
+      connIdOverride?: string
+    ) => {
+      const connId = connIdOverride || computeConnectionId(settingsRef.current.endpointUrl);
+      const rec: LocalDatabaseRecord = {
+        schemaVersion: STATE_SCHEMA_VERSION,
+        connectionId: connId,
+        isDemo: isDemoRef.current,
+        serverRevision: serverRevisionRef.current,
+        localSeq: localSeqRef.current,
+        state: nextState,
+        pendingOps: nextOps,
+        conflicts: nextConflicts,
+        restoredIds: nextRestored,
+        lastSyncedAt: nextLastSynced,
+      };
+      const res = await persistLocalTransaction(rec);
+      if (!res.ok) {
+        setStorageError(res.error || 'Ошибка локального сохранения');
+      } else {
+        setStorageError(null);
+      }
+      return res;
+    },
+    []
+  );
 
   type UndoRestoreTarget =
     | { list: 'tasks'; item: ScheduledTask }
@@ -119,16 +198,35 @@ export function useHQStore() {
   const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
 
   useEffect(() => {
-    void recoverFromIndexedDB().then(({ state: idbState, settings: idbSettings }) => {
-      if (idbSettings && !settingsRef.current.secretKey && idbSettings.secretKey) {
-        setSettings(idbSettings);
-        saveCloudSettings(idbSettings);
+    void Promise.all([readRecordFromIDB(), recoverFromIndexedDB()]).then(
+      ([idbV2, { state: idbState, settings: idbSettings }]) => {
+        if (idbSettings && !settingsRef.current.secretKey && idbSettings.secretKey) {
+          setSettings(idbSettings);
+          saveCloudSettings(idbSettings);
+        }
+        if (idbV2 && idbV2.pendingOps.length > pendingOpsRef.current.length) {
+          const mergedOps = [...pendingOpsRef.current];
+          const seen = new Set(mergedOps.map((o) => o.opId));
+          for (const op of idbV2.pendingOps) {
+            if (!seen.has(op.opId)) mergedOps.push(op);
+          }
+          pendingOpsRef.current = mergedOps;
+          setPendingOps(mergedOps);
+        }
+        if (idbV2 && idbV2.restoredIds.length > 0) {
+          const mergedRestored = Array.from(new Set([...restoredIdsRef.current, ...idbV2.restoredIds]));
+          restoredIdsRef.current = mergedRestored;
+          saveRestoredIdsSync(mergedRestored);
+        }
+        const hasLocalOps = pendingOpsRef.current.length > 0 || isLocalDirty();
+        if (!hasLocalOps && idbState && idbState.revision > stateRef.current.revision) {
+          stateRef.current = idbState;
+          serverRevisionRef.current = idbState.revision;
+          setState(idbState);
+          saveLocalState(idbState);
+        }
       }
-      if (idbState && idbState.revision > stateRef.current.revision) {
-        setState(idbState);
-        saveLocalState(idbState);
-      }
-    });
+    );
   }, []);
 
   useEffect(() => {
@@ -144,66 +242,141 @@ export function useHQStore() {
     return () => mq.removeEventListener('change', applyTheme);
   }, [settings.theme]);
 
-  const flushPush = useCallback(async (_ignoredState: HQState, cfg: CloudSettings) => {
-    if (!cfg.endpointUrl || !cfg.secretKey) {
-      setSyncStatus('local');
-      return;
-    }
-    if (!navigator.onLine) {
-      setSyncStatus('offline');
-      return;
-    }
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    const seqAtStart = mutationSeqRef.current;
-    const latestState = stateRef.current;
-    const restoredBatch = restoredIdsRef.current.slice();
-    restoredIdsRef.current = [];
-    setSyncStatus('syncing');
-    setSyncError(null);
-    try {
-      const resp = await pushCloudState(cfg, latestState, restoredBatch);
-      if (!resp.ok) {
-        throw new Error(resp.error || 'Ошибка синхронизации');
+  const flushPush = useCallback(
+    async (_ignoredState: HQState, cfg: CloudSettings): Promise<boolean> => {
+      if (!cfg.endpointUrl || !cfg.secretKey) {
+        setSyncStatus('local');
+        return false;
       }
-      if (mutationSeqRef.current === seqAtStart) {
-        setLocalDirty(false);
+      if (!navigator.onLine) {
+        setSyncStatus('offline');
+        return false;
+      }
+      if (inFlightRef.current) return false;
+      inFlightRef.current = true;
+      const startedAt = Date.now();
+      const activeConnId = computeConnectionId(cfg.endpointUrl);
+      const seqAtStart = mutationSeqRef.current;
+      const latestState = stateRef.current;
+      const batchOps = pendingOpsRef.current.filter((op) => op.connectionId === activeConnId);
+      const batchOpIds = batchOps.map((op) => op.opId);
+      const restoredBatch = restoredIdsRef.current.slice();
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const resp = await pushCloudState(cfg, latestState, restoredBatch, {
+          baseRevision: serverRevisionRef.current,
+          opIds: batchOpIds,
+        });
+        if (computeConnectionId(settingsRef.current.endpointUrl) !== activeConnId) {
+          recordDiagnostic(batchOpIds[0] || 'push', 'STALE_CONN_IGNORED', Date.now() - startedAt);
+          return false;
+        }
+        if (!resp.ok) {
+          if (resp.code === 'STALE_REVISION' || resp.requireResync) {
+            recordDiagnostic(batchOpIds[0] || 'push', 'STALE_REVISION', Date.now() - startedAt);
+            const pullResp = await pullCloudState(cfg);
+            if (pullResp.ok && pullResp.state) {
+              const remote = normalizeState(pullResp.state);
+              serverRevisionRef.current = remote.revision;
+              const replayed = applyPendingOpsToSnapshot(remote, pendingOpsRef.current);
+              const nextConflicts = [...conflictsRef.current, ...replayed.conflicts];
+              stateRef.current = replayed.state;
+              conflictsRef.current = nextConflicts;
+              setState(replayed.state);
+              setConflicts(nextConflicts);
+              await persistCurrent(
+                replayed.state,
+                pendingOpsRef.current,
+                restoredIdsRef.current,
+                nextConflicts,
+                lastSyncedAtRef.current,
+                activeConnId
+              );
+            }
+            setSyncError(resp.error || 'База обновлена с сервера, повтор отправки...');
+            return false;
+          }
+          throw new Error(resp.error || 'Ошибка синхронизации');
+        }
+
+        const confirmedSet = new Set<string>(
+          Array.isArray(resp.confirmedOpIds) && resp.confirmedOpIds.length > 0
+            ? resp.confirmedOpIds
+            : batchOpIds
+        );
+        const remainingOps = pendingOpsRef.current.filter((op) => !confirmedSet.has(op.opId));
+        const confirmedRestoredSet = new Set(restoredBatch);
+        const remainingRestored = restoredIdsRef.current.filter((id) => !confirmedRestoredSet.has(id));
+
+        pendingOpsRef.current = remainingOps;
+        restoredIdsRef.current = remainingRestored;
+        setPendingOps(remainingOps);
+
+        let nextState = stateRef.current;
+        let nextConflicts = conflictsRef.current;
         if (resp.state) {
-          const merged = normalizeState({
+          const remote = normalizeState({
             ...resp.state,
             lessonsCache: resp.lessons ?? resp.state.lessonsCache ?? stateRef.current.lessonsCache,
             lessonsUpdatedAt:
               resp.lessonsUpdatedAt ?? resp.state.lessonsUpdatedAt ?? stateRef.current.lessonsUpdatedAt,
             agentLogs: resp.state.agentLogs ?? stateRef.current.agentLogs,
           });
-          setState(merged);
-          saveLocalState(merged);
+          serverRevisionRef.current = resp.revision || remote.revision;
+          const activeRemaining = remainingOps.filter((op) => op.connectionId === activeConnId);
+          if (activeRemaining.length > 0) {
+            const replayed = applyPendingOpsToSnapshot(remote, activeRemaining);
+            nextState = replayed.state;
+            nextConflicts = [...nextConflicts, ...replayed.conflicts];
+          } else {
+            nextState = remote;
+          }
         } else if (resp.lessons || resp.inbox) {
-          const merged: HQState = {
+          if (typeof resp.revision === 'number') serverRevisionRef.current = resp.revision;
+          nextState = {
             ...stateRef.current,
             inbox: Array.isArray(resp.inbox) ? resp.inbox : stateRef.current.inbox,
             lessonsCache: resp.lessons ?? stateRef.current.lessonsCache,
             lessonsUpdatedAt: resp.lessonsUpdatedAt || stateRef.current.lessonsUpdatedAt,
           };
-          setState(merged);
-          saveLocalState(merged);
+        }
+
+        const syncedNow = new Date().toISOString();
+        isDemoRef.current = false;
+        stateRef.current = nextState;
+        conflictsRef.current = nextConflicts;
+        lastSyncedAtRef.current = syncedNow;
+        setState(nextState);
+        setConflicts(nextConflicts);
+        setLastSyncedAt(syncedNow);
+        setSyncStatus('synced');
+        backoffStepRef.current = 0;
+        nextPollAllowedAtRef.current = 0;
+        await persistCurrent(nextState, remainingOps, remainingRestored, nextConflicts, syncedNow, activeConnId);
+        recordDiagnostic(batchOpIds[0] || 'push', 'PUSH_OK', Date.now() - startedAt);
+        return true;
+      } catch (err) {
+        backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
+        nextPollAllowedAtRef.current = Date.now() + 15000 * Math.pow(2, backoffStepRef.current);
+        setSyncStatus(navigator.onLine ? 'error' : 'offline');
+        setSyncError(err instanceof Error ? err.message : 'Сбой сети');
+        recordDiagnostic(batchOpIds[0] || 'push', 'PUSH_ERR', Date.now() - startedAt);
+        return false;
+      } finally {
+        inFlightRef.current = false;
+        if (
+          mutationSeqRef.current !== seqAtStart ||
+          pendingOpsRef.current.some((op) => op.connectionId === activeConnId)
+        ) {
+          if (navigator.onLine && backoffStepRef.current === 0) {
+            schedulePushRef.current(stateRef.current);
+          }
         }
       }
-      setSyncStatus('synced');
-      setLastSyncedAt(new Date().toISOString());
-    } catch (err) {
-      if (restoredBatch.length > 0) {
-        restoredIdsRef.current = Array.from(new Set([...restoredBatch, ...restoredIdsRef.current]));
-      }
-      setSyncStatus(navigator.onLine ? 'error' : 'offline');
-      setSyncError(err instanceof Error ? err.message : 'Сбой сети');
-    } finally {
-      inFlightRef.current = false;
-      if (mutationSeqRef.current !== seqAtStart) {
-        schedulePushRef.current(stateRef.current);
-      }
-    }
-  }, []);
+    },
+    [persistCurrent, recordDiagnostic]
+  );
 
   const schedulePush = useCallback(
     (nextState: HQState) => {
@@ -224,23 +397,46 @@ export function useHQStore() {
   );
   schedulePushRef.current = schedulePush;
 
+  // StrictMode-safe mutate: zero IO inside React state updater!
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
       mutationSeqRef.current += 1;
-      setState((prev) => {
-        const updated = updater(prev);
-        const next: HQState = {
-          ...updated,
-          revision: prev.revision + 1,
-          updatedAt: new Date().toISOString(),
-        };
-        saveLocalState(next);
-        setLocalDirty(true);
-        schedulePush(next);
-        return next;
-      });
+      const prev = stateRef.current;
+      const updated = updater(prev);
+      const nowIso = new Date().toISOString();
+      const next: HQState = {
+        ...updated,
+        isDemo: false,
+        revision: prev.revision + 1,
+        updatedAt: nowIso,
+      };
+      isDemoRef.current = false;
+      localSeqRef.current += 1;
+      const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+      const newOp: OpEntry = {
+        opId: generateOpId('op'),
+        seq: localSeqRef.current,
+        connectionId: activeConnId,
+        baseRevision: serverRevisionRef.current,
+        entityType: 'state',
+        entityId: 'local-mutation',
+        action: 'state_snapshot',
+        fields: { snapshot: next },
+        restoredIds: restoredIdsRef.current.length > 0 ? restoredIdsRef.current.slice() : undefined,
+        createdAt: nowIso,
+      };
+      const otherOps = pendingOpsRef.current.filter(
+        (op) => !(op.connectionId === activeConnId && op.action === 'state_snapshot')
+      );
+      const nextOps = [...otherOps, newOp];
+      stateRef.current = next;
+      pendingOpsRef.current = nextOps;
+      setState(next);
+      setPendingOps(nextOps);
+      void persistCurrent(next, nextOps, restoredIdsRef.current, conflictsRef.current, lastSyncedAtRef.current, activeConnId);
+      schedulePush(next);
     },
-    [schedulePush]
+    [persistCurrent, schedulePush]
   );
 
   const syncNow = useCallback(
@@ -260,55 +456,113 @@ export function useHQStore() {
       ) {
         return;
       }
+      const activeConnId = computeConnectionId(cfg.endpointUrl);
+      const hasPending = () =>
+        pendingOpsRef.current.some((op) => op.connectionId === activeConnId) ||
+        restoredIdsRef.current.length > 0 ||
+        isLocalDirty();
+
+      if (!force && !pullOnly && !hasPending()) {
+        if (Date.now() < nextPollAllowedAtRef.current) return;
+        try {
+          const revResp = await checkCloudRevision(cfg);
+          if (computeConnectionId(settingsRef.current.endpointUrl) !== activeConnId) return;
+          if (revResp.ok && typeof revResp.revision === 'number' && revResp.revision === serverRevisionRef.current) {
+            lastWakeSyncRef.current = Date.now();
+            backoffStepRef.current = 0;
+            return;
+          }
+        } catch {
+          // fall through to standard pull/error handling
+        }
+      }
+
       setSyncStatus('syncing');
       setSyncError(null);
+      const startedAt = Date.now();
       try {
-        if (!pullOnly && isLocalDirty() && stateRef.current.revision > 2) {
-          await flushPush(stateRef.current, cfg);
+        // P1 #1: Never drop unsent edits (even revision === 2)! Push first if pending ops exist.
+        if (!pullOnly && hasPending()) {
+          const pushed = await flushPush(stateRef.current, cfg);
           lastWakeSyncRef.current = Date.now();
+          if (pushed) return;
+          // If push failed, keep local pending ops & dirty state intact — do NOT wipe with pull!
           return;
         }
         pullInFlightRef.current = true;
         try {
-          const seqBeforePull = mutationSeqRef.current;
           const resp = await pullCloudState(cfg);
+          if (computeConnectionId(settingsRef.current.endpointUrl) !== activeConnId) {
+            return;
+          }
           if (!resp.ok) {
             throw new Error(resp.error || 'Неверный ключ или URL');
           }
-          if (resp.state && mutationSeqRef.current === seqBeforePull) {
-            const remote = normalizeState(resp.state);
-            const merged: HQState = {
-              ...remote,
-              lessonsCache: resp.lessons ?? remote.lessonsCache,
-              lessonsUpdatedAt: resp.lessonsUpdatedAt ?? remote.lessonsUpdatedAt,
-            };
-            if (pullOnly || !isLocalDirty() || merged.revision >= stateRef.current.revision) {
-              setState(merged);
-              saveLocalState(merged);
-              setLocalDirty(false);
+          if (resp.state) {
+            const remote = normalizeState({
+              ...resp.state,
+              lessonsCache: resp.lessons ?? resp.state.lessonsCache,
+              lessonsUpdatedAt: resp.lessonsUpdatedAt ?? resp.state.lessonsUpdatedAt,
+            });
+            serverRevisionRef.current = remote.revision;
+            const activeOps = pendingOpsRef.current.filter((op) => op.connectionId === activeConnId);
+            let finalState = remote;
+            let nextConflicts = conflictsRef.current;
+            if (activeOps.length > 0) {
+              const replayed = applyPendingOpsToSnapshot(remote, activeOps);
+              finalState = replayed.state;
+              nextConflicts = [...nextConflicts, ...replayed.conflicts];
             }
+            const syncedNow = new Date().toISOString();
+            isDemoRef.current = false;
+            stateRef.current = finalState;
+            conflictsRef.current = nextConflicts;
+            lastSyncedAtRef.current = syncedNow;
+            setState(finalState);
+            setConflicts(nextConflicts);
+            setLastSyncedAt(syncedNow);
+            await persistCurrent(
+              finalState,
+              pendingOpsRef.current,
+              restoredIdsRef.current,
+              nextConflicts,
+              syncedNow,
+              activeConnId
+            );
           }
-          setSyncStatus('synced');
-          setLastSyncedAt(new Date().toISOString());
+          backoffStepRef.current = 0;
+          nextPollAllowedAtRef.current = 0;
+          setSyncStatus(hasPending() ? 'syncing' : 'synced');
+          recordDiagnostic('pull', 'PULL_OK', Date.now() - startedAt);
         } finally {
           pullInFlightRef.current = false;
           lastWakeSyncRef.current = Date.now();
         }
       } catch (err) {
+        backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
+        nextPollAllowedAtRef.current = Date.now() + 15000 * Math.pow(2, backoffStepRef.current);
         setSyncStatus(navigator.onLine ? 'error' : 'offline');
         setSyncError(err instanceof Error ? err.message : 'Ошибка подключения');
+        recordDiagnostic('pull', 'PULL_ERR', Date.now() - startedAt);
       }
     },
-    [flushPush]
+    [flushPush, persistCurrent, recordDiagnostic]
   );
 
   useEffect(() => {
     if (settings.endpointUrl && settings.secretKey) {
-      // Always pull-first on fresh mount when revision <= 2 so new tabs/devices never overwrite cloud
-      const pullFirst = stateRef.current.revision <= 2;
+      const activeConnId = computeConnectionId(settings.endpointUrl);
+      const hasPending =
+        pendingOpsRef.current.some((op) => op.connectionId === activeConnId) ||
+        restoredIdsRef.current.length > 0 ||
+        isLocalDirty();
+      // Pull-first ONLY for untouched demo database with zero pending user ops
+      const pullFirst = isDemoRef.current && !hasPending;
       void syncNow(undefined, pullFirst, true);
     }
     const onOnline = () => {
+      backoffStepRef.current = 0;
+      nextPollAllowedAtRef.current = 0;
       if (settingsRef.current.endpointUrl && settingsRef.current.secretKey) {
         void syncNow(undefined, false, true);
       }
@@ -325,6 +579,8 @@ export function useHQStore() {
     };
     const onVis = () => {
       if (document.visibilityState === 'visible') {
+        backoffStepRef.current = 0;
+        nextPollAllowedAtRef.current = 0;
         onWake();
       }
     };
@@ -367,11 +623,13 @@ export function useHQStore() {
       const cfg = settingsRef.current;
       if (cfg.endpointUrl && cfg.secretKey && navigator.onLine) {
         const reqId = uid('req');
+        const activeConnId = computeConnectionId(cfg.endpointUrl);
         setSyncStatus('syncing');
         setSyncError(null);
         void (async () => {
           try {
-            if (isLocalDirty() && stateRef.current.revision > 2) {
+            const hasPending = pendingOpsRef.current.some((op) => op.connectionId === activeConnId);
+            if (hasPending) {
               await flushPush(stateRef.current, cfg);
             }
             const seqBefore = mutationSeqRef.current;
@@ -384,22 +642,36 @@ export function useHQStore() {
             if (!resp.ok || !resp.state) {
               throw new Error(resp.error || 'Не удалось разобрать');
             }
-            if (mutationSeqRef.current !== seqBefore || isLocalDirty()) {
-              schedulePushRef.current(stateRef.current);
+            const remote = normalizeState(resp.state);
+            serverRevisionRef.current = remote.revision;
+            if (mutationSeqRef.current !== seqBefore || pendingOpsRef.current.some((op) => op.connectionId === activeConnId)) {
+              const replayed = applyPendingOpsToSnapshot(remote, pendingOpsRef.current);
+              stateRef.current = replayed.state;
+              setState(replayed.state);
+              schedulePushRef.current(replayed.state);
             } else {
-              const remote = normalizeState(resp.state);
+              const syncedNow = new Date().toISOString();
+              stateRef.current = remote;
+              lastSyncedAtRef.current = syncedNow;
               setState(remote);
-              saveLocalState(remote);
-              setLocalDirty(false);
               setSyncStatus('synced');
-              setLastSyncedAt(new Date().toISOString());
+              setLastSyncedAt(syncedNow);
+              await persistCurrent(remote, pendingOpsRef.current, restoredIdsRef.current, conflictsRef.current, syncedNow, activeConnId);
             }
-            const notFound = (resp.results || []).some((r) => r.op === 'not_found');
-            showToast(
-              notFound
-                ? 'Не нашёл запись, ничего не изменено'
-                : 'Разобрано через Gemini и синхронизировано с iCloud'
-            );
+            const results = resp.results || [];
+            const notFound = results.some((r) => r.op === 'not_found');
+            const calItems = results.filter((r) => r.kind === 'task' || r.kind === 'event');
+            const anyPendingIcloud = calItems.some((r) => r.icloudStatus === 'pending_icloud' || r.icloudOk === false);
+            const allInCalendar = calItems.length > 0 && calItems.every((r) => r.icloudStatus === 'in_calendar' || r.icloudOk === true);
+            if (notFound) {
+              showToast('Не нашёл запись, ничего не изменено');
+            } else if (anyPendingIcloud) {
+              showToast('Сохранено в Day HQ · Ожидает iCloud');
+            } else if (allInCalendar) {
+              showToast(resp.usedAi ? 'Разобрано через Gemini · В календаре' : 'Сохранено в Day HQ · В календаре');
+            } else {
+              showToast(resp.usedAi ? 'Разобрано через Gemini · Сохранено в Day HQ' : 'Сохранено в Day HQ');
+            }
           } catch {
             let placed = false;
             mutate((prev) => {
@@ -917,7 +1189,8 @@ export function useHQStore() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     const restoreId = act.restore.item.id;
     if (restoreId && !restoredIdsRef.current.includes(restoreId)) {
-      restoredIdsRef.current.push(restoreId);
+      restoredIdsRef.current = [...restoredIdsRef.current, restoreId];
+      saveRestoredIdsSync(restoredIdsRef.current);
     }
     undoActionRef.current = null;
     setToast(null);
@@ -1517,30 +1790,112 @@ export function useHQStore() {
         patch.secretKey !== undefined
           ? { ...patch, secretKey: extractSecretKey(patch.secretKey) }
           : patch;
-      setSettings((prev) => {
-        const next: CloudSettings = { ...prev, ...normalizedPatch };
-        saveCloudSettings(next);
-        const keyChanged =
-          normalizedPatch.secretKey !== undefined &&
-          normalizedPatch.secretKey.trim() !== prev.secretKey.trim();
-        const urlChanged =
-          normalizedPatch.endpointUrl !== undefined &&
-          normalizedPatch.endpointUrl.trim() !== prev.endpointUrl.trim();
-        if ((keyChanged || urlChanged) && next.endpointUrl && next.secretKey) {
-          if (pushTimerRef.current) {
-            window.clearTimeout(pushTimerRef.current);
-            pushTimerRef.current = null;
-          }
-          setLocalDirty(false);
-          void syncNow(next, true, true);
-        } else if (!next.endpointUrl || !next.secretKey) {
-          setSyncStatus('local');
+      const prev = settingsRef.current;
+      const next: CloudSettings = { ...prev, ...normalizedPatch };
+      settingsRef.current = next;
+      setSettings(next);
+      saveCloudSettings(next);
+      const keyChanged =
+        normalizedPatch.secretKey !== undefined &&
+        normalizedPatch.secretKey.trim() !== prev.secretKey.trim();
+      const urlChanged =
+        normalizedPatch.endpointUrl !== undefined &&
+        normalizedPatch.endpointUrl.trim() !== prev.endpointUrl.trim();
+      if ((keyChanged || urlChanged) && next.endpointUrl && next.secretKey) {
+        if (pushTimerRef.current) {
+          window.clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
         }
-        return next;
-      });
+        const prevConnId = computeConnectionId(prev.endpointUrl);
+        const nextConnId = computeConnectionId(next.endpointUrl);
+        const prevUnsent = pendingOpsRef.current.filter((op) => op.connectionId === prevConnId);
+        if (prevConnId !== nextConnId && prevUnsent.length > 0) {
+          createBackupBeforeSwitch(stateRef.current, prevUnsent);
+          const keptOps = pendingOpsRef.current.filter((op) => op.connectionId !== prevConnId);
+          pendingOpsRef.current = keptOps;
+          setPendingOps(keptOps);
+          showToast('Неотправленные правки сохранены в локальную резервную копию');
+        }
+        const hasPendingForNext =
+          pendingOpsRef.current.some((op) => op.connectionId === nextConnId) ||
+          restoredIdsRef.current.length > 0;
+        const pullOnly = prevConnId !== nextConnId && !hasPendingForNext;
+        void syncNow(next, pullOnly, true);
+      } else if (!next.endpointUrl || !next.secretKey) {
+        setSyncStatus('local');
+      }
     },
-    [syncNow]
+    [syncNow, showToast]
   );
+
+  const resolveConflict = useCallback(
+    (conflictId: string, choice: 'local' | 'remote') => {
+      const target = conflictsRef.current.find((c) => c.id === conflictId);
+      if (!target) return;
+      const remaining = conflictsRef.current.filter((c) => c.id !== conflictId);
+      conflictsRef.current = remaining;
+      setConflicts(remaining);
+      if (choice === 'local' && target.localValue !== undefined) {
+        const nowIso = new Date().toISOString();
+        mutate((prev) => {
+          if (target.entityType === 'tasks' && target.localValue && typeof target.localValue === 'object') {
+            const localItem = target.localValue as ScheduledTask;
+            const exists = prev.tasks.some((t) => t.id === target.entityId);
+            return {
+              ...prev,
+              tasks: exists
+                ? prev.tasks.map((t) => (t.id === target.entityId ? { ...localItem, updatedAt: nowIso } : t))
+                : [...prev.tasks, { ...localItem, updatedAt: nowIso }],
+            };
+          }
+          return prev;
+        });
+      } else {
+        const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+        void persistCurrent(
+          stateRef.current,
+          pendingOpsRef.current,
+          restoredIdsRef.current,
+          remaining,
+          lastSyncedAtRef.current,
+          activeConnId
+        );
+      }
+      showToast(choice === 'local' ? 'Оставлена локальная версия' : 'Принята облачная версия');
+    },
+    [mutate, persistCurrent, showToast]
+  );
+
+  const retryStorageSave = useCallback(async () => {
+    const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+    const ok = await persistCurrent(
+      stateRef.current,
+      pendingOpsRef.current,
+      restoredIdsRef.current,
+      conflictsRef.current,
+      lastSyncedAtRef.current,
+      activeConnId
+    );
+    if (ok) {
+      showToast('Локальное сохранение восстановлено');
+    }
+    return ok;
+  }, [persistCurrent, showToast]);
+
+  const exportLocalBackupJson = useCallback(() => {
+    return JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        schemaVersion: STATE_SCHEMA_VERSION,
+        state: stateRef.current,
+        pendingOps: pendingOpsRef.current,
+        restoredIds: restoredIdsRef.current,
+        conflicts: conflictsRef.current,
+      },
+      null,
+      2
+    );
+  }, []);
 
   const setTheme = useCallback(
     (theme: ThemeMode) => {
@@ -1564,6 +1919,9 @@ export function useHQStore() {
     return false;
   }, [showToast]);
 
+  const activeConnectionId = computeConnectionId(settings.endpointUrl);
+  const pendingOpsCount = pendingOps.filter((op) => op.connectionId === activeConnectionId).length;
+
   return {
     state,
     calendarEvents,
@@ -1571,10 +1929,17 @@ export function useHQStore() {
     syncStatus,
     lastSyncedAt,
     syncError,
+    pendingOpsCount,
+    conflicts,
+    storageError,
+    diagnostics,
     toast,
     undoLast,
     dismissToast,
     syncNow,
+    resolveConflict,
+    retryStorageSave,
+    exportLocalBackupJson,
     addQuickItem,
     addTaskAtSlot,
     addCustomScheduleEvent,

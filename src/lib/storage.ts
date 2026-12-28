@@ -221,15 +221,57 @@ export function normalizeState(s: Partial<HQState>): HQState {
 export interface RemoteSyncResponse {
   ok: boolean;
   retry?: boolean;
+  code?: string;
+  requireResync?: boolean;
+  minSupportedRevision?: number;
+  serverRevision?: number;
   version?: number;
   revision?: number;
+  confirmedOpIds?: string[];
+  pendingIcloudCount?: number;
+  usedAi?: boolean;
+  deduped?: boolean;
   error?: string;
   state?: HQState;
   inbox?: HQState['inbox'];
   lessons?: LessonBlock[];
   lessonsUpdatedAt?: string;
   mode?: 'instant' | 'inbox';
-  results?: Array<{ op?: string; kind?: string; title?: string; matches?: number }>;
+  results?: Array<{
+    op?: string;
+    kind?: string;
+    title?: string;
+    matches?: number;
+    icloudOk?: boolean;
+    icloudStatus?: 'saved_local' | 'saved_hq' | 'pending_icloud' | 'in_calendar' | 'failed_icloud';
+  }>;
+}
+
+export async function checkCloudRevision(
+  settings: CloudSettings
+): Promise<{ ok: boolean; revision?: number; minSupportedRevision?: number; pendingIcloudCount?: number; unsupported?: boolean; error?: string }> {
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'revision',
+      key: settings.secretKey.trim(),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as {
+    ok: boolean;
+    revision?: number;
+    minSupportedRevision?: number;
+    pendingIcloudCount?: number;
+    error?: string;
+  };
+  if (!data.ok && data.error === 'Неизвестное действие') {
+    return { ok: false, unsupported: true };
+  }
+  return data;
 }
 
 export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
@@ -244,25 +286,14 @@ export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyn
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  const data = (await res.json()) as RemoteSyncResponse;
-  if (!data.ok && data.error === 'Неизвестное действие') {
-    const url = new URL(settings.endpointUrl.trim());
-    url.searchParams.set('action', 'pull');
-    url.searchParams.set('key', settings.secretKey.trim());
-    const fallback = await fetch(url.toString(), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (!fallback.ok) throw new Error(`HTTP ${fallback.status}`);
-    return (await fallback.json()) as RemoteSyncResponse;
-  }
-  return data;
+  return (await res.json()) as RemoteSyncResponse;
 }
 
 export async function pushCloudState(
   settings: CloudSettings,
   state: HQState,
-  restoredIds: string[] = []
+  restoredIds: string[] = [],
+  opts?: { baseRevision?: number; opIds?: string[] }
 ): Promise<RemoteSyncResponse> {
   const res = await fetch(settings.endpointUrl.trim(), {
     method: 'POST',
@@ -272,6 +303,8 @@ export async function pushCloudState(
       key: settings.secretKey.trim(),
       state,
       restoredIds,
+      baseRevision: opts?.baseRevision,
+      opIds: opts?.opIds,
     }),
   });
   if (!res.ok) {
@@ -317,19 +350,7 @@ export async function fetchCloudHealth(
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  const data = (await res.json()) as CloudHealthReport & { error?: string };
-  if (!data.ok && data.error === 'Неизвестное действие') {
-    const url = new URL(settings.endpointUrl.trim());
-    url.searchParams.set('action', 'health');
-    url.searchParams.set('key', settings.secretKey.trim());
-    const fallback = await fetch(url.toString(), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (!fallback.ok) throw new Error(`HTTP ${fallback.status}`);
-    return (await fallback.json()) as CloudHealthReport;
-  }
-  return data;
+  return (await res.json()) as CloudHealthReport & { error?: string };
 }
 
 export async function sendTestTelegramReminder(
