@@ -33,9 +33,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests & build PWA
+      - name: Run tests, verify GAS & build PWA
         run: |
           npm test
+          npm run verify:gas
           npm run build
 
       - name: Upload Pages artifact

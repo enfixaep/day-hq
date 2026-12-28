@@ -21,3 +21,7 @@
 - **Никогда** не публиковать и не коммитить `*.local.*`, `backend/Code.local.gs`, `backend/hq-state.json`, токены, ключи, `icsUrl` и Drive File ID.
 - **Никогда** не использовать `CalendarApp` в `backend/Code.gs` и `\b` рядом с кириллицей в JS/TS.
 - **Никогда** не перезаписывать `hq-state.json` напрямую через `gdrive mutate update` — все изменения только через сервер (`hq_cli.py cloud-pull` / `cloud-push` / `sync-gcal --cloud`).
+- **Контракты и схемы v2:** единые типы, валидаторы и версии (`STATE_SCHEMA_VERSION=2`, `PROTOCOL_VERSION=2`, `IDB_SCHEMA_VERSION=2`) лежат в `src/core/contracts.ts`, правила слияния — в `src/core/merge.ts`, транзакционное хранилище IndexedDB + журнал операций (`pendingOps`) + персистентные `restoredIds` — в `src/core/localRepo.ts`, общие тестовые фикстуры ICS/NLP — в `shared/fixtures/dayhq-fixtures.json`.
+- **Безопасный транспорт:** клиент и CLI отправляют `pull`, `push`, `revision`, `health`, `smart.add` только через `POST` с ключом в теле запроса (без секрета в URL).
+- **CalDAV и ревизии:** `backend/Code.gs` хранит очередь `icloudPending` с `opId`, версионированием `sentByUid`, экспоненциальным backoff и dead-letter (`icloud.retryFailed`), не обрезает очередь на 100 записях, проверяет `minSupportedRevision` при `push` (`STALE_REVISION`) и хранит `confirmedRequestIds` в состоянии Drive под `LockService`.
+- **Проверки перед релизом:** всегда прогонять `npm.cmd test`, `npm.cmd run verify:gas` и `npm.cmd run build`. Подробная архитектура, порядок деплоя и отката описаны в `docs/ARCHITECTURE_AND_RUNBOOK.md`.
