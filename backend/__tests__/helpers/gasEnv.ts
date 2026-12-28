@@ -1,0 +1,244 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+export interface GasEnvOptions {
+  initialState?: Record<string, unknown>;
+  lockBusy?: boolean;
+  failIcs?: boolean;
+  failIcloud?: boolean;
+  disableTelegram?: boolean;
+  failGemini?: boolean;
+}
+
+export function createGasEnv(opts: GasEnvOptions = {}) {
+  let stored = JSON.stringify({
+    version: 2,
+    revision: 10,
+    minSupportedRevision: 1,
+    updatedAt: '2026-12-26T08:00:00.000Z',
+    tasks: [],
+    customEvents: [],
+    deadlines: [],
+    inbox: [],
+    habits: [],
+    habitLogs: {},
+    habitLogsUpdatedAt: {},
+    memory: [],
+    routines: [],
+    deletedIds: [],
+    gcalEventsCache: [],
+    icloudPending: [],
+    agentLogs: [],
+    ...opts.initialState,
+  });
+
+  let failIcloudFlag = Boolean(opts.failIcloud);
+  const cacheMap = new Map<string, string>();
+  const propMap = new Map<string, string>();
+  const icloudCalls: Array<{ method: string; url: string; payload?: string }> = [];
+  const tgCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  const geminiCalls: Array<{ url: string; payload: Record<string, unknown> }> = [];
+
+  const cfg: Record<string, string> = {
+    secretKey: 'test-secret-key',
+    telegramBotToken: opts.disableTelegram ? '' : '123456:TESTTOKEN',
+    telegramChatId: opts.disableTelegram ? '' : '99999',
+    telegramWebhookSecret: '0123456789abcdef0123456789abcdef',
+    icloudEmail: 'user@example.invalid',
+    icloudAppPassword: 'app-password',
+    icloudCalendarUrl: ['https', '//caldav.icloud.com/test/calendars/home/'].join(':'),
+    geminiApiKey: opts.failGemini ? 'bad-key' : 'test-gemini-key',
+  };
+
+  const sandbox: Record<string, unknown> = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    parseInt,
+    parseFloat,
+    isNaN,
+    encodeURIComponent,
+    decodeURIComponent,
+    Logger: { log: () => {} },
+    ContentService: {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (txt: string) => ({
+        _txt: txt,
+        setMimeType() {
+          return this;
+        },
+        getContent() {
+          return this._txt;
+        },
+      }),
+    },
+    HtmlService: {
+      createHtmlOutput: (txt: string) => ({ getContent: () => txt }),
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (k: string) => cacheMap.get(k) ?? null,
+        put: (k: string, v: string) => cacheMap.set(k, String(v)),
+        remove: (k: string) => cacheMap.delete(k),
+      }),
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k: string) => propMap.get(k) ?? null,
+        setProperty: (k: string, v: string) => propMap.set(k, String(v)),
+        deleteProperty: (k: string) => propMap.delete(k),
+        getProperties: () => Object.fromEntries(propMap.entries()),
+      }),
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => !opts.lockBusy,
+        waitLock: () => {
+          if (opts.lockBusy) throw new Error('Lock timeout');
+        },
+        releaseLock: () => {},
+      }),
+    },
+    Utilities: {
+      base64Encode: (s: string) => Buffer.from(String(s)).toString('base64'),
+      formatDate: (d: Date, _tz: string, fmt: string) => {
+        const dt = new Date(d.getTime() + 5 * 3600 * 1000);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        if (fmt === 'yyyy-MM-dd') {
+          return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+        }
+        if (fmt === 'HH:mm') {
+          return `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+        }
+        return dt.toISOString();
+      },
+      getUuid: () => 'uuid-' + Math.random().toString(36).slice(2, 10),
+    },
+    ScriptApp: {
+      getProjectTriggers: () => [],
+      getService: () => ({ getUrl: () => ['https', '//example.invalid/exec'].join(':') }),
+      deleteTrigger: () => {},
+      newTrigger: () => ({
+        timeBased: () => ({
+          everyMinutes: () => ({ create: () => {} }),
+          everyDays: () => ({ atHour: () => ({ nearMinute: () => ({ create: () => {} }), create: () => {} }) }),
+        }),
+      }),
+    },
+    DriveApp: {
+      getFileById: (id: string) => {
+        if (String(id).includes('CONFIG')) {
+          return { getBlob: () => ({ getDataAsString: () => JSON.stringify(cfg) }) };
+        }
+        return {
+          getBlob: () => ({ getDataAsString: () => stored }),
+          setContent: (txt: string) => {
+            stored = txt;
+          },
+        };
+      },
+    },
+    UrlFetchApp: {
+      fetch: (url: string, fetchOpts?: { method?: string; payload?: string }) => {
+        const u = String(url);
+        if (u.includes('api.telegram.org')) {
+          const method = u.split('/').pop() || '';
+          const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
+          tgCalls.push({ method, payload });
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ ok: true, result: { message_id: 1 } }),
+          };
+        }
+        if (u.includes('generativelanguage.googleapis.com')) {
+          const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
+          geminiCalls.push({ url: u, payload });
+          if (opts.failGemini) {
+            return { getResponseCode: () => 500, getContentText: () => 'Gemini unavailable' };
+          }
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            transcript: '',
+                            items: [
+                              {
+                                op: 'create',
+                                targetId: null,
+                                kind: 'task',
+                                title: 'Собрать макет',
+                                tag: 'Учёба',
+                                date: '2026-12-28',
+                                startTime: '15:00',
+                                endTime: '16:00',
+                                durationMins: 60,
+                                size: 'M',
+                                location: null,
+                                subtasks: [],
+                              },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+          };
+        }
+        if (u.includes('caldav.icloud.com')) {
+          icloudCalls.push({
+            method: (fetchOpts?.method || 'get').toUpperCase(),
+            url: u,
+            payload: fetchOpts?.payload,
+          });
+          if (failIcloudFlag) {
+            return { getResponseCode: () => 503, getContentText: () => 'Service Unavailable' };
+          }
+          return { getResponseCode: () => 201, getContentText: () => '' };
+        }
+        if (opts.failIcs) {
+          throw new Error('ICS timeout');
+        }
+        return { getResponseCode: () => 200, getContentText: () => '' };
+      },
+    },
+  };
+
+  const codePath = path.resolve(process.cwd(), 'backend/Code.gs');
+  const code = fs.readFileSync(codePath, 'utf8');
+  const context = vm.createContext(sandbox);
+  vm.runInContext(code, context, { filename: 'Code.gs' });
+
+  return {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ctx: context as any,
+    cfg,
+    icloudCalls,
+    tgCalls,
+    geminiCalls,
+    getState: () => JSON.parse(stored),
+    setState: (s: Record<string, unknown>) => {
+      stored = JSON.stringify(s);
+    },
+    clearCache: () => cacheMap.clear(),
+    setFailIcloud: (v: boolean) => {
+      failIcloudFlag = v;
+    },
+  };
+}

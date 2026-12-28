@@ -65,9 +65,40 @@ function uid(prefix) {
 
 function recordServerDeletedId(state, id) {
   if (!id) return;
-  const list = Array.isArray(state.deletedIds) ? state.deletedIds : [];
+  const list = Array.isArray(state.deletedIds) ? state.deletedIds.slice() : [];
   if (list.indexOf(id) === -1) list.push(id);
-  state.deletedIds = list.slice(-300);
+  if (list.length > 300) {
+    state.minSupportedRevision = Math.max(state.minSupportedRevision || 1, state.revision || 1);
+    state.deletedIds = list.slice(-300);
+  } else {
+    state.deletedIds = list;
+  }
+}
+
+function recordConfirmedRequest(state, reqId, payload) {
+  if (!reqId) return;
+  const list = Array.isArray(state.confirmedRequestIds) ? state.confirmedRequestIds.slice() : [];
+  const filtered = list.filter(function (x) { return x && x.id !== reqId; });
+  filtered.push({
+    id: reqId,
+    at: new Date().toISOString(),
+    mode: payload.mode || 'instant',
+    usedAi: Boolean(payload.usedAi),
+    results: payload.results || [],
+    memorySaved: payload.memorySaved || [],
+    memoryDeleted: payload.memoryDeleted || [],
+  });
+  state.confirmedRequestIds = filtered.slice(-100);
+}
+
+function getConfirmedRequest(state, reqId) {
+  if (!reqId || !Array.isArray(state.confirmedRequestIds)) return null;
+  for (let i = state.confirmedRequestIds.length - 1; i >= 0; i--) {
+    if (state.confirmedRequestIds[i] && state.confirmedRequestIds[i].id === reqId) {
+      return state.confirmedRequestIds[i];
+    }
+  }
+  return null;
 }
 
 function isWelcomeDemoId(id) {
@@ -78,6 +109,39 @@ function isWelcomeDemoId(id) {
 function tsOf(it) {
   const ms = Date.parse((it && (it.updatedAt || it.createdAt)) || '');
   return isNaN(ms) ? 0 : ms;
+}
+
+function mergeEntityItem(sItem, cItem) {
+  const sFieldTs = (sItem && sItem.fieldUpdatedAt) || {};
+  const cFieldTs = (cItem && cItem.fieldUpdatedAt) || {};
+  const hasFieldTs = Object.keys(sFieldTs).length > 0 || Object.keys(cFieldTs).length > 0;
+  const sTs = tsOf(sItem);
+  const cTs = tsOf(cItem);
+  if (!hasFieldTs) {
+    return sTs > cTs ? sItem : cItem;
+  }
+  const merged = Object.assign({}, sTs > cTs ? cItem : sItem, sTs > cTs ? sItem : cItem);
+  const mergedFieldTs = Object.assign({}, sFieldTs);
+  const keys = {};
+  Object.keys(sItem || {}).forEach(function (k) { keys[k] = true; });
+  Object.keys(cItem || {}).forEach(function (k) { keys[k] = true; });
+  Object.keys(keys).forEach(function (k) {
+    if (k === 'id' || k === 'createdAt' || k === 'updatedAt' || k === 'fieldUpdatedAt') return;
+    const sf = Date.parse(sFieldTs[k] || '') || 0;
+    const cf = Date.parse(cFieldTs[k] || '') || 0;
+    if (sf || cf) {
+      if (cf >= sf) {
+        merged[k] = cItem[k];
+        mergedFieldTs[k] = cFieldTs[k] || cItem.updatedAt || new Date().toISOString();
+      } else {
+        merged[k] = sItem[k];
+        mergedFieldTs[k] = sFieldTs[k] || sItem.updatedAt || new Date().toISOString();
+      }
+    }
+  });
+  merged.updatedAt = new Date(Math.max(sTs, cTs) || Date.now()).toISOString();
+  merged.fieldUpdatedAt = mergedFieldTs;
+  return merged;
 }
 
 function mergeEntityArray(serverArr, clientArr, deletedMap, stripDemo) {
@@ -101,7 +165,7 @@ function mergeEntityArray(serverArr, clientArr, deletedMap, stripDemo) {
       out.push(cItem);
       return;
     }
-    out.push(tsOf(sItem) > tsOf(cItem) ? sItem : cItem);
+    out.push(mergeEntityItem(sItem, cItem));
   });
 
   sList.forEach(function (sItem) {
@@ -239,12 +303,24 @@ function doPost(e) {
     });
   }
 
+  if (body.action === 'revision') {
+    const state = readDriveState();
+    return jsonResponse({
+      ok: true,
+      version: 13,
+      revision: state.revision || 1,
+      minSupportedRevision: state.minSupportedRevision || 1,
+      updatedAt: state.updatedAt || null,
+      pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
+    });
+  }
+
   if (body.action === 'pull') {
     const state = readDriveState();
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
-      version: 12,
+      version: 13,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -265,7 +341,9 @@ function doPost(e) {
       if (cleanPre) {
         try {
           const snap = readDriveState();
-          preClassified = prepareIncomingClassification(snap, cfg, cleanPre, null, null, '');
+          if (!getConfirmedRequest(snap, reqIdPre)) {
+            preClassified = prepareIncomingClassification(snap, cfg, cleanPre, null, null, '');
+          }
         } catch (_) {
           preClassified = null;
         }
@@ -281,10 +359,55 @@ function doPost(e) {
   try {
     const current = readDriveState();
 
-    // Мгновенный умный разбор (из PWA или Apple Shortcuts) + прямая запись в iCloud Календарь
+    if (body.action === 'icloud.retryFailed') {
+      const pending = Array.isArray(current.icloudPending) ? current.icloudPending.slice() : [];
+      pending.forEach(function (item) {
+        if (item && item.failedPermanently) {
+          item.failedPermanently = false;
+          item.attempts = 0;
+          item.nextRetryAt = 0;
+        }
+      });
+      current.icloudPending = pending;
+      writeDriveState(current);
+      lock.releaseLock();
+      locked = false;
+      const flushRes = pending.length > 0 ? flushIcloudPendingQueue(cfg, pending) : { changed: false };
+      if (flushRes.changed) {
+        const lockR = LockService.getScriptLock();
+        if (lockR.tryLock(5000)) {
+          try {
+            const latestR = readDriveState();
+            latestR.icloudPending = applyFlushResultToPending(latestR.icloudPending, flushRes);
+            writeDriveState(latestR);
+          } finally {
+            lockR.releaseLock();
+          }
+        }
+      }
+      return jsonResponse({ ok: true, retried: pending.length });
+    }
+
+    // Мгновенный умный разбор (из PWA или Apple Shortcuts) + очередь CalDAV iCloud
     if (body.action === 'smart.add' || body.action === 'inbox.add') {
       const reqId = body.requestId ? String(body.requestId).trim() : '';
       const reqCache = reqId ? CacheService.getScriptCache() : null;
+      const durableHit = getConfirmedRequest(current, reqId);
+      if (durableHit) {
+        if (reqCache) reqCache.put('req_' + reqId, '1', 21600);
+        return jsonResponse({
+          ok: true,
+          mode: durableHit.mode || 'instant',
+          deduped: true,
+          usedAi: Boolean(durableHit.usedAi),
+          results: durableHit.results || [],
+          memorySaved: durableHit.memorySaved || [],
+          memoryDeleted: durableHit.memoryDeleted || [],
+          state: current,
+          revision: current.revision,
+          pendingIcloudCount: Array.isArray(current.icloudPending) ? current.icloudPending.length : 0,
+        });
+      }
       if (reqId && reqCache && reqCache.get('req_' + reqId)) {
         return jsonResponse({
           ok: true,
@@ -293,6 +416,7 @@ function doPost(e) {
           results: [],
           state: current,
           revision: current.revision,
+          pendingIcloudCount: Array.isArray(current.icloudPending) ? current.icloudPending.length : 0,
         });
       }
 
@@ -312,9 +436,10 @@ function doPost(e) {
         current.inbox = [item].concat(Array.isArray(current.inbox) ? current.inbox : []);
         current.revision = (current.revision || 1) + 1;
         current.updatedAt = new Date().toISOString();
+        recordConfirmedRequest(current, reqId, { mode: 'inbox', usedAi: false, results: [item] });
         writeDriveState(current);
         if (reqId && reqCache) reqCache.put('req_' + reqId, '1', 21600);
-        return jsonResponse({ ok: true, mode: 'inbox', added: item, state: current });
+        return jsonResponse({ ok: true, mode: 'inbox', usedAi: false, added: item, state: current });
       }
 
       const result = processIncomingInstant(
@@ -325,17 +450,62 @@ function doPost(e) {
         null,
         body.action === 'smart.add' ? 'PWA' : 'Shortcuts',
         '',
-        preClassified
+        preClassified,
+        true // deferFlush: write state+queue under lock, flush CalDAV outside lock
       );
-      if (reqId && reqCache) reqCache.put('req_' + reqId, '1', 21600);
-      return jsonResponse({
-        ok: true,
+      recordConfirmedRequest(current, reqId, {
         mode: 'instant',
+        usedAi: Boolean(result.usedAi),
         results: result.placed,
         memorySaved: result.memorySaved,
         memoryDeleted: result.memoryDeleted,
-        state: current,
-        revision: current.revision,
+      });
+      writeDriveState(current);
+      if (reqId && reqCache) reqCache.put('req_' + reqId, '1', 21600);
+
+      const pendingSnapshot = Array.isArray(current.icloudPending) ? current.icloudPending.slice() : [];
+      lock.releaseLock();
+      locked = false;
+
+      let finalState = current;
+      if (pendingSnapshot.length > 0) {
+        const flushRes = flushIcloudPendingQueue(cfg, pendingSnapshot);
+        if (flushRes.changed) {
+          const lock2 = LockService.getScriptLock();
+          if (lock2.tryLock(5000)) {
+            try {
+              const latest = readDriveState();
+              latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
+              // Update icloudStatus on newly placed items if confirmed
+              (result.placed || []).forEach(function (p) {
+                const pUid = p.icloudUid || p.id;
+                if (pUid && flushRes.doneUids && flushRes.doneUids[pUid]) {
+                  p.icloudOk = true;
+                  p.icloudStatus = 'in_calendar';
+                } else if (pUid && (p.kind === 'task' || p.kind === 'event') && p.startTime) {
+                  p.icloudOk = false;
+                  p.icloudStatus = 'pending_icloud';
+                }
+              });
+              writeDriveState(latest);
+              finalState = latest;
+            } finally {
+              lock2.releaseLock();
+            }
+          }
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        mode: 'instant',
+        usedAi: Boolean(result.usedAi),
+        results: result.placed,
+        memorySaved: result.memorySaved,
+        memoryDeleted: result.memoryDeleted,
+        state: finalState,
+        revision: finalState.revision,
+        pendingIcloudCount: Array.isArray(finalState.icloudPending) ? finalState.icloudPending.length : 0,
       });
     }
 
@@ -398,6 +568,25 @@ function doPost(e) {
       const incoming = body.state;
       const nowIso = new Date().toISOString();
       const stripDemo = (current.revision || 1) > 2;
+
+      // P1 #3: Reject stale client snapshots below minSupportedRevision so pruned tombstones cannot resurrect
+      const clientBaseRev =
+        typeof body.baseRevision === 'number'
+          ? body.baseRevision
+          : typeof incoming.revision === 'number'
+          ? incoming.revision
+          : 0;
+      const minSupported = Number(current.minSupportedRevision || 1);
+      if (minSupported > 1 && clientBaseRev > 0 && clientBaseRev < minSupported) {
+        return jsonResponse({
+          ok: false,
+          code: 'STALE_REVISION',
+          requireResync: true,
+          minSupportedRevision: minSupported,
+          serverRevision: current.revision || 1,
+          error: 'Локальная база устарела. Сначала обновите данные с сервера.',
+        });
+      }
 
       const restoredMap = {};
       (body.restoredIds || []).forEach(function (rid) {
@@ -470,7 +659,6 @@ function doPost(e) {
         const day = [];
         Object.keys(ids).forEach(function (h) {
           const k = d + '|' + h;
-          // Новый формат: метка на каждую привычку. Старый формат (метка на день) годится только как запасной.
           const s = Date.parse(srvHabTs[k] || '') || 0;
           const c = Date.parse(cliHabTs[k] || '') || 0;
           let on;
@@ -511,11 +699,27 @@ function doPost(e) {
         customEvents: mergedCustomEvents,
         deletedIds: cleanDeletedList,
       });
+      // Never allow incoming snapshot to overwrite server-managed icloudPending
       const pendingIcloud = mergeIcloudPending(current.icloudPending || [], icloudOps);
 
+      const nextRevision = (current.revision || 1) + 1;
+      let nextMinSupported = Number(current.minSupportedRevision || 1);
+      if (cleanDeletedList.length > 300) {
+        nextMinSupported = Math.max(nextMinSupported, nextRevision);
+      }
+
+      const incomingOpIds = Array.isArray(body.opIds) ? body.opIds.filter(Boolean) : [];
+      const prevConfirmedOps = Array.isArray(current.confirmedOpIds) ? current.confirmedOpIds : [];
+      const nextConfirmedOps = prevConfirmedOps.concat(incomingOpIds).slice(-200);
+
+      // P2 #6: Preserve explicit empty habits array [] instead of falling back to current.habits
+      const finalHabits =
+        Array.isArray(incoming.habits) || Array.isArray(current.habits) ? mergedHabits : [];
+
       const mergedState = {
-        version: incoming.version || current.version || 1,
-        revision: Math.max((current.revision || 1) + 1, (incoming.revision || 1)),
+        version: incoming.version || current.version || 2,
+        revision: nextRevision,
+        minSupportedRevision: nextMinSupported,
         updatedAt: nowIso,
         icsUrl: nextIcsUrl,
         extraIcsUrl: nextExtraIcsUrl,
@@ -525,7 +729,7 @@ function doPost(e) {
         inbox: mergedInbox,
         tasks: mergedTasks,
         deadlines: mergedDeadlines,
-        habits: mergedHabits.length > 0 ? mergedHabits : current.habits || [],
+        habits: finalHabits,
         habitLogs: mergedHabitLogs,
         habitLogsUpdatedAt: mergedHabitTs,
         customEvents: mergedCustomEvents,
@@ -535,6 +739,8 @@ function doPost(e) {
         gcalEventsCache: mergedGcal,
         gcalUpdatedAt: current.gcalUpdatedAt,
         icloudPending: pendingIcloud,
+        confirmedRequestIds: current.confirmedRequestIds || [],
+        confirmedOpIds: nextConfirmedOps,
         agentLogs: mergedLogs,
       };
 
@@ -565,8 +771,10 @@ function doPost(e) {
       delete responseState.agentLogs;
       return jsonResponse({
         ok: true,
-        version: 12,
+        version: 13,
         revision: mergedState.revision,
+        minSupportedRevision: mergedState.minSupportedRevision,
+        confirmedOpIds: incomingOpIds,
         state: responseState,
         inbox: mergedState.inbox,
         lessons: icsInfo.lessons,
@@ -715,7 +923,15 @@ function computeIcloudDiffOps(prevState, nextState) {
   Object.keys(nextTasks).forEach(function (id) {
     const nt = nextTasks[id];
     const pt = prevTasks[id];
-    if (!nt.startTime || !nt.endTime) return;
+    const hadSlot = Boolean(pt && pt.startTime && pt.endTime);
+    const hasSlot = Boolean(nt.startTime && nt.endTime);
+    // P1 #4: When time is removed while keeping task ID, delete old calendar slot
+    if (!hasSlot) {
+      if (hadSlot) {
+        ops.push({ op: 'delete', uid: pt.icloudUid || nt.icloudUid || pt.id, opId: uid('calop') });
+      }
+      return;
+    }
     const changed =
       !pt ||
       pt.title !== nt.title ||
@@ -726,6 +942,7 @@ function computeIcloudDiffOps(prevState, nextState) {
     if (changed) {
       ops.push({
         op: 'put',
+        opId: uid('calop'),
         uid: nt.icloudUid || nt.id,
         title: '▫️ ' + nt.title,
         date: nt.date,
@@ -739,7 +956,9 @@ function computeIcloudDiffOps(prevState, nextState) {
   Object.keys(prevTasks).forEach(function (id) {
     if (!nextTasks[id]) {
       const pt = prevTasks[id];
-      ops.push({ op: 'delete', uid: pt.icloudUid || pt.id });
+      if (pt.startTime || pt.icloudUid) {
+        ops.push({ op: 'delete', uid: pt.icloudUid || pt.id, opId: uid('calop') });
+      }
     }
   });
 
@@ -751,7 +970,14 @@ function computeIcloudDiffOps(prevState, nextState) {
   Object.keys(nextEvs).forEach(function (id) {
     const ne = nextEvs[id];
     const pe = prevEvs[id];
-    if (!ne.startTime || !ne.endTime) return;
+    const hadSlot = Boolean(pe && pe.startTime && pe.endTime);
+    const hasSlot = Boolean(ne.startTime && ne.endTime);
+    if (!hasSlot) {
+      if (hadSlot) {
+        ops.push({ op: 'delete', uid: pe.icloudUid || ne.icloudUid || pe.id, opId: uid('calop') });
+      }
+      return;
+    }
     const changed =
       !pe ||
       pe.title !== ne.title ||
@@ -762,6 +988,7 @@ function computeIcloudDiffOps(prevState, nextState) {
     if (changed) {
       ops.push({
         op: 'put',
+        opId: uid('calop'),
         uid: ne.icloudUid || ne.id,
         title: ne.title,
         date: ne.date,
@@ -775,81 +1002,189 @@ function computeIcloudDiffOps(prevState, nextState) {
   Object.keys(prevEvs).forEach(function (id) {
     if (!nextEvs[id]) {
       const pe = prevEvs[id];
-      ops.push({ op: 'delete', uid: pe.icloudUid || pe.id });
+      ops.push({ op: 'delete', uid: pe.icloudUid || pe.id, opId: uid('calop') });
     }
   });
 
   return ops;
 }
 
+const MAX_CALDAV_BATCH = 20;
+
 function mergeIcloudPending(existing, incoming) {
   const byUid = {};
+  const order = [];
   (existing || []).forEach(function (item) {
-    if (item && item.uid) byUid[item.uid] = Object.assign({ attempts: 0 }, item);
+    if (!item || !item.uid) return;
+    if (!byUid[item.uid]) order.push(item.uid);
+    byUid[item.uid] = Object.assign(
+      { attempts: 0, version: 1, opId: item.opId || uid('calop'), nextRetryAt: 0, failedPermanently: false },
+      item
+    );
   });
   (incoming || []).forEach(function (item) {
-    if (item && item.uid) byUid[item.uid] = Object.assign({}, item, { attempts: 0 });
+    if (!item || !item.uid) return;
+    const prev = byUid[item.uid];
+    if (!prev) order.push(item.uid);
+    const nextVersion = prev ? (Number(prev.version) || 1) + 1 : (Number(item.version) || 1);
+    byUid[item.uid] = Object.assign({}, item, {
+      opId: item.opId || uid('calop'),
+      version: nextVersion,
+      attempts: 0,
+      nextRetryAt: 0,
+      failedPermanently: false,
+      enqueuedAt: item.enqueuedAt || new Date().toISOString(),
+    });
   });
-  return Object.keys(byUid).map(function (k) { return byUid[k]; }).slice(-100);
+  // P1 #2: Never silently truncate beyond 100 distinct UIDs; preserve full queue
+  return order.map(function (k) { return byUid[k]; });
 }
 
-function flushIcloudPendingQueue(cfg, queue) {
+function flushIcloudPendingQueue(cfg, queue, opts) {
   if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
-    return { failedByUid: {}, doneUids: {}, changed: false };
+    return { failedByUid: {}, doneUids: {}, deadLetterByUid: {}, sentByUid: {}, changed: false, remaining: (queue || []).length };
   }
+  const nowMs = (opts && opts.nowMs) || Date.now();
+  const batchLimit = (opts && opts.batchLimit) || MAX_CALDAV_BATCH;
+  const respectBackoff = Boolean(opts && opts.respectBackoff);
   const failedByUid = {};
   const doneUids = {};
+  const deadLetterByUid = {};
+  const sentByUid = {};
   const giveUpTitles = [];
   let changed = false;
+  let processed = 0;
 
   (queue || []).forEach(function (item) {
     if (!item || !item.uid) return;
+    if (processed >= batchLimit) return;
+    if (item.failedPermanently) return;
+    if (respectBackoff && item.nextRetryAt && Number(item.nextRetryAt) > nowMs) return;
+
+    processed++;
+    sentByUid[item.uid] = item;
+
     const res =
       item.op === 'delete'
         ? icloudDeleteEvent(cfg, item.uid)
         : icloudPutEvent(cfg, item);
+
     if (res && res.ok) {
-      doneUids[item.uid] = true;
+      doneUids[item.uid] = item.opId || true;
       changed = true;
     } else {
       const nextAttempts = (item.attempts || 0) + 1;
       changed = true;
       if (nextAttempts >= 5) {
-        doneUids[item.uid] = true;
+        doneUids[item.uid] = item.opId || true;
+        deadLetterByUid[item.uid] = Object.assign({}, item, {
+          attempts: nextAttempts,
+          failedPermanently: true,
+          lastError: (res && res.error) || 'CalDAV error',
+        });
         giveUpTitles.push(item.title || item.uid);
       } else {
-        failedByUid[item.uid] = Object.assign({}, item, { attempts: nextAttempts });
+        const backoffMs = Math.min(3600000, 30000 * Math.pow(2, nextAttempts - 1));
+        failedByUid[item.uid] = Object.assign({}, item, {
+          attempts: nextAttempts,
+          nextRetryAt: nowMs + backoffMs,
+          lastError: (res && res.error) || 'CalDAV error',
+        });
       }
     }
   });
 
+  // Notification errors must NEVER interrupt CalDAV queue completion
   if (giveUpTitles.length > 0 && cfg.telegramBotToken && cfg.telegramChatId) {
-    tgSend(
-      cfg.telegramBotToken,
-      cfg.telegramChatId,
-      '⚠️ Не удалось синхронизировать с iCloud после 5 попыток: ' + giveUpTitles.slice(0, 3).join(', '),
-      null
-    );
+    try {
+      tgSend(
+        cfg.telegramBotToken,
+        cfg.telegramChatId,
+        '⚠️ Не удалось синхронизировать с iCloud после 5 попыток: ' + giveUpTitles.slice(0, 3).join(', '),
+        null
+      );
+    } catch (_) {
+      // ignore Telegram failure
+    }
   }
-  return { failedByUid: failedByUid, doneUids: doneUids, changed: changed };
+  return {
+    failedByUid: failedByUid,
+    doneUids: doneUids,
+    deadLetterByUid: deadLetterByUid,
+    sentByUid: sentByUid,
+    changed: changed,
+  };
+}
+
+function isSamePendingOp(currentItem, sentItem) {
+  if (!currentItem || !sentItem) return true;
+  if (currentItem.opId && sentItem.opId) {
+    return currentItem.opId === sentItem.opId;
+  }
+  if (typeof currentItem.version === 'number' && typeof sentItem.version === 'number') {
+    return currentItem.version === sentItem.version;
+  }
+  return (
+    currentItem.op === sentItem.op &&
+    currentItem.title === sentItem.title &&
+    currentItem.date === sentItem.date &&
+    currentItem.startTime === sentItem.startTime &&
+    currentItem.endTime === sentItem.endTime
+  );
 }
 
 function applyFlushResultToPending(currentQueue, flushRes) {
   const out = [];
+  const doneUids = (flushRes && flushRes.doneUids) || {};
+  const failedByUid = (flushRes && flushRes.failedByUid) || {};
+  const sentByUid = (flushRes && flushRes.sentByUid) || {};
+
   (currentQueue || []).forEach(function (item) {
     if (!item || !item.uid) return;
-    if (flushRes.doneUids[item.uid]) {
-      // Keep if a newer attempt=0 op was enqueued concurrently
-      if ((item.attempts || 0) === 0 && !flushRes.failedByUid[item.uid]) return;
+    const sent = sentByUid[item.uid];
+    // P1 #2: If a newer op B arrived while A was in flight, ALWAYS keep B untouched!
+    if (sent && !isSamePendingOp(item, sent)) {
+      out.push(item);
       return;
     }
-    if (flushRes.failedByUid[item.uid]) {
-      out.push(flushRes.failedByUid[item.uid]);
+    if (doneUids[item.uid]) {
+      return;
+    }
+    if (failedByUid[item.uid]) {
+      out.push(failedByUid[item.uid]);
     } else {
       out.push(item);
     }
   });
-  return out.slice(-100);
+  return out;
+}
+
+/**
+ * Independent CalDAV queue processor — runs regardless of Telegram configuration (P2 #13).
+ */
+function flushIcloudPendingStandalone(cfgOverride) {
+  const cfg = cfgOverride || getServerConfig(false);
+  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
+    return { ok: false, skipped: true };
+  }
+  const state = readDriveState();
+  const pending = Array.isArray(state.icloudPending) ? state.icloudPending : [];
+  if (pending.length === 0) return { ok: true, processed: 0 };
+
+  const flushRes = flushIcloudPendingQueue(cfg, pending);
+  if (flushRes.changed) {
+    const lock = LockService.getScriptLock();
+    if (lock.tryLock(5000)) {
+      try {
+        const latest = readDriveState();
+        latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
+        writeDriveState(latest);
+      } finally {
+        lock.releaseLock();
+      }
+    }
+  }
+  return { ok: true, changed: flushRes.changed, doneCount: Object.keys(flushRes.doneUids || {}).length };
 }
 
 // ============================================================================
@@ -1166,7 +1501,7 @@ function prepareIncomingClassification(stateSnap, cfg, text, audioBase64, audioM
   return { aiRes: aiRes, icsInfo: icsInfo };
 }
 
-function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel, replyText, preClassified) {
+function processIncomingInstant(state, cfg, text, audioBase64, audioMime, sourceLabel, replyText, preClassified, deferFlush) {
   const now = new Date();
   const todayIso = fmtISO(now);
   const icsInfo = (preClassified && preClassified.icsInfo) || getCombinedIcsLessons(state, false);
@@ -1601,27 +1936,54 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         tEnd = free1.endTime;
       } else {
         taskDay = fmtISO(addDaysDate(parseIsoLocalDay(taskDay), 1));
-        const free2 = findFreeSlotCloud(state, lessons, taskDay, dur) || {
-          startTime: '10:00',
-          endTime: fromMins(600 + dur),
-        };
-        tStart = free2.startTime;
-        tEnd = free2.endTime;
+        const free2 = findFreeSlotCloud(state, lessons, taskDay, dur);
+        if (free2) {
+          tStart = free2.startTime;
+          tEnd = free2.endTime;
+        } else {
+          tStart = undefined;
+          tEnd = undefined;
+        }
       }
     } else if (!tEnd) {
       const sm = toMins(tStart);
-      tEnd = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
+      if (sm !== null && sm <= 23 * 60 + 50) {
+        tEnd = fromMins(Math.min(23 * 60 + 59, sm + dur));
+      } else {
+        tStart = undefined;
+        tEnd = undefined;
+      }
     }
 
     const taskId = uid('tsk');
-    const icRes = icloudPutEvent(cfg, {
+    let icloudOk = false;
+    let icloudStatus = 'saved_hq';
+    const calOp = tStart && tEnd ? {
+      op: 'put',
+      opId: uid('calop'),
       uid: taskId,
       title: '▫️ ' + title,
       date: taskDay,
       startTime: tStart,
       endTime: tEnd,
       description: 'Слот задачи (' + tag + ') · Штаб дня',
-    });
+    } : null;
+
+    if (calOp) {
+      if (deferFlush) {
+        state.icloudPending = mergeIcloudPending(state.icloudPending || [], [calOp]);
+        icloudStatus = 'pending_icloud';
+      } else {
+        const icRes = icloudPutEvent(cfg, calOp);
+        if (icRes && icRes.ok) {
+          icloudOk = true;
+          icloudStatus = 'in_calendar';
+        } else {
+          state.icloudPending = mergeIcloudPending(state.icloudPending || [], [calOp]);
+          icloudStatus = 'pending_icloud';
+        }
+      }
+    }
 
     const newTask = {
       id: taskId,
@@ -1632,19 +1994,22 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       endTime: tEnd,
       done: false,
       subtasks: [],
-      icloudUid: icRes.ok ? icRes.icloudUid : undefined,
+      icloudUid: tStart && tEnd ? taskId : undefined,
+      icloudSyncStatus: icloudStatus,
       createdAt: now.toISOString(),
     };
     state.tasks.push(newTask);
     placed.push({
       kind: 'task',
       id: taskId,
+      icloudUid: newTask.icloudUid,
       title: title,
       tag: tag,
       date: taskDay,
       startTime: tStart,
       endTime: tEnd,
-      icloudOk: icRes.ok,
+      icloudOk: icloudOk,
+      icloudStatus: icloudStatus,
     });
   });
 
@@ -1683,7 +2048,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     },
   ].concat((state.agentLogs || []).slice(0, 24));
 
-  writeDriveState(state);
+  if (!deferFlush) writeDriveState(state);
   return {
     usedAi: usedAi,
     transcript: transcript,
@@ -1965,7 +2330,7 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
   };
 }
 
-function getAllBlockedBlocksForDay(state, lessonsList, dayIso) {
+function getAllBlockedBlocksForDay(state, lessonsList, dayIso, excludeTaskId) {
   const taskGcalIds = {};
   (state.tasks || []).forEach(function (t) {
     if (t.gcalEventId) taskGcalIds[t.gcalEventId] = true;
@@ -1989,6 +2354,7 @@ function getAllBlockedBlocksForDay(state, lessonsList, dayIso) {
 
   (state.tasks || []).forEach(function (t) {
     if (t.date !== dayIso || t.done) return;
+    if (excludeTaskId && t.id === excludeTaskId) return;
     const s = toMins(t.startTime);
     const e = toMins(t.endTime);
     if (s !== null && e !== null) {
@@ -2011,7 +2377,7 @@ function getAllBlockedBlocksForDay(state, lessonsList, dayIso) {
   return merged;
 }
 
-function findFreeSlotCloud(state, lessonsList, dayIso, durationMins) {
+function findFreeSlotCloud(state, lessonsList, dayIso, durationMins, excludeTaskId) {
   const dur = durationMins || 60;
   const now = new Date();
   const todayIso = fmtISO(now);
@@ -2022,7 +2388,7 @@ function findFreeSlotCloud(state, lessonsList, dayIso, durationMins) {
     if (curM > earliest) earliest = Math.ceil(curM / 15) * 15;
   }
 
-  const merged = getAllBlockedBlocksForDay(state, lessonsList, dayIso);
+  const merged = getAllBlockedBlocksForDay(state, lessonsList, dayIso, excludeTaskId);
   let cand = earliest;
   for (let i = 0; i < merged.length; i++) {
     const bStart = merged[i][0];
@@ -2354,23 +2720,28 @@ function eveningCloudWrapTrigger() {
     }).length;
 
     const nowMins = toMins(fmtHHMM(now));
+    const calOps = [];
+    const unscheduled = [];
     (state.tasks || []).forEach(function (t) {
       const endM = toMins(t.endTime || t.startTime);
       const stillAhead = t.date === todayIso && endM !== null && endM > nowMins;
       if (t.date <= todayIso && !t.done && !stillAhead) {
+        const hadSlot = Boolean(t.startTime && t.endTime);
         const dur =
           t.startTime && t.endTime
             ? Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0))
             : 60;
-        t.date = tomorrowIso;
+        // P1 #4: Exclude moving task ID and find slot BEFORE mutating date/time
+        const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur, t.id);
         t.updatedAt = now.toISOString();
-        const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
         if (slot) {
+          t.date = tomorrowIso;
           t.startTime = slot.startTime;
           t.endTime = slot.endTime;
-        }
-        if (t.icloudUid && t.startTime && t.endTime) {
-          icloudPutEvent(cfg, {
+          t.icloudUid = t.icloudUid || t.id;
+          calOps.push({
+            op: 'put',
+            opId: uid('calop'),
             uid: t.icloudUid,
             title: '▫️ ' + t.title,
             date: t.date,
@@ -2378,10 +2749,23 @@ function eveningCloudWrapTrigger() {
             endTime: t.endTime,
             description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
           });
+          moved.push(t);
+        } else {
+          // Day is completely full: do NOT overlap! Leave unscheduled for review and remove old calendar slot.
+          t.date = tomorrowIso;
+          delete t.startTime;
+          delete t.endTime;
+          if (hadSlot) {
+            calOps.push({ op: 'delete', opId: uid('calop'), uid: t.icloudUid || t.id });
+          }
+          unscheduled.push(t);
+          moved.push(t);
         }
-        moved.push(t);
       }
     });
+    if (calOps.length > 0) {
+      state.icloudPending = mergeIcloudPending(state.icloudPending || [], calOps);
+    }
 
     state.revision = (state.revision || 1) + 1;
     state.updatedAt = now.toISOString();
@@ -2418,12 +2802,24 @@ function eveningCloudWrapTrigger() {
         moved.length
           ? '• Перенесено гибких задач на завтра (' + tomorrowIso + '): *' + moved.length + '*'
           : '• Хвостов на сегодня не осталось ✨',
+        unscheduled.length
+          ? '• Без свободного слота (к разбору): *' + unscheduled.length + '*'
+          : '',
         '• Всего слотов в плане на завтра: *' + tomorrowCount + '*',
-      ];
-      tgSend(cfg.telegramBotToken, cfg.telegramChatId, lines.join('\n'), null);
+      ].filter(Boolean);
+      try {
+        tgSend(cfg.telegramBotToken, cfg.telegramChatId, lines.join('\n'), null);
+      } catch (_) {
+        // ignore Telegram failure
+      }
     }
   } finally {
     lock.releaseLock();
+  }
+  try {
+    flushIcloudPendingStandalone(cfg);
+  } catch (_) {
+    // non-fatal
   }
 }
 
@@ -2493,7 +2889,7 @@ function buildHabitsKeyboard(state, todayIso) {
     return [
       {
         text: (isDone ? '✅ ' : '⬜ ') + h.title + suffix,
-        callback_data: 'hab:' + h.id,
+        callback_data: 'hab:' + todayIso + ':' + h.id,
       },
     ];
   });
@@ -2638,17 +3034,46 @@ function handleTelegramUpdate(upd, cfg) {
       const state = readDriveState();
       const todayIso = fmtISO(new Date());
 
-      if (data.indexOf('hab:') === 0) {
-        const habitId = data.slice(4);
+      if (data.indexOf('hab:') === 0 || data.indexOf('habc:') === 0) {
+        const isConfirmedOld = data.indexOf('habc:') === 0;
+        const rest = isConfirmedOld ? data.slice(5) : data.slice(4);
+        const dateMatch = rest.match(/^(\d{4}-\d{2}-\d{2}):(.+)$/);
+        const targetDate = dateMatch ? dateMatch[1] : todayIso;
+        const habitId = dateMatch ? dateMatch[2] : rest;
+
+        // P2 #12: Stale button pressed after midnight must NOT silently mutate today's log
+        if (!isConfirmedOld && dateMatch && targetDate !== todayIso) {
+          tgApi(token, 'editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '✅ Отметить за ' + targetDate,
+                    callback_data: 'habc:' + targetDate + ':' + habitId,
+                  },
+                ],
+              ].concat(buildHabitsKeyboard(state, todayIso).inline_keyboard),
+            },
+          });
+          tgApi(token, 'answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Кнопка за ' + targetDate + ' устарела. Подтвердите дату или отметьте за ' + todayIso,
+            show_alert: true,
+          });
+          return;
+        }
+
         state.habitLogs = state.habitLogs || {};
-        const cur = state.habitLogs[todayIso] || [];
+        const cur = Array.isArray(state.habitLogs[targetDate]) ? state.habitLogs[targetDate].slice() : [];
         const idx = cur.indexOf(habitId);
         if (idx === -1) cur.push(habitId);
         else cur.splice(idx, 1);
-        state.habitLogs[todayIso] = cur;
+        state.habitLogs[targetDate] = cur;
         state.habitLogsUpdatedAt = state.habitLogsUpdatedAt || {};
-        state.habitLogsUpdatedAt[todayIso] = new Date().toISOString();
-        state.habitLogsUpdatedAt[todayIso + '|' + habitId] = new Date().toISOString();
+        state.habitLogsUpdatedAt[targetDate] = new Date().toISOString();
+        state.habitLogsUpdatedAt[targetDate + '|' + habitId] = new Date().toISOString();
         state.revision = (state.revision || 1) + 1;
         state.updatedAt = new Date().toISOString();
         writeDriveState(state);
@@ -2656,9 +3081,9 @@ function handleTelegramUpdate(upd, cfg) {
         tgApi(token, 'editMessageReplyMarkup', {
           chat_id: chatId,
           message_id: cb.message.message_id,
-          reply_markup: buildHabitsKeyboard(state, todayIso),
+          reply_markup: buildHabitsKeyboard(state, targetDate),
         });
-        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Сохранено' });
+        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Сохранено за ' + targetDate });
         return;
       }
 
@@ -3223,6 +3648,12 @@ function handleTelegramUpdate(upd, cfg) {
  */
 function checkUpcomingSlotsTrigger() {
   const cfg = getServerConfig(false);
+  // P2 #13: Always drain CalDAV queue independently of Telegram configuration
+  try {
+    flushIcloudPendingStandalone(cfg);
+  } catch (_) {
+    // non-fatal; keep reminders running
+  }
   if (!cfg.telegramBotToken || !cfg.telegramChatId) return;
   const now = new Date();
   const todayIso = fmtISO(now);
@@ -3382,7 +3813,7 @@ function eveningHabitsReminderTrigger() {
   });
 
   const header =
-    '🌙 *Вечерний чек-ин (21:30)*\n' +
+    '🌙 *Вечерний чек-ин (' + todayIso + ', 21:30)*\n' +
     (openTasks.length
       ? 'Открытых гибких слотов на сегодня: *' +
         openTasks.length +
@@ -3479,7 +3910,26 @@ function fmtHHMM(d) {
   return Utilities.formatDate(d, TIMEZONE, 'HH:mm');
 }
 
-function parseIcsDt(raw) {
+const GAS_TZ_OFFSETS = {
+  UTC: 0,
+  'ETC/UTC': 0,
+  GMT: 0,
+  'ASIA/QYZYLORDA': 300,
+  'ASIA/ALMATY': 300,
+  'ASIA/AQTOBE': 300,
+  'ASIA/AQTAY': 300,
+  'ASIA/ORAL': 300,
+  'ASIA/TASHKENT': 300,
+  'ASIA/YEKATERINBURG': 300,
+  'EUROPE/MOSCOW': 180,
+  'EUROPE/MINSK': 180,
+  'EUROPE/ISTANBUL': 180,
+  'ASIA/DUBAI': 240,
+  'ASIA/BISHKEK': 360,
+  'ASIA/NOVOSIBIRSK': 420,
+};
+
+function parseIcsDt(raw, params) {
   const s = String(raw || '').trim();
   const m = s.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
   if (!m) return null;
@@ -3492,10 +3942,18 @@ function parseIcsDt(raw) {
   if (m[7] === 'Z') {
     return new Date(Date.UTC(yr, mo, dy, hr, mn, sc));
   }
-  return new Date(yr, mo, dy, hr, mn, sc);
+  const tzMatch = String(params || '').match(/(?:^|;)TZID=([^;]+)/i);
+  if (tzMatch) {
+    const tzKey = tzMatch[1].replace(/^"|"$/g, '').trim().toUpperCase();
+    if (typeof GAS_TZ_OFFSETS[tzKey] === 'number') {
+      return new Date(Date.UTC(yr, mo, dy, hr, mn, sc) - GAS_TZ_OFFSETS[tzKey] * 60000);
+    }
+  }
+  // Floating local time interpreted in planner timezone (Asia/Qyzylorda UTC+5)
+  return new Date(Date.UTC(yr, mo, dy, hr, mn, sc) - TZ_OFFSET_MINS * 60000);
 }
 
-function parseIcs16Days(icsText) {
+function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
   if (!icsText || icsText.indexOf('BEGIN:VCALENDAR') === -1) return [];
   const normalized = icsText.replace(/\r+\n/g, '\n').replace(/\r/g, '\n');
   const unfolded = normalized.replace(/\n[ \t]/g, '');
@@ -3506,7 +3964,7 @@ function parseIcs16Days(icsText) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line === 'BEGIN:VEVENT') {
-      cur = { uid: '', summary: 'Пара', location: '', dtstart: '', dtend: '', rrule: '', exdates: [], recurrenceId: '', cancelled: false };
+      cur = { uid: '', summary: 'Пара', location: '', dtstart: '', dtstartParams: '', dtend: '', dtendParams: '', rrule: '', exdates: [], recurrenceId: '', cancelled: false };
       continue;
     }
     if (line === 'END:VEVENT') {
@@ -3521,21 +3979,22 @@ function parseIcs16Days(icsText) {
     const val = line.slice(idx + 1);
     const semi = left.indexOf(';');
     const prop = (semi === -1 ? left : left.slice(0, semi)).toUpperCase();
+    const params = semi === -1 ? '' : left.slice(semi + 1);
 
     if (prop === 'UID') cur.uid = val.trim();
     else if (prop === 'SUMMARY') cur.summary = val.replace(/\\,/g, ',').replace(/\\n/gi, ' ').trim();
     else if (prop === 'LOCATION') cur.location = val.replace(/\\,/g, ',').replace(/\\n/gi, ' ').trim();
-    else if (prop === 'DTSTART') cur.dtstart = val.trim();
-    else if (prop === 'DTEND') cur.dtend = val.trim();
+    else if (prop === 'DTSTART') { cur.dtstart = val.trim(); cur.dtstartParams = params; }
+    else if (prop === 'DTEND') { cur.dtend = val.trim(); cur.dtendParams = params; }
     else if (prop === 'RRULE') cur.rrule = val.trim();
     else if (prop === 'STATUS') cur.cancelled = val.trim().toUpperCase() === 'CANCELLED';
     else if (prop === 'RECURRENCE-ID') {
-      const rdt = parseIcsDt(val);
+      const rdt = parseIcsDt(val, params);
       if (rdt) cur.recurrenceId = fmtISO(rdt);
     }
     else if (prop === 'EXDATE') {
       val.split(',').forEach(function (p) {
-        const dt = parseIcsDt(p);
+        const dt = parseIcsDt(p, params);
         if (dt) cur.exdates.push(fmtISO(dt));
       });
     }
@@ -3547,18 +4006,19 @@ function parseIcs16Days(icsText) {
     if (ev.recurrenceId && ev.uid) overridden[ev.uid + '::' + ev.recurrenceId] = true;
   });
 
-  const now = new Date();
-  const winStartIso = fmtISO(now);
-  const endWindow = new Date(now.getTime() + 16 * 86400000);
+  const now = windowStartOverride ? parseIsoLocalDay(windowStartOverride) : new Date();
+  const winStartIso = windowStartOverride || fmtISO(now);
+  const spanDays = typeof daysAheadOverride === 'number' ? daysAheadOverride : 16;
+  const endWindow = addDaysDate(parseIsoLocalDay(winStartIso), spanDays);
   const winEndIso = fmtISO(endWindow);
   const byDayMap = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
   const out = [];
 
   events.forEach(function (ev) {
     if (ev.cancelled || ev.dtstart.indexOf('T') === -1) return;
-    const sDt = parseIcsDt(ev.dtstart);
+    const sDt = parseIcsDt(ev.dtstart, ev.dtstartParams);
     if (!sDt) return;
-    const eDt = ev.dtend ? parseIcsDt(ev.dtend) : new Date(sDt.getTime() + 90 * 60000);
+    const eDt = ev.dtend ? parseIcsDt(ev.dtend, ev.dtendParams) : new Date(sDt.getTime() + 90 * 60000);
     const dur = eDt && eDt > sDt ? eDt.getTime() - sDt.getTime() : 90 * 60000;
     const sHHMM = fmtHHMM(sDt);
     const eHHMM = fmtHHMM(new Date(sDt.getTime() + dur));
