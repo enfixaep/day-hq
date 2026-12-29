@@ -13,7 +13,21 @@ interface RawVEvent {
   dtendParams?: string;
   rrule?: string;
   exdates: string[];
+  exdateUtcMs: number[];
   recurrenceId?: string;
+  recurrenceUtcMs?: number;
+}
+
+interface WallClockParts {
+  y: number;
+  m: number; // 1..12
+  d: number; // 1..31
+  hr: number;
+  mn: number;
+  sc: number;
+  isUTC: boolean;
+  isDateOnly: boolean;
+  tzid: string | null;
 }
 
 const BYDAY_MAP: Record<string, number> = {
@@ -26,11 +40,11 @@ const BYDAY_MAP: Record<string, number> = {
   SA: 6,
 };
 
-/** Fixed standard offsets (minutes from UTC) for common TZIDs when Intl isn't exact */
-const KNOWN_TZ_OFFSETS: Record<string, number> = {
-  'UTC': 0,
+/** Fallback standard offsets (minutes from UTC) only when Intl.DateTimeFormat throws */
+const FALLBACK_TZ_OFFSETS: Record<string, number> = {
+  UTC: 0,
   'ETC/UTC': 0,
-  'GMT': 0,
+  GMT: 0,
   'ASIA/QYZYLORDA': 300,
   'ASIA/ALMATY': 300,
   'ASIA/AQTOBE': 300,
@@ -61,11 +75,11 @@ function extractTzid(params: string): string | null {
   return m ? m[1].replace(/^"|"$/g, '').trim() : null;
 }
 
-function getTzOffsetMins(tzid: string, utcGuessMs: number): number | null {
+function getTzOffsetMins(tzid: string, utcMs: number): number | null {
   const upper = tzid.toUpperCase();
-  if (upper in KNOWN_TZ_OFFSETS) return KNOWN_TZ_OFFSETS[upper];
+  if (upper === 'UTC' || upper === 'ETC/UTC' || upper === 'GMT') return 0;
   try {
-    const dt = new Date(utcGuessMs);
+    const dt = new Date(utcMs);
     const fmt = new Intl.DateTimeFormat('en-US', {
       timeZone: tzid,
       year: 'numeric',
@@ -85,16 +99,58 @@ function getTzOffsetMins(tzid: string, utcGuessMs: number): number | null {
       Number(parts.minute),
       Number(parts.second)
     );
-    return Math.round((asUtc - utcGuessMs) / 60000);
+    return Math.round((asUtc - utcMs) / 60000);
   } catch {
+    if (upper in FALLBACK_TZ_OFFSETS) return FALLBACK_TZ_OFFSETS[upper];
     return null;
   }
+}
+
+function wallClockToUtcMs(
+  y: number,
+  m: number,
+  d: number,
+  hr: number,
+  mn: number,
+  sc: number,
+  isUTC: boolean,
+  tzid: string | null
+): number {
+  const naiveUtc = Date.UTC(y, m - 1, d, hr, mn, sc);
+  if (isUTC) return naiveUtc;
+  if (tzid) {
+    const off1 = getTzOffsetMins(tzid, naiveUtc);
+    if (off1 !== null) {
+      const utc1 = naiveUtc - off1 * 60000;
+      const off2 = getTzOffsetMins(tzid, utc1);
+      return naiveUtc - (off2 !== null ? off2 : off1) * 60000;
+    }
+  }
+  return naiveUtc - PLANNER_TZ_OFFSET_MINS * 60000;
+}
+
+function parseWallClock(raw: string, params = ''): WallClockParts | null {
+  const clean = raw.trim();
+  const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
+  if (!m) return null;
+  const isDateOnly = !m[4];
+  return {
+    y: Number(m[1]),
+    m: Number(m[2]),
+    d: Number(m[3]),
+    hr: m[4] ? Number(m[4]) : 0,
+    mn: m[5] ? Number(m[5]) : 0,
+    sc: m[6] ? Number(m[6]) : 0,
+    isUTC: m[7] === 'Z',
+    isDateOnly,
+    tzid: extractTzid(params),
+  };
 }
 
 interface PlannerDateTime {
   dateIso: string; // YYYY-MM-DD in Asia/Qyzylorda (UTC+5)
   mins: number;    // 0..1439 in Asia/Qyzylorda
-  utcMs: number;   // absolute epoch ms
+  utcMs: number;
 }
 
 function fromUtcMsToPlanner(utcMs: number): PlannerDateTime {
@@ -112,36 +168,14 @@ function fromUtcMsToPlanner(utcMs: number): PlannerDateTime {
 }
 
 function parseICSDateTime(raw: string, params = ''): PlannerDateTime | null {
-  const clean = raw.trim();
-  const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2]) - 1;
-  const day = Number(m[3]);
-  const hour = m[4] ? Number(m[4]) : 0;
-  const min = m[5] ? Number(m[5]) : 0;
-  const sec = m[6] ? Number(m[6]) : 0;
-  const isUTC = m[7] === 'Z';
-
-  if (isUTC) {
-    return fromUtcMsToPlanner(Date.UTC(year, month, day, hour, min, sec));
-  }
-
-  const tzid = extractTzid(params);
-  if (tzid) {
-    const naiveUtc = Date.UTC(year, month, day, hour, min, sec);
-    const offset = getTzOffsetMins(tzid, naiveUtc);
-    if (offset !== null) {
-      return fromUtcMsToPlanner(naiveUtc - offset * 60000);
-    }
-  }
-
-  // Floating local time -> interpreted directly in planner timezone (Asia/Qyzylorda, UTC+5)
-  const naiveUtc = Date.UTC(year, month, day, hour, min, sec);
-  return fromUtcMsToPlanner(naiveUtc - PLANNER_TZ_OFFSET_MINS * 60000);
+  const wc = parseWallClock(raw, params);
+  if (!wc) return null;
+  const utcMs = wallClockToUtcMs(wc.y, wc.m, wc.d, wc.hr, wc.mn, wc.sc, wc.isUTC, wc.tzid);
+  return fromUtcMsToPlanner(utcMs);
 }
 
 function minsToHHMM(mins: number): string {
+  if (mins === 1440) return '24:00';
   const clamped = Math.max(0, Math.min(23 * 60 + 59, mins));
   const hh = String(Math.floor(clamped / 60)).padStart(2, '0');
   const mm = String(clamped % 60).padStart(2, '0');
@@ -160,6 +194,67 @@ function parseDateOnlyUtc(iso: string): Date {
   return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
 }
 
+function emitIntervalSegments(
+  results: LessonBlock[],
+  ev: RawVEvent,
+  startUtcMs: number,
+  endUtcMs: number,
+  windowStartIso: string,
+  windowEndIso: string
+): void {
+  const s = fromUtcMsToPlanner(startUtcMs);
+  const e = fromUtcMsToPlanner(endUtcMs);
+  const baseId = `${ev.uid || ev.summary}-${s.dateIso}-${minsToHHMM(s.mins)}`;
+
+  if (e.dateIso === s.dateIso) {
+    if (s.dateIso >= windowStartIso && s.dateIso <= windowEndIso) {
+      results.push({
+        id: baseId,
+        title: ev.summary,
+        location: ev.location,
+        date: s.dateIso,
+        startTime: minsToHHMM(s.mins),
+        endTime: minsToHHMM(e.mins),
+        sourceUid: ev.uid || undefined,
+      });
+    }
+    return;
+  }
+
+  // Overnight / multi-day interval: split across calendar days without losing 1 min at 23:59 (C4)
+  let curDate = s.dateIso;
+  let segIdx = 0;
+  while (curDate <= e.dateIso) {
+    let segStart: string;
+    let segEnd: string;
+    if (curDate === s.dateIso) {
+      segStart = minsToHHMM(s.mins);
+      segEnd = '24:00';
+    } else if (curDate === e.dateIso) {
+      if (e.mins === 0) break; // Ended strictly at 00:00 — no 0-min segment on next day
+      segStart = '00:00';
+      segEnd = minsToHHMM(e.mins);
+    } else {
+      segStart = '00:00';
+      segEnd = '24:00';
+    }
+    if (curDate >= windowStartIso && curDate <= windowEndIso) {
+      results.push({
+        id: segIdx === 0 ? baseId : `${baseId}-cont-${curDate}`,
+        title: ev.summary,
+        location: ev.location,
+        date: curDate,
+        startTime: segStart,
+        endTime: segEnd,
+        sourceUid: ev.uid || undefined,
+        isContinuation: segIdx > 0 ? true : undefined,
+      });
+    }
+    segIdx++;
+    curDate = addDaysISO(curDate, 1);
+  }
+}
+
 /**
  * Parses an iCloud / university .ics feed and expands single and recurring VEVENTs
  * into concrete LessonBlock items between [windowStartIso, windowEndIso] in Asia/Qyzylorda.
@@ -173,7 +268,6 @@ export function parseICSLessons(
 
   const windowEndIso = addDaysISO(windowStartIso, daysAhead);
 
-  // Normalize CRLF / CRR-LF / CR first, then unfold RFC 5545 folded lines
   const normalized = icsText.replace(/\r+\n/g, '\n').replace(/\r/g, '\n');
   const unfolded = normalized.replace(/\n[ \t]/g, '');
   const lines = unfolded.split('\n');
@@ -184,7 +278,7 @@ export function parseICSLessons(
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
     if (line === 'BEGIN:VEVENT') {
-      cur = { uid: '', summary: 'Пара', dtstartRaw: '', dtstartParams: '', exdates: [] };
+      cur = { uid: '', summary: 'Пара', dtstartRaw: '', dtstartParams: '', exdates: [], exdateUtcMs: [] };
       continue;
     }
     if (line === 'END:VEVENT') {
@@ -231,29 +325,39 @@ export function parseICSLessons(
       case 'EXDATE':
         for (const part of val.split(',')) {
           const dt = parseICSDateTime(part, params);
-          if (dt) cur.exdates.push(dt.dateIso);
+          if (dt) {
+            cur.exdates.push(dt.dateIso);
+            cur.exdateUtcMs.push(dt.utcMs);
+          }
         }
         break;
       case 'RECURRENCE-ID': {
         const dt = parseICSDateTime(val, params);
-        if (dt) cur.recurrenceId = dt.dateIso;
+        if (dt) {
+          cur.recurrenceId = dt.dateIso;
+          cur.recurrenceUtcMs = dt.utcMs;
+        }
         break;
       }
     }
   }
 
-  // Track overridden occurrences (UID + original date) — including CANCELLED overrides!
+  // Track overridden occurrences (UID + original date or exact UTC instant) — including CANCELLED overrides!
   const overriddenKeys = new Set<string>();
+  const overriddenUtc = new Set<string>();
   for (const ev of events) {
-    if (ev.recurrenceId && ev.uid) {
+    if (ev.uid && ev.recurrenceId) {
       overriddenKeys.add(`${ev.uid}::${ev.recurrenceId}`);
+    }
+    if (ev.uid && typeof ev.recurrenceUtcMs === 'number') {
+      overriddenUtc.add(`${ev.uid}::${ev.recurrenceUtcMs}`);
     }
   }
 
   const results: LessonBlock[] = [];
-  const winStart = parseDateOnlyUtc(windowStartIso);
-  const maxScan = parseDateOnlyUtc(windowEndIso);
-  // Keep parseLocalISO referenced if needed by callers
+  // Scan 1 day before windowStart for overnight events spilling into windowStart, and 1 day after for TZ shifts
+  const winStartMinus1 = parseDateOnlyUtc(addDaysISO(windowStartIso, -1));
+  const maxScan = parseDateOnlyUtc(addDaysISO(windowEndIso, 1));
   void parseLocalISO;
 
   for (const ev of events) {
@@ -261,29 +365,24 @@ export function parseICSLessons(
     if (ev.uid && /@dayhq\.app$/i.test(ev.uid)) continue;
     if (!ev.dtstartRaw.includes('T')) continue;
 
-    const startDt = parseICSDateTime(ev.dtstartRaw, ev.dtstartParams);
-    if (!startDt) continue;
+    const startWc = parseWallClock(ev.dtstartRaw, ev.dtstartParams);
+    if (!startWc) continue;
+    const startUtcMs = wallClockToUtcMs(
+      startWc.y,
+      startWc.m,
+      startWc.d,
+      startWc.hr,
+      startWc.mn,
+      startWc.sc,
+      startWc.isUTC,
+      startWc.tzid
+    );
     const endDt = ev.dtendRaw ? parseICSDateTime(ev.dtendRaw, ev.dtendParams || '') : null;
-    const durationMins =
-      endDt && endDt.utcMs > startDt.utcMs
-        ? Math.round((endDt.utcMs - startDt.utcMs) / 60000)
-        : 90;
+    const durationMs =
+      endDt && endDt.utcMs > startUtcMs ? endDt.utcMs - startUtcMs : 90 * 60000;
 
-    const startTimeStr = minsToHHMM(startDt.mins);
-    const endTimeStr = minsToHHMM(Math.min(23 * 60 + 59, startDt.mins + durationMins));
-
-    if (!ev.rrule) {
-      const dateIso = startDt.dateIso;
-      if (dateIso >= windowStartIso && dateIso <= windowEndIso) {
-        results.push({
-          id: `${ev.uid || ev.summary}-${dateIso}-${startTimeStr}`,
-          title: ev.summary,
-          location: ev.location,
-          date: dateIso,
-          startTime: startTimeStr,
-          endTime: endTimeStr,
-        });
-      }
+    if (!ev.rrule || ev.recurrenceId) {
+      emitIntervalSegments(results, ev, startUtcMs, startUtcMs + durationMs, windowStartIso, windowEndIso);
       continue;
     }
 
@@ -294,15 +393,25 @@ export function parseICSLessons(
     }
 
     const freq = ruleParts['FREQ'];
-    if (freq !== 'WEEKLY' && freq !== 'DAILY') continue;
+    if (freq !== 'DAILY' && freq !== 'WEEKLY' && freq !== 'MONTHLY' && freq !== 'YEARLY') {
+      continue;
+    }
 
     const interval = Math.max(1, Number(ruleParts['INTERVAL'] || '1'));
-    const untilDt = ruleParts['UNTIL'] ? parseICSDateTime(ruleParts['UNTIL']) : null;
-    const untilIso = untilDt ? untilDt.dateIso : '9999-12-31';
+    let untilUtcMs = Infinity;
+    if (ruleParts['UNTIL']) {
+      const uWc = parseWallClock(ruleParts['UNTIL'], ev.dtstartParams);
+      if (uWc) {
+        untilUtcMs = uWc.isDateOnly
+          ? wallClockToUtcMs(uWc.y, uWc.m, uWc.d, 23, 59, 59, uWc.isUTC, uWc.tzid)
+          : wallClockToUtcMs(uWc.y, uWc.m, uWc.d, uWc.hr, uWc.mn, uWc.sc, uWc.isUTC, uWc.tzid);
+      }
+    }
     const maxCount = ruleParts['COUNT'] ? Number(ruleParts['COUNT']) : Infinity;
 
-    const originDateOnly = parseDateOnlyUtc(startDt.dateIso);
-    const byDays = ruleParts['BYDAY']
+    const originDateOnly = new Date(Date.UTC(startWc.y, startWc.m - 1, startWc.d));
+    const hasByDay = Boolean(ruleParts['BYDAY']);
+    const byDays = hasByDay
       ? ruleParts['BYDAY']
           .split(',')
           .map((d) => BYDAY_MAP[d.slice(-2)])
@@ -314,44 +423,70 @@ export function parseICSLessons(
 
     let count = 0;
     const scanStart =
-      originDateOnly < winStart && maxCount === Infinity ? winStart : originDateOnly;
+      originDateOnly < winStartMinus1 && maxCount === Infinity ? winStartMinus1 : originDateOnly;
     const cursor = new Date(scanStart.getTime());
 
     while (cursor <= maxScan) {
-      const curIso = formatUtcDateISO(cursor);
-      if (curIso > untilIso) break;
       if (cursor >= originDateOnly) {
         let matches = false;
+        const cy = cursor.getUTCFullYear();
+        const cm = cursor.getUTCMonth() + 1;
+        const cd = cursor.getUTCDate();
+        const cdow = cursor.getUTCDay();
+
         if (freq === 'DAILY') {
           const diffDays = Math.round((cursor.getTime() - originDateOnly.getTime()) / 86400000);
-          matches = diffDays >= 0 && diffDays % interval === 0;
+          matches = diffDays >= 0 && diffDays % interval === 0 && (!hasByDay || byDays.includes(cdow));
         } else if (freq === 'WEEKLY') {
-          if (byDays.includes(cursor.getUTCDay())) {
-            const curMondayMs = cursor.getTime() - ((cursor.getUTCDay() + 6) % 7) * 86400000;
+          if (byDays.includes(cdow)) {
+            const curMondayMs = cursor.getTime() - ((cdow + 6) % 7) * 86400000;
             const diffWeeks = Math.round(
               (curMondayMs - originWeekMonday.getTime()) / (7 * 86400000)
             );
             matches = diffWeeks >= 0 && diffWeeks % interval === 0;
           }
+        } else if (freq === 'MONTHLY') {
+          const monthsDiff = (cy - startWc.y) * 12 + (cm - startWc.m);
+          matches = monthsDiff >= 0 && monthsDiff % interval === 0 && cd === startWc.d;
+        } else if (freq === 'YEARLY') {
+          const yearsDiff = cy - startWc.y;
+          matches = yearsDiff >= 0 && yearsDiff % interval === 0 && cm === startWc.m && cd === startWc.d;
         }
 
         if (matches) {
+          // Resolve EACH occurrence in source TZ for exact DST offset (C3)
+          const occStartUtcMs = wallClockToUtcMs(
+            cy,
+            cm,
+            cd,
+            startWc.hr,
+            startWc.mn,
+            startWc.sc,
+            startWc.isUTC,
+            startWc.tzid
+          );
+          if (occStartUtcMs > untilUtcMs) break;
           count++;
           if (count > maxCount) break;
 
+          const occPlanner = fromUtcMsToPlanner(occStartUtcMs);
           const excluded =
-            ev.exdates.includes(curIso) ||
-            (ev.uid ? overriddenKeys.has(`${ev.uid}::${curIso}`) : false);
+            ev.exdateUtcMs.includes(occStartUtcMs) ||
+            ev.exdates.includes(occPlanner.dateIso) ||
+            (ev.uid
+              ? overriddenUtc.has(`${ev.uid}::${occStartUtcMs}`) ||
+                overriddenKeys.has(`${ev.uid}::${occPlanner.dateIso}`)
+              : false);
 
-          if (!excluded && curIso >= windowStartIso && curIso <= windowEndIso) {
-            results.push({
-              id: `${ev.uid || ev.summary}-${curIso}-${startTimeStr}`,
-              title: ev.summary,
-              location: ev.location,
-              date: curIso,
-              startTime: startTimeStr,
-              endTime: endTimeStr,
-            });
+          if (!excluded) {
+            emitIntervalSegments(
+              results,
+              ev,
+              occStartUtcMs,
+              occStartUtcMs + durationMs,
+              windowStartIso,
+              windowEndIso
+            );
           }
         }
       }

@@ -110,16 +110,33 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     },
     Utilities: {
       base64Encode: (s: string) => Buffer.from(String(s)).toString('base64'),
-      formatDate: (d: Date, _tz: string, fmt: string) => {
-        const dt = new Date(d.getTime() + 5 * 3600 * 1000);
-        const pad = (n: number) => String(n).padStart(2, '0');
+      formatDate: (d: Date, tz: string, fmt: string) => {
+        const timeZone = tz || 'Asia/Qyzylorda';
+        const parts = Object.fromEntries(
+          new Intl.DateTimeFormat('en-US', {
+            timeZone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          })
+            .formatToParts(d)
+            .map((p) => [p.type, p.value])
+        );
+        const hr = parts.hour === '24' ? '00' : parts.hour;
         if (fmt === 'yyyy-MM-dd') {
-          return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+          return `${parts.year}-${parts.month}-${parts.day}`;
         }
         if (fmt === 'HH:mm') {
-          return `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+          return `${hr}:${parts.minute}`;
         }
-        return dt.toISOString();
+        if (fmt === 'yyyy-MM-dd-HH-mm-ss') {
+          return `${parts.year}-${parts.month}-${parts.day}-${hr}-${parts.minute}-${parts.second}`;
+        }
+        return `${parts.year}-${parts.month}-${parts.day}T${hr}:${parts.minute}:${parts.second}`;
       },
       getUuid: () => 'uuid-' + Math.random().toString(36).slice(2, 10),
     },
