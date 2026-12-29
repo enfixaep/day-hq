@@ -41,8 +41,13 @@ import { applyPendingOpsToSnapshot } from '../core/merge';
 import {
   buildDiagnosticEvent,
   createBackupBeforeSwitch,
+  JOURNAL_KEY_V2,
+  LEGACY_STATE_KEY,
+  mergeLocalRecords,
+  META_KEY_V2,
   migrateLegacyLocalStorageSync,
   persistLocalTransaction,
+  readLatestLocalRecordSync,
   readRecordFromIDB,
   saveRestoredIdsSync,
 } from '../core/localRepo';
@@ -198,25 +203,43 @@ export function useHQStore() {
   const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
 
   useEffect(() => {
+    const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
     void Promise.all([readRecordFromIDB(), recoverFromIndexedDB()]).then(
       ([idbV2, { state: idbState, settings: idbSettings }]) => {
         if (idbSettings && !settingsRef.current.secretKey && idbSettings.secretKey) {
           setSettings(idbSettings);
           saveCloudSettings(idbSettings);
         }
-        if (idbV2 && idbV2.pendingOps.length > pendingOpsRef.current.length) {
-          const mergedOps = [...pendingOpsRef.current];
-          const seen = new Set(mergedOps.map((o) => o.opId));
-          for (const op of idbV2.pendingOps) {
-            if (!seen.has(op.opId)) mergedOps.push(op);
+        if (idbV2 && idbV2.connectionId === activeConnId) {
+          const curOpIds = new Set(pendingOpsRef.current.map((o) => o.opId));
+          const hasExtraOps = idbV2.pendingOps.some((o) => !curOpIds.has(o.opId));
+          if (idbV2.localSeq > localSeqRef.current || hasExtraOps) {
+            const currentRec: LocalDatabaseRecord = {
+              schemaVersion: STATE_SCHEMA_VERSION,
+              connectionId: activeConnId,
+              isDemo: isDemoRef.current,
+              serverRevision: serverRevisionRef.current,
+              localSeq: localSeqRef.current,
+              state: stateRef.current,
+              pendingOps: pendingOpsRef.current,
+              conflicts: conflictsRef.current,
+              restoredIds: restoredIdsRef.current,
+              lastSyncedAt: lastSyncedAtRef.current,
+            };
+            const merged = mergeLocalRecords(currentRec, idbV2);
+            localSeqRef.current = merged.localSeq;
+            serverRevisionRef.current = merged.serverRevision;
+            stateRef.current = merged.state;
+            pendingOpsRef.current = merged.pendingOps;
+            restoredIdsRef.current = merged.restoredIds;
+            conflictsRef.current = merged.conflicts;
+            setState(merged.state);
+            setPendingOps(merged.pendingOps);
+            setConflicts(merged.conflicts);
+            saveRestoredIdsSync(merged.restoredIds);
+            void persistLocalTransaction(merged);
+            return;
           }
-          pendingOpsRef.current = mergedOps;
-          setPendingOps(mergedOps);
-        }
-        if (idbV2 && idbV2.restoredIds.length > 0) {
-          const mergedRestored = Array.from(new Set([...restoredIdsRef.current, ...idbV2.restoredIds]));
-          restoredIdsRef.current = mergedRestored;
-          saveRestoredIdsSync(mergedRestored);
         }
         const hasLocalOps = pendingOpsRef.current.length > 0 || isLocalDirty();
         if (!hasLocalOps && idbState && idbState.revision > stateRef.current.revision) {
@@ -227,6 +250,75 @@ export function useHQStore() {
         }
       }
     );
+  }, []);
+
+  useEffect(() => {
+    const syncFromSiblingTab = () => {
+      const live = readLatestLocalRecordSync(settingsRef.current);
+      const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+      if (!live || live.connectionId !== activeConnId) return;
+      if (
+        live.localSeq <= localSeqRef.current &&
+        live.pendingOps.length === pendingOpsRef.current.length &&
+        live.state.updatedAt === stateRef.current.updatedAt
+      ) {
+        return;
+      }
+      const currentRec: LocalDatabaseRecord = {
+        schemaVersion: STATE_SCHEMA_VERSION,
+        connectionId: activeConnId,
+        isDemo: isDemoRef.current,
+        serverRevision: serverRevisionRef.current,
+        localSeq: localSeqRef.current,
+        state: stateRef.current,
+        pendingOps: pendingOpsRef.current,
+        conflicts: conflictsRef.current,
+        restoredIds: restoredIdsRef.current,
+        lastSyncedAt: lastSyncedAtRef.current,
+      };
+      const merged = mergeLocalRecords(currentRec, live);
+      localSeqRef.current = merged.localSeq;
+      serverRevisionRef.current = merged.serverRevision;
+      isDemoRef.current = merged.isDemo;
+      stateRef.current = merged.state;
+      pendingOpsRef.current = merged.pendingOps;
+      restoredIdsRef.current = merged.restoredIds;
+      conflictsRef.current = merged.conflicts;
+      setState(merged.state);
+      setPendingOps(merged.pendingOps);
+      setConflicts(merged.conflicts);
+    };
+
+    const onStorage = (ev: StorageEvent) => {
+      if (
+        !ev.key ||
+        ev.key === LEGACY_STATE_KEY ||
+        ev.key === JOURNAL_KEY_V2 ||
+        ev.key === META_KEY_V2
+      ) {
+        syncFromSiblingTab();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('day_hq_tabs_v2');
+        bc.onmessage = () => syncFromSiblingTab();
+      }
+    } catch {
+      bc = null;
+    }
+
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      try {
+        bc?.close();
+      } catch {
+        // ignore
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -398,21 +490,59 @@ export function useHQStore() {
   schedulePushRef.current = schedulePush;
 
   // StrictMode-safe mutate: zero IO inside React state updater!
+  // Rebase synchronously against live localStorage so concurrent offline tabs never overwrite each other (A1).
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
       mutationSeqRef.current += 1;
-      const prev = stateRef.current;
-      const updated = updater(prev);
+      const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+      const live = readLatestLocalRecordSync(settingsRef.current);
+
+      let baseState = stateRef.current;
+      let baseOps = pendingOpsRef.current;
+      let baseRestored = restoredIdsRef.current;
+      let baseConflicts = conflictsRef.current;
+      let baseLocalSeq = localSeqRef.current;
+
+      if (live && live.connectionId === activeConnId) {
+        const curOpIds = new Set(baseOps.map((o) => o.opId));
+        const hasNewLiveOps = live.pendingOps.some((o) => !curOpIds.has(o.opId));
+        if (
+          live.localSeq > baseLocalSeq ||
+          hasNewLiveOps ||
+          live.state.updatedAt !== baseState.updatedAt
+        ) {
+          const currentRec: LocalDatabaseRecord = {
+            schemaVersion: STATE_SCHEMA_VERSION,
+            connectionId: activeConnId,
+            isDemo: isDemoRef.current,
+            serverRevision: serverRevisionRef.current,
+            localSeq: baseLocalSeq,
+            state: baseState,
+            pendingOps: baseOps,
+            conflicts: baseConflicts,
+            restoredIds: baseRestored,
+            lastSyncedAt: lastSyncedAtRef.current,
+          };
+          const merged = mergeLocalRecords(currentRec, live);
+          baseState = merged.state;
+          baseOps = merged.pendingOps;
+          baseRestored = merged.restoredIds;
+          baseConflicts = merged.conflicts;
+          baseLocalSeq = merged.localSeq;
+          serverRevisionRef.current = merged.serverRevision;
+        }
+      }
+
+      const updated = updater(baseState);
       const nowIso = new Date().toISOString();
       const next: HQState = {
         ...updated,
         isDemo: false,
-        revision: prev.revision + 1,
+        revision: baseState.revision + 1,
         updatedAt: nowIso,
       };
       isDemoRef.current = false;
-      localSeqRef.current += 1;
-      const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+      localSeqRef.current = baseLocalSeq + 1;
       const newOp: OpEntry = {
         opId: generateOpId('op'),
         seq: localSeqRef.current,
@@ -422,18 +552,30 @@ export function useHQStore() {
         entityId: 'local-mutation',
         action: 'state_snapshot',
         fields: { snapshot: next },
-        restoredIds: restoredIdsRef.current.length > 0 ? restoredIdsRef.current.slice() : undefined,
+        restoredIds: baseRestored.length > 0 ? baseRestored.slice() : undefined,
         createdAt: nowIso,
       };
-      const otherOps = pendingOpsRef.current.filter(
+      const otherOps = baseOps.filter(
         (op) => !(op.connectionId === activeConnId && op.action === 'state_snapshot')
       );
       const nextOps = [...otherOps, newOp];
       stateRef.current = next;
       pendingOpsRef.current = nextOps;
+      restoredIdsRef.current = baseRestored;
+      conflictsRef.current = baseConflicts;
       setState(next);
       setPendingOps(nextOps);
-      void persistCurrent(next, nextOps, restoredIdsRef.current, conflictsRef.current, lastSyncedAtRef.current, activeConnId);
+      setConflicts(baseConflicts);
+      void persistCurrent(next, nextOps, baseRestored, baseConflicts, lastSyncedAtRef.current, activeConnId);
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const bc = new BroadcastChannel('day_hq_tabs_v2');
+          bc.postMessage({ type: 'hq_tab_sync', connectionId: activeConnId, localSeq: localSeqRef.current });
+          bc.close();
+        }
+      } catch {
+        // ignore BroadcastChannel errors in restricted contexts
+      }
       schedulePush(next);
     },
     [persistCurrent, schedulePush]

@@ -3,6 +3,7 @@ import { CloudSettings, HQState } from '../types';
 import {
   computeConnectionId,
   DiagnosticEvent,
+  EntityCollectionName,
   generateOpId,
   IDB_SCHEMA_VERSION,
   LocalDatabaseRecord,
@@ -11,7 +12,7 @@ import {
   STATE_SCHEMA_VERSION,
   SyncConflict,
 } from './contracts';
-import { normalizeStatePure } from './merge';
+import { mergeEntityFieldLevel, normalizeStatePure } from './merge';
 
 export const LEGACY_STATE_KEY = 'day_hq_state_v1';
 export const LEGACY_SETTINGS_KEY = 'day_hq_settings_v1';
@@ -83,14 +84,167 @@ function openIDB(): Promise<IDBDatabase | null> {
   });
 }
 
+export function mergeLocalStates(a: HQState, b: HQState, restoredIds: string[] = []): HQState {
+  const restoredSet = new Set(restoredIds);
+  const deletedSet = new Set<string>([
+    ...(a.deletedIds || []),
+    ...(b.deletedIds || []),
+  ]);
+  for (const id of restoredSet) deletedSet.delete(id);
+
+  const aTs = Date.parse(a.updatedAt || '') || 0;
+  const bTs = Date.parse(b.updatedAt || '') || 0;
+  const primary = bTs >= aTs ? b : a;
+  const secondary = bTs >= aTs ? a : b;
+  const merged: Record<string, unknown> = {
+    ...secondary,
+    ...primary,
+    revision: Math.max(a.revision || 1, b.revision || 1),
+    updatedAt: new Date(Math.max(aTs, bTs) || Date.now()).toISOString(),
+    deletedIds: Array.from(deletedSet).slice(-300),
+  };
+
+  const collections: EntityCollectionName[] = [
+    'tasks',
+    'customEvents',
+    'deadlines',
+    'inbox',
+    'habits',
+    'routines',
+    'memory',
+  ];
+  for (const col of collections) {
+    const listA = ((a[col] as unknown[]) || []) as Array<Record<string, unknown>>;
+    const listB = ((b[col] as unknown[]) || []) as Array<Record<string, unknown>>;
+    const map = new Map<string, Record<string, unknown>>();
+    for (const item of listA) {
+      const id = String(item?.id || '');
+      if (id && !deletedSet.has(id)) map.set(id, item);
+    }
+    for (const item of listB) {
+      const id = String(item?.id || '');
+      if (!id || deletedSet.has(id)) continue;
+      const existing = map.get(id);
+      if (!existing) {
+        map.set(id, item);
+      } else {
+        map.set(id, mergeEntityFieldLevel(col, existing, item).merged);
+      }
+    }
+    merged[col] = Array.from(map.values());
+  }
+
+  // Merge habitLogs per date using habitLogsUpdatedAt
+  const mergedLogs: Record<string, string[]> = { ...(a.habitLogs || {}) };
+  const mergedLogsTs: Record<string, string> = { ...(a.habitLogsUpdatedAt || {}) };
+  const allDates = new Set<string>([
+    ...Object.keys(a.habitLogs || {}),
+    ...Object.keys(b.habitLogs || {}),
+  ]);
+  for (const d of allDates) {
+    const tsA = Date.parse((a.habitLogsUpdatedAt || {})[d] || '') || aTs;
+    const tsB = Date.parse((b.habitLogsUpdatedAt || {})[d] || '') || bTs;
+    if (tsB >= tsA && b.habitLogs && d in b.habitLogs) {
+      mergedLogs[d] = b.habitLogs[d];
+      if (b.habitLogsUpdatedAt && b.habitLogsUpdatedAt[d]) {
+        mergedLogsTs[d] = b.habitLogsUpdatedAt[d];
+      }
+    }
+  }
+  merged.habitLogs = mergedLogs;
+  merged.habitLogsUpdatedAt = mergedLogsTs;
+
+  return normalizeStatePure(merged as Partial<HQState> & Record<string, unknown>);
+}
+
+export function mergeLocalRecords(
+  tabRec: LocalDatabaseRecord,
+  liveRec: LocalDatabaseRecord
+): LocalDatabaseRecord {
+  const opMap = new Map<string, OpEntry>();
+  for (const op of liveRec.pendingOps) opMap.set(op.opId, op);
+  for (const op of tabRec.pendingOps) opMap.set(op.opId, op);
+  const mergedOps = Array.from(opMap.values()).sort((x, y) => {
+    if (x.seq !== y.seq) return x.seq - y.seq;
+    return (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0);
+  });
+
+  const mergedRestored = Array.from(new Set([...liveRec.restoredIds, ...tabRec.restoredIds]));
+  const confMap = new Map<string, SyncConflict>();
+  for (const c of liveRec.conflicts) confMap.set(c.id, c);
+  for (const c of tabRec.conflicts) confMap.set(c.id, c);
+
+  const mergedState = mergeLocalStates(liveRec.state, tabRec.state, mergedRestored);
+  return {
+    schemaVersion: Math.max(tabRec.schemaVersion, liveRec.schemaVersion),
+    connectionId: tabRec.connectionId,
+    isDemo: tabRec.isDemo && liveRec.isDemo,
+    serverRevision: Math.max(tabRec.serverRevision, liveRec.serverRevision),
+    localSeq: Math.max(tabRec.localSeq, liveRec.localSeq),
+    state: mergedState,
+    pendingOps: mergedOps,
+    conflicts: Array.from(confMap.values()),
+    restoredIds: mergedRestored,
+    lastSyncedAt:
+      (Date.parse(tabRec.lastSyncedAt || '') || 0) >= (Date.parse(liveRec.lastSyncedAt || '') || 0)
+        ? tabRec.lastSyncedAt
+        : liveRec.lastSyncedAt,
+    migration: tabRec.migration || liveRec.migration,
+  };
+}
+
+export function readLatestLocalRecordSync(settings: CloudSettings): LocalDatabaseRecord | null {
+  const rawState = safeLocalGet(LEGACY_STATE_KEY);
+  if (!rawState) return null;
+  try {
+    const parsed = JSON.parse(rawState) as Partial<HQState>;
+    const connectionId = computeConnectionId(settings.endpointUrl);
+    const meta = loadMetaSync(connectionId);
+    const state = normalizeStatePure(parsed as Partial<HQState> & Record<string, unknown>);
+    return {
+      schemaVersion: meta.schemaVersion || STATE_SCHEMA_VERSION,
+      connectionId: meta.connectionId || connectionId,
+      isDemo: Boolean(meta.isDemo) && Boolean(parsed.isDemo),
+      serverRevision: meta.serverRevision || state.revision || 1,
+      localSeq: meta.localSeq || 0,
+      state,
+      pendingOps: loadPendingOpsSync(),
+      conflicts: loadConflictsSync(),
+      restoredIds: loadRestoredIdsSync(),
+      lastSyncedAt: meta.lastSyncedAt,
+      migration: meta.migration,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function commitRecordToIDB(record: LocalDatabaseRecord): Promise<AtomicCommitResult> {
   const db = await openIDB();
   if (!db) return { ok: true };
   return new Promise((resolve) => {
     try {
       const tx = db.transaction([IDB_V2_STORE, IDB_LEGACY_STORE], 'readwrite');
-      tx.objectStore(IDB_V2_STORE).put(record, 'active');
-      tx.objectStore(IDB_LEGACY_STORE).put(record.state, LEGACY_STATE_KEY);
+      const v2Store = tx.objectStore(IDB_V2_STORE);
+      const legacyStore = tx.objectStore(IDB_LEGACY_STORE);
+      const getReq = v2Store.get('active');
+      getReq.onsuccess = () => {
+        const existing = getReq.result as LocalDatabaseRecord | undefined;
+        let toWrite = record;
+        if (existing && existing.connectionId === record.connectionId) {
+          const recOpIds = new Set(record.pendingOps.map((o) => o.opId));
+          const hasExtraIdbOps = existing.pendingOps.some((o) => !recOpIds.has(o.opId));
+          if (existing.localSeq > record.localSeq || hasExtraIdbOps) {
+            toWrite = mergeLocalRecords(record, existing);
+          }
+        }
+        v2Store.put(toWrite, 'active');
+        legacyStore.put(toWrite.state, LEGACY_STATE_KEY);
+      };
+      getReq.onerror = () => {
+        v2Store.put(record, 'active');
+        legacyStore.put(record.state, LEGACY_STATE_KEY);
+      };
       tx.oncomplete = () => resolve({ ok: true });
       tx.onerror = () =>
         resolve({ ok: false, error: tx.error?.message || 'IndexedDB transaction failed' });
