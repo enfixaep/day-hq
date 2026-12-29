@@ -210,6 +210,8 @@ function doGet(e) {
         serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
         timezone: TIMEZONE,
         revision: state.revision || 1,
+        pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
+        deadLetterIcloudCount: Array.isArray(state.icloudDeadLetter) ? state.icloudDeadLetter.length : 0,
         triggers: triggers,
         counts: {
           customEvents: (state.customEvents || []).length,
@@ -299,6 +301,8 @@ function doPost(e) {
       serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
       timezone: TIMEZONE,
       revision: state.revision || 1,
+      pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
+      deadLetterIcloudCount: Array.isArray(state.icloudDeadLetter) ? state.icloudDeadLetter.length : 0,
       triggers: triggers,
       counts: {
         tasks: (state.tasks || []).length,
@@ -381,51 +385,135 @@ function doPost(e) {
 
     if (body.action === 'icloud.retryFailed') {
       const dl = Array.isArray(current.icloudDeadLetter) ? current.icloudDeadLetter : [];
-      const filterUids = Array.isArray(body.uids) ? body.uids.map(String) : null;
+      const curPending = Array.isArray(current.icloudPending) ? current.icloudPending : [];
+      let scoped = false;
+      let filterSet = null;
+      if (body.uids !== undefined && body.uids !== null) {
+        if (!Array.isArray(body.uids)) {
+          return jsonResponse({
+            ok: false,
+            error: 'Некорректный фильтр uids',
+            retried: 0,
+            retriedCount: 0,
+            pendingCount: curPending.length,
+            deadLetterCount: dl.length,
+          });
+        }
+        if (body.uids.length === 0) {
+          return jsonResponse({
+            ok: true,
+            retried: 0,
+            retriedCount: 0,
+            pendingCount: curPending.length,
+            deadLetterCount: dl.length,
+          });
+        }
+        filterSet = {};
+        for (let fi = 0; fi < body.uids.length; fi++) {
+          const rawUid = body.uids[fi];
+          if (typeof rawUid !== 'string' || !rawUid.trim()) {
+            return jsonResponse({
+              ok: false,
+              error: 'Некорректный фильтр uids',
+              retried: 0,
+              retriedCount: 0,
+              pendingCount: curPending.length,
+              deadLetterCount: dl.length,
+            });
+          }
+          filterSet[rawUid.trim()] = true;
+        }
+        scoped = true;
+      }
+
+      const currentDeletedMap = {};
+      (current.deletedIds || []).forEach(function (did) {
+        if (did) currentDeletedMap[String(did)] = true;
+      });
+      const activePendingByUid = {};
+      curPending.forEach(function (item) {
+        if (item && item.uid) activePendingByUid[item.uid] = item;
+      });
+
       const toRetry = [];
       const remainingDl = [];
+      const retriedUidSet = {};
+      let stateChanged = false;
+
       dl.forEach(function (item) {
         if (!item || !item.uid) return;
-        if (!filterUids || filterUids.indexOf(item.uid) !== -1) {
-          toRetry.push(
-            Object.assign({}, item, {
-              opId: uid('calop-retry'),
-              attempts: 0,
-              nextRetryAt: 0,
-              failedPermanently: false,
-              needsIntervention: false,
-              lastError: '',
-            })
-          );
-        } else {
+        if (scoped && !filterSet[item.uid]) {
           remainingDl.push(item);
+          return;
         }
-      });
-      let pendingReset = 0;
-      (current.icloudPending || []).forEach(function (item) {
-        if (item && (item.failedPermanently || Number(item.nextRetryAt || 0) > Date.now())) {
-          item.failedPermanently = false;
-          item.attempts = 0;
-          item.nextRetryAt = 0;
-          pendingReset++;
+        // Newer pending op (e.g. DELETE) supersedes stale dead-letter entry
+        if (activePendingByUid[item.uid]) {
+          stateChanged = true;
+          return;
         }
+        // Stale dead-letter PUT must never cancel a newer DELETE
+        if (item.op === 'put' && currentDeletedMap[item.uid]) {
+          stateChanged = true;
+          return;
+        }
+        toRetry.push(
+          Object.assign({}, item, {
+            opId: uid('calop-retry'),
+            attempts: 0,
+            nextRetryAt: 0,
+            failedPermanently: false,
+            needsIntervention: false,
+            lastError: '',
+          })
+        );
+        retriedUidSet[item.uid] = true;
+        stateChanged = true;
       });
-      if (toRetry.length > 0 || pendingReset > 0) {
-        current.icloudPending = mergeIcloudPending(current.icloudPending || [], toRetry);
+
+      const nextPending = [];
+      curPending.forEach(function (item) {
+        if (!item || !item.uid) return;
+        if (scoped && !filterSet[item.uid]) {
+          // Leave out-of-scope UIDs completely untouched (backoff, attempts, opId)
+          nextPending.push(item);
+          return;
+        }
+        if (item.op === 'put' && currentDeletedMap[item.uid]) {
+          stateChanged = true;
+          return;
+        }
+        nextPending.push(
+          Object.assign({}, item, {
+            failedPermanently: false,
+            attempts: 0,
+            nextRetryAt: 0,
+          })
+        );
+        retriedUidSet[item.uid] = true;
+        stateChanged = true;
+      });
+
+      if (stateChanged) {
+        current.icloudPending = mergeIcloudPending(nextPending, toRetry);
         current.icloudDeadLetter = remainingDl;
         current.updatedAt = new Date().toISOString();
         writeDriveState(current);
       }
       lock.releaseLock();
       locked = false;
-      if (toRetry.length > 0 || pendingReset > 0) {
-        drainIcloudPendingWithLease(cfg, { respectBackoff: false });
+
+      const retriedUids = Object.keys(retriedUidSet);
+      if (retriedUids.length > 0) {
+        drainIcloudPendingWithLease(cfg, {
+          respectBackoff: false,
+          uidFilter: scoped ? filterSet : null,
+        });
       }
       const after = readDriveState();
       return jsonResponse({
         ok: true,
-        retried: toRetry.length + pendingReset,
-        retriedCount: toRetry.length + pendingReset,
+        retried: retriedUids.length,
+        retriedCount: retriedUids.length,
         pendingCount: (after.icloudPending || []).length,
         deadLetterCount: (after.icloudDeadLetter || []).length,
       });
@@ -571,48 +659,6 @@ function doPost(e) {
     if (body.action === 'icloud.deleteEvent' && body.icloudUid) {
       const delRes = icloudDeleteEvent(cfg, body.icloudUid);
       return jsonResponse(delRes);
-    }
-
-    if (body.action === 'icloud.retryFailed') {
-      const dl = Array.isArray(current.icloudDeadLetter) ? current.icloudDeadLetter : [];
-      const filterUids = Array.isArray(body.uids) ? body.uids.map(String) : null;
-      const toRetry = [];
-      const remainingDl = [];
-      dl.forEach(function (item) {
-        if (!item || !item.uid) return;
-        if (!filterUids || filterUids.indexOf(item.uid) !== -1) {
-          toRetry.push(
-            Object.assign({}, item, {
-              opId: uid('calop-retry'),
-              attempts: 0,
-              nextRetryAt: 0,
-              failedPermanently: false,
-              needsIntervention: false,
-              lastError: '',
-            })
-          );
-        } else {
-          remainingDl.push(item);
-        }
-      });
-      if (toRetry.length > 0) {
-        current.icloudPending = mergeIcloudPending(current.icloudPending || [], toRetry);
-        current.icloudDeadLetter = remainingDl;
-        current.updatedAt = new Date().toISOString();
-        writeDriveState(current);
-      }
-      lock.releaseLock();
-      locked = false;
-      if (toRetry.length > 0) {
-        drainIcloudPendingWithLease(cfg, { respectBackoff: false });
-      }
-      const after = readDriveState();
-      return jsonResponse({
-        ok: true,
-        retriedCount: toRetry.length,
-        pendingCount: (after.icloudPending || []).length,
-        deadLetterCount: (after.icloudDeadLetter || []).length,
-      });
     }
 
     if (body.action === 'gcal.sync') {
@@ -1334,6 +1380,7 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
   const batchLimit = (opts && opts.batchLimit) || MAX_CALDAV_BATCH;
   const respectBackoff = Boolean(opts && opts.respectBackoff);
   const deferBackoffOnFirstFailure = Boolean(opts && opts.deferBackoffOnFirstFailure);
+  const uidFilter = opts && opts.uidFilter && typeof opts.uidFilter === 'object' ? opts.uidFilter : null;
   const failedByUid = {};
   const doneUids = {};
   const deadLetterByUid = {};
@@ -1344,6 +1391,7 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
 
   (queue || []).forEach(function (item) {
     if (!item || !item.uid) return;
+    if (uidFilter && !uidFilter[item.uid]) return;
     if (processed >= batchLimit) return;
     if (item.failedPermanently) return;
     if (respectBackoff && item.nextRetryAt && Number(item.nextRetryAt) > nowMs) return;
@@ -1515,6 +1563,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
   const respectBackoff = !(opts && opts.respectBackoff === false);
   const leaseTtlMs = (opts && opts.leaseTtlMs) || ICLOUD_LEASE_TTL_MS;
   const maxPasses = (opts && opts.maxPasses) || 3;
+  const uidFilter = opts && opts.uidFilter && typeof opts.uidFilter === 'object' ? opts.uidFilter : null;
   let totalDone = 0;
   let anyChanged = false;
 
@@ -1550,6 +1599,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
       for (let i = 0; i < pending.length && claimed.length < MAX_CALDAV_BATCH; i++) {
         const item = pending[i];
         if (!item || !item.uid || item.failedPermanently) continue;
+        if (uidFilter && !uidFilter[item.uid]) continue;
         if (respectBackoff && item.nextRetryAt && Number(item.nextRetryAt) > nowMs) continue;
         if (inFlight[item.uid] && Number(inFlight[item.uid].leaseUntilMs || 0) > nowMs) {
           // Another active sender owns this UID right now — do not overlap!
@@ -1584,6 +1634,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
       nowMs: nowMs,
       batchLimit: claimed.length,
       deferBackoffOnFirstFailure: Boolean(opts && opts.deferBackoffOnFirstFailure),
+      uidFilter: uidFilter,
     });
 
     // Phase C: Commit results, release leases & reconcile expired-lease races under LockService
@@ -1646,6 +1697,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
           if (
             p &&
             p.uid &&
+            (!uidFilter || uidFilter[p.uid]) &&
             claimedLeases[p.uid] &&
             !p.failedPermanently &&
             (!respectBackoff || !p.nextRetryAt || Number(p.nextRetryAt) <= nowCheck) &&

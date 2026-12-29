@@ -690,6 +690,7 @@ export const App: React.FC = () => {
         onUpdateCloudSettings={store.updateCloudSettings}
         onSetTheme={store.setTheme}
         onTestReminder={store.triggerTestReminder}
+        onRetryIcloudFailed={store.retryIcloudFailed}
       />
     </div>
   );

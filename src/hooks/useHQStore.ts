@@ -62,6 +62,7 @@ import {
   pullCloudState,
   pushCloudState,
   recoverFromIndexedDB,
+  retryCloudIcloudFailed,
   saveCloudSettings,
   saveLocalState,
   sendTestTelegramReminder,
@@ -2240,6 +2241,33 @@ export function useHQStore() {
     return false;
   }, [showToast]);
 
+  const retryIcloudFailed = useCallback(
+    async (uids?: string[]) => {
+      const cfg = settingsRef.current;
+      if (!cfg.endpointUrl || !cfg.secretKey) {
+        showToast('Сначала укажите ключ синхронизации');
+        return { ok: false, retriedCount: 0, error: 'Не настроено облако' };
+      }
+      try {
+        const res = await retryCloudIcloudFailed(cfg, uids);
+        if (res.ok) {
+          const n = res.retriedCount ?? 0;
+          showToast(
+            n > 0 ? `Повторено операций iCloud: ${n}` : 'Нет отложенных операций iCloud'
+          );
+          return res;
+        }
+        showToast(res.error || 'Не удалось повторить отправку в iCloud');
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Сбой сети';
+        showToast(msg);
+        return { ok: false, retriedCount: 0, error: msg };
+      }
+    },
+    [showToast]
+  );
+
   const activeConnectionId = computeConnectionId(settings.endpointUrl);
   const pendingOpsCount = pendingOps.filter((op) => op.connectionId === activeConnectionId).length;
 
@@ -2297,6 +2325,7 @@ export function useHQStore() {
     updateCloudSettings,
     setTheme,
     triggerTestReminder,
+    retryIcloudFailed,
   };
 }
 

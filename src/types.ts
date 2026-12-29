@@ -197,6 +197,8 @@ export interface CloudHealthReport {
   serverTime?: string;
   timezone?: string;
   revision?: number;
+  pendingIcloudCount?: number;
+  deadLetterIcloudCount?: number;
   triggers?: Array<{ handler: string; source: string; eventType: string }>;
   integrations?: { telegram: boolean; icloud: boolean; gemini: boolean };
   error?: string;

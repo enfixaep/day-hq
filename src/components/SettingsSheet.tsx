@@ -9,6 +9,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ interface SettingsSheetProps {
   onUpdateCloudSettings: (patch: Partial<CloudSettings>) => void;
   onSetTheme: (theme: ThemeMode) => void;
   onTestReminder: () => Promise<boolean>;
+  onRetryIcloudFailed?: (uids?: string[]) => Promise<{ ok: boolean; retriedCount?: number; pendingCount?: number; deadLetterCount?: number; error?: string }>;
 }
 
 const ROUTINE_TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
@@ -77,6 +79,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onUpdateCloudSettings,
   onSetTheme,
   onTestReminder,
+  onRetryIcloudFailed,
 }) => {
   const [tab, setTab] = useState<'habits' | 'routines' | 'cloud'>(() =>
     initialTab ?? (settings.secretKey ? 'habits' : 'cloud')
@@ -116,6 +119,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [healthStatus, setHealthStatus] = useState<'idle' | 'checking' | 'ok' | 'warning'>('idle');
   const [healthError, setHealthError] = useState<string | null>(null);
   const [testingPush, setTestingPush] = useState(false);
+  const [retryingIcloud, setRetryingIcloud] = useState(false);
 
   useEffect(() => {
     if (!open || tab !== 'cloud' || !settings.endpointUrl || !settings.secretKey) return;
@@ -824,6 +828,38 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       : 'Прислать тестовое уведомление в Telegram'}
                   </span>
                 </button>
+                {onRetryIcloudFailed && (
+                  <button
+                    type="button"
+                    disabled={retryingIcloud}
+                    onClick={() => {
+                      setRetryingIcloud(true);
+                      void onRetryIcloudFailed()
+                        .then((res) => {
+                          if (res.ok && health) {
+                            setHealth({
+                              ...health,
+                              pendingIcloudCount: res.pendingCount ?? health.pendingIcloudCount,
+                              deadLetterIcloudCount: res.deadLetterCount ?? health.deadLetterIcloudCount,
+                            });
+                          }
+                        })
+                        .finally(() => setRetryingIcloud(false));
+                    }}
+                    className="w-full h-9 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-98 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent)] ${retryingIcloud ? 'animate-spin' : ''}`} />
+                    <span>
+                      {retryingIcloud
+                        ? 'Повторяю отправку в iCloud...'
+                        : `Повторить отправку в iCloud${
+                            (health?.pendingIcloudCount || 0) + (health?.deadLetterIcloudCount || 0) > 0
+                              ? ` (${(health?.pendingIcloudCount || 0) + (health?.deadLetterIcloudCount || 0)})`
+                              : ''
+                          }`}
+                    </span>
+                  </button>
+                )}
               </div>
             )}
 
