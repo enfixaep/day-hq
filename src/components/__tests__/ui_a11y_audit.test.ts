@@ -5,6 +5,7 @@ import { BottomSheet } from '../BottomSheet';
 import { ScheduleView } from '../ScheduleView';
 import { DeadlinesView } from '../DeadlinesView';
 import { SwipeableTaskRow } from '../SwipeableTaskRow';
+import { todayISO } from '../../lib/dates';
 import type { DeadlineItem, ScheduledTask } from '../../types';
 
 describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
@@ -29,7 +30,7 @@ describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
       id: 'tsk-sched-1',
       title: 'Сдать лабораторную №4',
       tag: 'Учёба',
-      date: '2026-12-28',
+      date: todayISO(),
       startTime: '14:00',
       endTime: '15:00',
       done: false,
