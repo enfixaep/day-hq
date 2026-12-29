@@ -312,6 +312,7 @@ function doPost(e) {
       minSupportedRevision: state.minSupportedRevision || 1,
       updatedAt: state.updatedAt || null,
       pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
+      deadLetterIcloudCount: Array.isArray(state.icloudDeadLetter) ? state.icloudDeadLetter.length : 0,
     });
   }
 
@@ -528,6 +529,48 @@ function doPost(e) {
       return jsonResponse(delRes);
     }
 
+    if (body.action === 'icloud.retryFailed') {
+      const dl = Array.isArray(current.icloudDeadLetter) ? current.icloudDeadLetter : [];
+      const filterUids = Array.isArray(body.uids) ? body.uids.map(String) : null;
+      const toRetry = [];
+      const remainingDl = [];
+      dl.forEach(function (item) {
+        if (!item || !item.uid) return;
+        if (!filterUids || filterUids.indexOf(item.uid) !== -1) {
+          toRetry.push(
+            Object.assign({}, item, {
+              opId: uid('calop-retry'),
+              attempts: 0,
+              nextRetryAt: 0,
+              failedPermanently: false,
+              needsIntervention: false,
+              lastError: '',
+            })
+          );
+        } else {
+          remainingDl.push(item);
+        }
+      });
+      if (toRetry.length > 0) {
+        current.icloudPending = mergeIcloudPending(current.icloudPending || [], toRetry);
+        current.icloudDeadLetter = remainingDl;
+        current.updatedAt = new Date().toISOString();
+        writeDriveState(current);
+      }
+      lock.releaseLock();
+      locked = false;
+      if (toRetry.length > 0) {
+        drainIcloudPendingWithLease(cfg, { respectBackoff: false });
+      }
+      const after = readDriveState();
+      return jsonResponse({
+        ok: true,
+        retriedCount: toRetry.length,
+        pendingCount: (after.icloudPending || []).length,
+        deadLetterCount: (after.icloudDeadLetter || []).length,
+      });
+    }
+
     if (body.action === 'gcal.sync') {
       const evs = Array.isArray(body.events) ? body.events : [];
       const nowIso = new Date().toISOString();
@@ -699,8 +742,16 @@ function doPost(e) {
         customEvents: mergedCustomEvents,
         deletedIds: cleanDeletedList,
       });
-      // Never allow incoming snapshot to overwrite server-managed icloudPending
+      // Never allow incoming snapshot to overwrite server-managed icloudPending;
+      // newer UID ops supersede any old dead-letter entries for the same UID (A3).
       const pendingIcloud = mergeIcloudPending(current.icloudPending || [], icloudOps);
+      const supersededUids = {};
+      icloudOps.forEach(function (op) {
+        if (op && op.uid) supersededUids[op.uid] = true;
+      });
+      const nextDeadLetter = (current.icloudDeadLetter || []).filter(function (d) {
+        return d && d.uid && !supersededUids[d.uid];
+      });
 
       const nextRevision = (current.revision || 1) + 1;
       let nextMinSupported = Number(current.minSupportedRevision || 1);
@@ -741,7 +792,7 @@ function doPost(e) {
         icloudPending: pendingIcloud,
         icloudInFlight: current.icloudInFlight || {},
         icloudLastSyncedVersion: current.icloudLastSyncedVersion || {},
-        icloudDeadLetter: current.icloudDeadLetter || [],
+        icloudDeadLetter: nextDeadLetter,
         confirmedRequestIds: current.confirmedRequestIds || [],
         confirmedOpIds: nextConfirmedOps,
         agentLogs: mergedLogs,
@@ -878,15 +929,32 @@ function icloudPutEvent(cfg, ev) {
     if (code === 200 || code === 201 || code === 204) {
       return { ok: true, icloudUid: eventUid, status: code };
     }
-    return { ok: false, status: code, error: resp.getContentText('UTF-8').slice(0, 200) };
+    const headers = typeof resp.getAllHeaders === 'function' ? resp.getAllHeaders() : {};
+    const retryAfterRaw = headers['Retry-After'] || headers['retry-after'] || '';
+    const retryAfterSec = /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(retryAfterRaw) : 0;
+    const errorKind =
+      code === 401 || code === 403
+        ? 'auth'
+        : code === 429
+        ? 'rate_limit'
+        : code >= 400 && code < 500
+        ? 'permanent'
+        : 'transient';
+    return {
+      ok: false,
+      status: code,
+      errorKind: errorKind,
+      retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
+      error: resp.getContentText('UTF-8').slice(0, 200) || 'HTTP ' + code,
+    };
   } catch (err) {
-    return { ok: false, error: String(err.message || err) };
+    return { ok: false, errorKind: 'transient', error: String(err.message || err) };
   }
 }
 
 function icloudDeleteEvent(cfg, eventUid) {
   if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl || !eventUid) {
-    return { ok: false };
+    return { ok: false, errorKind: 'permanent', error: 'Missing CalDAV config' };
   }
   const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
   const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
@@ -898,9 +966,29 @@ function icloudDeleteEvent(cfg, eventUid) {
       muteHttpExceptions: true,
     });
     const code = resp.getResponseCode();
-    return { ok: code === 200 || code === 204 || code === 404, status: code };
+    if (code === 200 || code === 204 || code === 404 || code === 410) {
+      return { ok: true, status: code };
+    }
+    const headers = typeof resp.getAllHeaders === 'function' ? resp.getAllHeaders() : {};
+    const retryAfterRaw = headers['Retry-After'] || headers['retry-after'] || '';
+    const retryAfterSec = /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(retryAfterRaw) : 0;
+    const errorKind =
+      code === 401 || code === 403
+        ? 'auth'
+        : code === 429
+        ? 'rate_limit'
+        : code >= 400 && code < 500
+        ? 'permanent'
+        : 'transient';
+    return {
+      ok: false,
+      status: code,
+      errorKind: errorKind,
+      retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
+      error: 'HTTP ' + code,
+    };
   } catch (err) {
-    return { ok: false, error: String(err.message || err) };
+    return { ok: false, errorKind: 'transient', error: String(err.message || err) };
   }
 }
 
@@ -1038,7 +1126,7 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
   }
   const nowMs = (opts && opts.nowMs) || Date.now();
   const batchLimit = (opts && opts.batchLimit) || MAX_CALDAV_BATCH;
-  const respectBackoff = Boolean(opts && opts.respectBackoff);
+  const respectBackoff = !(opts && opts.respectBackoff === false);
   const failedByUid = {};
   const doneUids = {};
   const deadLetterByUid = {};
@@ -1066,20 +1154,30 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
       changed = true;
     } else {
       const nextAttempts = (item.attempts || 0) + 1;
+      const errKind = (res && res.errorKind) || 'transient';
       changed = true;
-      if (nextAttempts >= 5) {
+      if (errKind === 'auth' || errKind === 'permanent' || nextAttempts >= 5) {
         doneUids[item.uid] = item.opId || true;
         deadLetterByUid[item.uid] = Object.assign({}, item, {
           attempts: nextAttempts,
           failedPermanently: true,
+          needsIntervention: errKind === 'auth',
+          errorKind: errKind,
+          lastStatus: (res && res.status) || 0,
           lastError: (res && res.error) || 'CalDAV error',
+          deadLetteredAt: new Date(nowMs).toISOString(),
         });
         giveUpTitles.push(item.title || item.uid);
       } else {
-        const backoffMs = Math.min(3600000, 30000 * Math.pow(2, nextAttempts - 1));
+        const defaultBackoff =
+          errKind === 'rate_limit'
+            ? Math.max(120000, Number((res && res.retryAfterMs) || 0))
+            : Math.min(3600000, 60000 * Math.pow(2, nextAttempts - 1));
         failedByUid[item.uid] = Object.assign({}, item, {
           attempts: nextAttempts,
-          nextRetryAt: nowMs + backoffMs,
+          nextRetryAt: nowMs + defaultBackoff,
+          errorKind: errKind,
+          lastStatus: (res && res.status) || 0,
           lastError: (res && res.error) || 'CalDAV error',
         });
       }
@@ -1309,6 +1407,22 @@ function drainIcloudPendingWithLease(cfg, opts) {
         if (reconcileOps.length > 0) {
           latest.icloudPending = mergeIcloudPending(latest.icloudPending, reconcileOps);
         }
+        // Persist dead-letter entries across restarts (A3); remove any UID superseded by active pending ops
+        const activePendingUids = {};
+        (latest.icloudPending || []).forEach(function (p) {
+          if (p && p.uid) activePendingUids[p.uid] = true;
+        });
+        const dlByUid = {};
+        (latest.icloudDeadLetter || []).forEach(function (d) {
+          if (d && d.uid && !activePendingUids[d.uid]) dlByUid[d.uid] = d;
+        });
+        const newDl = (flushRes && flushRes.deadLetterByUid) || {};
+        Object.keys(newDl).forEach(function (u) {
+          if (!activePendingUids[u]) dlByUid[u] = newDl[u];
+        });
+        latest.icloudDeadLetter = Object.keys(dlByUid).map(function (u) {
+          return dlByUid[u];
+        });
 
         // Check if a newer op arrived for any UID we just released (e.g. overlap-put / overlap-delete)
         const nowCheck = Date.now();
