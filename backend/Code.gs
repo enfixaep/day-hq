@@ -852,6 +852,7 @@ function doPost(e) {
         icloudDeadLetter: nextDeadLetter,
         confirmedRequestIds: current.confirmedRequestIds || [],
         confirmedOpIds: nextConfirmedOps,
+        processedTelegramUpdateIds: current.processedTelegramUpdateIds || [],
         agentLogs: mergedLogs,
       };
 
@@ -3349,6 +3350,25 @@ function notifyTelegramFailure(upd, cfg) {
   }
 }
 
+function isTelegramUpdateProcessed(state, updateId) {
+  if (updateId === undefined || updateId === null) return false;
+  const list = Array.isArray(state && state.processedTelegramUpdateIds)
+    ? state.processedTelegramUpdateIds
+    : [];
+  return list.indexOf(Number(updateId)) !== -1 || list.indexOf(String(updateId)) !== -1;
+}
+
+function recordTelegramUpdateProcessed(state, updateId) {
+  if (updateId === undefined || updateId === null || !state) return;
+  const list = Array.isArray(state.processedTelegramUpdateIds)
+    ? state.processedTelegramUpdateIds.slice()
+    : [];
+  const numId = Number(updateId);
+  const key = isNaN(numId) ? String(updateId) : numId;
+  if (list.indexOf(key) === -1) list.push(key);
+  state.processedTelegramUpdateIds = list.slice(-200);
+}
+
 function handleTelegramUpdate(upd, cfg) {
   const token = cfg.telegramBotToken;
   const allowedChat = cfg.telegramChatId ? String(cfg.telegramChatId) : '';
@@ -3363,12 +3383,32 @@ function handleTelegramUpdate(upd, cfg) {
     lock.waitLock(15000);
     try {
       const state = readDriveState();
+      if (isTelegramUpdateProcessed(state, upd.update_id)) {
+        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Уже обработано' });
+        return;
+      }
       const todayIso = fmtISO(new Date());
 
       if (data.indexOf('hab:') === 0 || data.indexOf('habc:') === 0) {
         const isConfirmedOld = data.indexOf('habc:') === 0;
         const rest = isConfirmedOld ? data.slice(5) : data.slice(4);
         const dateMatch = rest.match(/^(\d{4}-\d{2}-\d{2}):(.+)$/);
+
+        // B3: Legacy hab:<id> button without date must NOT silently mutate today's log
+        if (!isConfirmedOld && !dateMatch) {
+          tgApi(token, 'editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            reply_markup: buildHabitsKeyboard(state, todayIso),
+          });
+          tgApi(token, 'answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Кнопка устарела — обновил список привычек на ' + todayIso + ', нажми ещё раз',
+            show_alert: true,
+          });
+          return;
+        }
+
         const targetDate = dateMatch ? dateMatch[1] : todayIso;
         const habitId = dateMatch ? dateMatch[2] : rest;
 
@@ -3407,6 +3447,7 @@ function handleTelegramUpdate(upd, cfg) {
         state.habitLogsUpdatedAt[targetDate + '|' + habitId] = new Date().toISOString();
         state.revision = (state.revision || 1) + 1;
         state.updatedAt = new Date().toISOString();
+        recordTelegramUpdateProcessed(state, upd.update_id);
         writeDriveState(state);
 
         tgApi(token, 'editMessageReplyMarkup', {
