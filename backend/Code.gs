@@ -15,8 +15,8 @@ const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
 const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
-const SERVER_API_VERSION = 14;
-const SERVER_BUILD_ID = 'dayhq-gas-v14-cycle2';
+const SERVER_API_VERSION = 15;
+const SERVER_BUILD_ID = 'dayhq-gas-v15-cycle3';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
