@@ -120,8 +120,11 @@ export function useHQStore() {
   const pullInFlightRef = useRef(false);
   const lastWakeSyncRef = useRef(0);
   const backoffStepRef = useRef(0);
+  const staleStreakRef = useRef(0);
+  const autoRetryPausedRef = useRef(false);
+  const nextAutoPushAtRef = useRef(0);
   const nextPollAllowedAtRef = useRef(0);
-  const schedulePushRef = useRef<(s: HQState) => void>(() => {});
+  const schedulePushRef = useRef<(s: HQState, delayMs?: number) => void>(() => {});
 
   const recordDiagnostic = useCallback((opId: string, code: string, durationMs: number) => {
     const ev = buildDiagnosticEvent(opId, code, durationMs, pendingOpsRef.current);
@@ -386,7 +389,19 @@ export function useHQStore() {
                 activeConnId
               );
             }
-            setSyncError(resp.error || 'База обновлена с сервера, повтор отправки...');
+            staleStreakRef.current += 1;
+            backoffStepRef.current = Math.min(6, backoffStepRef.current + 1);
+            if (staleStreakRef.current >= 2) {
+              autoRetryPausedRef.current = true;
+              nextAutoPushAtRef.current = Date.now() + 60000;
+              setSyncStatus('error');
+              setSyncError('Конфликт ревизий с сервером — нажмите «Синхронизировать» для повтора');
+            } else {
+              const delayMs = Math.min(60000, 1500 * Math.pow(2, backoffStepRef.current - 1));
+              nextAutoPushAtRef.current = Date.now() + delayMs;
+              setSyncError(resp.error || 'База обновлена с сервера, повтор отправки...');
+              schedulePushRef.current(stateRef.current, delayMs);
+            }
             return false;
           }
           throw new Error(resp.error || 'Ошибка синхронизации');
@@ -450,6 +465,9 @@ export function useHQStore() {
           setLastSyncedAt(syncedNow);
           setSyncStatus('synced');
           backoffStepRef.current = 0;
+          staleStreakRef.current = 0;
+          autoRetryPausedRef.current = false;
+          nextAutoPushAtRef.current = 0;
           nextPollAllowedAtRef.current = 0;
         } else {
           backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
@@ -486,7 +504,12 @@ export function useHQStore() {
           mutationSeqRef.current !== seqAtStart ||
           pendingOpsRef.current.some((op) => op.connectionId === activeConnId)
         ) {
-          if (navigator.onLine && backoffStepRef.current === 0) {
+          if (
+            navigator.onLine &&
+            backoffStepRef.current === 0 &&
+            !autoRetryPausedRef.current &&
+            Date.now() >= nextAutoPushAtRef.current
+          ) {
             schedulePushRef.current(stateRef.current);
           }
         }
@@ -496,19 +519,26 @@ export function useHQStore() {
   );
 
   const schedulePush = useCallback(
-    (nextState: HQState) => {
+    (nextState: HQState, delayMs?: number) => {
       const cfg = settingsRef.current;
       if (!cfg.endpointUrl || !cfg.secretKey) {
         setSyncStatus('local');
+        return;
+      }
+      if (autoRetryPausedRef.current && delayMs === undefined) {
         return;
       }
       setSyncStatus('syncing');
       if (pushTimerRef.current) {
         window.clearTimeout(pushTimerRef.current);
       }
+      const waitMs =
+        delayMs !== undefined
+          ? Math.max(0, delayMs)
+          : Math.max(380, nextAutoPushAtRef.current - Date.now());
       pushTimerRef.current = window.setTimeout(() => {
         void flushPush(nextState, cfg);
-      }, 380);
+      }, waitMs);
     },
     [flushPush]
   );
@@ -519,6 +549,10 @@ export function useHQStore() {
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState) => {
       mutationSeqRef.current += 1;
+      staleStreakRef.current = 0;
+      autoRetryPausedRef.current = false;
+      backoffStepRef.current = 0;
+      nextAutoPushAtRef.current = 0;
       const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
       const live = readLatestLocalRecordSync(settingsRef.current);
 
@@ -619,9 +653,19 @@ export function useHQStore() {
       }
       if (
         !force &&
-        (pullInFlightRef.current || inFlightRef.current || Date.now() - lastWakeSyncRef.current < 1500)
+        (pullInFlightRef.current ||
+          inFlightRef.current ||
+          autoRetryPausedRef.current ||
+          Date.now() < nextAutoPushAtRef.current ||
+          Date.now() - lastWakeSyncRef.current < 1500)
       ) {
         return;
+      }
+      if (force) {
+        staleStreakRef.current = 0;
+        autoRetryPausedRef.current = false;
+        backoffStepRef.current = 0;
+        nextAutoPushAtRef.current = 0;
       }
       const activeConnId = computeConnectionId(cfg.endpointUrl);
       const hasPending = () =>
