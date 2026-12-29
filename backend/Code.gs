@@ -15,8 +15,8 @@ const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
 const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
-const SERVER_API_VERSION = 15;
-const SERVER_BUILD_ID = 'dayhq-gas-v15-cycle3';
+const SERVER_API_VERSION = 16;
+const SERVER_BUILD_ID = 'dayhq-gas-v16-cycle4';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -2824,7 +2824,13 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
     const m1 = rangeMatch[2] ? Number(rangeMatch[2]) : 0;
     const h2 = Number(rangeMatch[3]);
     const m2 = rangeMatch[4] ? Number(rangeMatch[4]) : 0;
-    if (h1 >= 0 && h1 <= 23 && h2 >= 0 && h2 <= 23 && h2 * 60 + m2 > h1 * 60 + m1) {
+    if (
+      h1 >= 0 && h1 <= 23 &&
+      m1 >= 0 && m1 <= 59 &&
+      h2 >= 0 && h2 <= 23 &&
+      m2 >= 0 && m2 <= 59 &&
+      h2 * 60 + m2 > h1 * 60 + m1
+    ) {
       startTime = fromMins(h1 * 60 + m1);
       endTime = fromMins(h2 * 60 + m2);
     }
@@ -2836,8 +2842,12 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
       const hh = Number(atMatch[1]);
       const mm = atMatch[2] ? Number(atMatch[2]) : 0;
       if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-        startTime = fromMins(hh * 60 + mm);
-        endTime = fromMins(Math.min(23 * 60 + 59, hh * 60 + mm + 60));
+        const startM = hh * 60 + mm;
+        const endM = Math.min(23 * 60 + 59, startM + 60);
+        if (endM - startM >= 5) {
+          startTime = fromMins(startM);
+          endTime = fromMins(endM);
+        }
       }
     }
   }
@@ -2889,7 +2899,9 @@ function getAllBlockedBlocksForDay(state, lessonsList, dayIso, excludeTaskId) {
       const s = toMins(ev.startTime);
       const e = toMins(ev.endTime);
       if (s !== null && e !== null) {
-        blocks.push([Math.max(0, s - LESSON_BUF), e + LESSON_BUF]);
+        if (e === s) return;
+        const effEnd = e < s ? 1440 : e;
+        blocks.push([Math.max(0, s - LESSON_BUF), effEnd + LESSON_BUF]);
       }
     });
   });
@@ -2900,7 +2912,9 @@ function getAllBlockedBlocksForDay(state, lessonsList, dayIso, excludeTaskId) {
     const s = toMins(t.startTime);
     const e = toMins(t.endTime);
     if (s !== null && e !== null) {
-      blocks.push([s, e + TASK_BUF]);
+      if (e === s) return;
+      const effEnd = e < s ? 1440 : e;
+      blocks.push([s, effEnd + TASK_BUF]);
     }
   });
 
@@ -4481,6 +4495,25 @@ function fmtHHMM(d) {
   return Utilities.formatDate(d, TIMEZONE, 'HH:mm');
 }
 
+const GAS_TZ_ALIASES = {
+  'RUSSIAN STANDARD TIME': 'Europe/Moscow',
+  'WEST ASIA STANDARD TIME': 'Asia/Qyzylorda',
+  'CENTRAL ASIA STANDARD TIME': 'Asia/Almaty',
+  'EASTERN STANDARD TIME': 'America/New_York',
+  'CENTRAL STANDARD TIME': 'America/Chicago',
+  'MOUNTAIN STANDARD TIME': 'America/Denver',
+  'PACIFIC STANDARD TIME': 'America/Los_Angeles',
+  'GMT STANDARD TIME': 'Europe/London',
+  'W. EUROPE STANDARD TIME': 'Europe/Berlin',
+  'CENTRAL EUROPEAN STANDARD TIME': 'Europe/Warsaw',
+  'FLE STANDARD TIME': 'Europe/Kyiv',
+  'TURKEY STANDARD TIME': 'Europe/Istanbul',
+  'ARABIAN STANDARD TIME': 'Asia/Dubai',
+  'EKATERINBURG STANDARD TIME': 'Asia/Yekaterinburg',
+  'N. CENTRAL ASIA STANDARD TIME': 'Asia/Novosibirsk',
+  'ASIA/AQTAY': 'Asia/Aqtau',
+};
+
 const GAS_TZ_OFFSETS = {
   UTC: 0,
   'ETC/UTC': 0,
@@ -4488,6 +4521,7 @@ const GAS_TZ_OFFSETS = {
   'ASIA/QYZYLORDA': 300,
   'ASIA/ALMATY': 300,
   'ASIA/AQTOBE': 300,
+  'ASIA/AQTAU': 300,
   'ASIA/AQTAY': 300,
   'ASIA/ORAL': 300,
   'ASIA/TASHKENT': 300,
@@ -4500,12 +4534,22 @@ const GAS_TZ_OFFSETS = {
   'ASIA/NOVOSIBIRSK': 420,
 };
 
+function unescapeIcsGas(val) {
+  return String(val || '')
+    .replace(/\\([\\,;nN])/g, function (_, ch) {
+      return ch === 'n' || ch === 'N' ? ' ' : ch;
+    })
+    .trim();
+}
+
 function getGasTzOffsetMins(tzid, utcMs) {
   const upper = String(tzid || '').trim().toUpperCase();
   if (!upper) return TZ_OFFSET_MINS;
   if (upper === 'UTC' || upper === 'ETC/UTC' || upper === 'GMT') return 0;
+  const canonical = GAS_TZ_ALIASES[upper] || String(tzid || '').trim();
+  const canonicalUpper = canonical.toUpperCase();
   try {
-    const formatted = Utilities.formatDate(new Date(utcMs), tzid, 'yyyy-MM-dd-HH-mm-ss');
+    const formatted = Utilities.formatDate(new Date(utcMs), canonical, 'yyyy-MM-dd-HH-mm-ss');
     const p = String(formatted).split('-');
     if (p.length === 6) {
       const asUtc = Date.UTC(
@@ -4520,6 +4564,9 @@ function getGasTzOffsetMins(tzid, utcMs) {
     }
   } catch (_) {
     // fall through to static fallback
+  }
+  if (typeof GAS_TZ_OFFSETS[canonicalUpper] === 'number') {
+    return GAS_TZ_OFFSETS[canonicalUpper];
   }
   if (typeof GAS_TZ_OFFSETS[upper] === 'number') {
     return GAS_TZ_OFFSETS[upper];
@@ -4656,9 +4703,11 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
 
   const events = [];
   let cur = null;
+  let inValarm = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line === 'BEGIN:VEVENT') {
+      inValarm = false;
       cur = {
         uid: '',
         summary: 'Пара',
@@ -4677,11 +4726,20 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
       continue;
     }
     if (line === 'END:VEVENT') {
+      inValarm = false;
       if (cur && cur.dtstart && !(cur.uid && /@dayhq\.app$/i.test(cur.uid))) events.push(cur);
       cur = null;
       continue;
     }
-    if (!cur) continue;
+    if (line === 'BEGIN:VALARM') {
+      if (cur) inValarm = true;
+      continue;
+    }
+    if (line === 'END:VALARM') {
+      inValarm = false;
+      continue;
+    }
+    if (!cur || inValarm) continue;
     const idx = line.indexOf(':');
     if (idx === -1) continue;
     const left = line.slice(0, idx);
@@ -4691,8 +4749,8 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
     const params = semi === -1 ? '' : left.slice(semi + 1);
 
     if (prop === 'UID') cur.uid = val.trim();
-    else if (prop === 'SUMMARY') cur.summary = val.replace(/\\,/g, ',').replace(/\\n/gi, ' ').trim();
-    else if (prop === 'LOCATION') cur.location = val.replace(/\\,/g, ',').replace(/\\n/gi, ' ').trim();
+    else if (prop === 'SUMMARY') cur.summary = unescapeIcsGas(val) || 'Пара';
+    else if (prop === 'LOCATION') cur.location = unescapeIcsGas(val);
     else if (prop === 'DTSTART') { cur.dtstart = val.trim(); cur.dtstartParams = params; }
     else if (prop === 'DTEND') { cur.dtend = val.trim(); cur.dtendParams = params; }
     else if (prop === 'RRULE') cur.rrule = val.trim();
@@ -4748,7 +4806,7 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
       startWc.tzid
     );
     const eDt = ev.dtend ? parseIcsDt(ev.dtend, ev.dtendParams) : null;
-    const durMs = eDt && eDt.getTime() > startUtcMs ? eDt.getTime() - startUtcMs : 90 * 60000;
+    const durMs = eDt && eDt.getTime() >= startUtcMs ? eDt.getTime() - startUtcMs : 90 * 60000;
 
     if (!ev.rrule || ev.recurrenceId) {
       emitIntervalSegmentsGas(out, ev, startUtcMs, startUtcMs + durMs, winStartIso, winEndIso);
@@ -4776,9 +4834,23 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
 
     const originDay = new Date(Date.UTC(startWc.y, startWc.m - 1, startWc.d));
     const hasByDay = Boolean(parts.BYDAY);
+    const byDaySpecs = hasByDay
+      ? parts.BYDAY.split(',')
+          .map(function (token) {
+            const m = token.trim().match(/^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/);
+            if (!m) return null;
+            return { ord: m[1] ? Number(m[1]) : null, dow: byDayMap[m[2]] };
+          })
+          .filter(function (x) { return x !== null; })
+      : [];
     const byDays = hasByDay
-      ? parts.BYDAY.split(',').map(function (d) { return byDayMap[d.slice(-2)]; })
+      ? byDaySpecs.map(function (s) { return s.dow; })
       : [originDay.getUTCDay()];
+    const byMonthDays = parts.BYMONTHDAY
+      ? parts.BYMONTHDAY.split(',')
+          .map(function (s) { return Number(s.trim()); })
+          .filter(function (n) { return !isNaN(n) && Math.floor(n) === n && n !== 0; })
+      : [];
     const originMonMs = originDay.getTime() - ((originDay.getUTCDay() + 6) % 7) * 86400000;
 
     const cursor = new Date(
@@ -4803,7 +4875,23 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
           }
         } else if (freq === 'MONTHLY') {
           const monthsDiff = (cy - startWc.y) * 12 + (cm - startWc.m);
-          hit = monthsDiff >= 0 && monthsDiff % interval === 0 && cd === startWc.d;
+          if (monthsDiff >= 0 && monthsDiff % interval === 0) {
+            const dim = new Date(Date.UTC(cy, cm, 0)).getUTCDate();
+            if (byMonthDays.length > 0) {
+              hit = byMonthDays.some(function (d) {
+                return d > 0 ? cd === d : dim + 1 + d === cd;
+              });
+            } else if (hasByDay && byDaySpecs.length > 0) {
+              hit = byDaySpecs.some(function (spec) {
+                if (spec.dow !== cdow) return false;
+                if (spec.ord === null) return true;
+                if (spec.ord > 0) return Math.floor((cd - 1) / 7) + 1 === spec.ord;
+                return Math.floor((dim - cd) / 7) + 1 === -spec.ord;
+              });
+            } else {
+              hit = cd === startWc.d;
+            }
+          }
         } else if (freq === 'YEARLY') {
           const yearsDiff = cy - startWc.y;
           hit = yearsDiff >= 0 && yearsDiff % interval === 0 && cm === startWc.m && cd === startWc.d;

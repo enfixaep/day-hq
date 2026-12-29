@@ -40,6 +40,26 @@ const BYDAY_MAP: Record<string, number> = {
   SA: 6,
 };
 
+/** Canonical IANA aliases for common Windows TZIDs and legacy typos */
+const TZ_ALIASES: Record<string, string> = {
+  'RUSSIAN STANDARD TIME': 'Europe/Moscow',
+  'WEST ASIA STANDARD TIME': 'Asia/Qyzylorda',
+  'CENTRAL ASIA STANDARD TIME': 'Asia/Almaty',
+  'EASTERN STANDARD TIME': 'America/New_York',
+  'CENTRAL STANDARD TIME': 'America/Chicago',
+  'MOUNTAIN STANDARD TIME': 'America/Denver',
+  'PACIFIC STANDARD TIME': 'America/Los_Angeles',
+  'GMT STANDARD TIME': 'Europe/London',
+  'W. EUROPE STANDARD TIME': 'Europe/Berlin',
+  'CENTRAL EUROPEAN STANDARD TIME': 'Europe/Warsaw',
+  'FLE STANDARD TIME': 'Europe/Kyiv',
+  'TURKEY STANDARD TIME': 'Europe/Istanbul',
+  'ARABIAN STANDARD TIME': 'Asia/Dubai',
+  'EKATERINBURG STANDARD TIME': 'Asia/Yekaterinburg',
+  'N. CENTRAL ASIA STANDARD TIME': 'Asia/Novosibirsk',
+  'ASIA/AQTAY': 'Asia/Aqtau',
+};
+
 /** Fallback standard offsets (minutes from UTC) only when Intl.DateTimeFormat throws */
 const FALLBACK_TZ_OFFSETS: Record<string, number> = {
   UTC: 0,
@@ -48,6 +68,7 @@ const FALLBACK_TZ_OFFSETS: Record<string, number> = {
   'ASIA/QYZYLORDA': 300,
   'ASIA/ALMATY': 300,
   'ASIA/AQTOBE': 300,
+  'ASIA/AQTAU': 300,
   'ASIA/AQTAY': 300,
   'ASIA/ORAL': 300,
   'ASIA/TASHKENT': 300,
@@ -62,10 +83,7 @@ const FALLBACK_TZ_OFFSETS: Record<string, number> = {
 
 function unescapeICS(val: string): string {
   return val
-    .replace(/\\n/gi, ' ')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\')
+    .replace(/\\([\\,;nN])/g, (_, ch: string) => (ch === 'n' || ch === 'N' ? ' ' : ch))
     .trim();
 }
 
@@ -78,10 +96,12 @@ function extractTzid(params: string): string | null {
 function getTzOffsetMins(tzid: string, utcMs: number): number | null {
   const upper = tzid.toUpperCase();
   if (upper === 'UTC' || upper === 'ETC/UTC' || upper === 'GMT') return 0;
+  const canonical = TZ_ALIASES[upper] || tzid;
+  const canonicalUpper = canonical.toUpperCase();
   try {
     const dt = new Date(utcMs);
     const fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone: tzid,
+      timeZone: canonical,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -101,6 +121,7 @@ function getTzOffsetMins(tzid: string, utcMs: number): number | null {
     );
     return Math.round((asUtc - utcMs) / 60000);
   } catch {
+    if (canonicalUpper in FALLBACK_TZ_OFFSETS) return FALLBACK_TZ_OFFSETS[canonicalUpper];
     if (upper in FALLBACK_TZ_OFFSETS) return FALLBACK_TZ_OFFSETS[upper];
     return null;
   }
@@ -268,20 +289,31 @@ export function parseICSLessons(
   const events: RawVEvent[] = [];
   let cur: RawVEvent | null = null;
 
+  let inValarm = false;
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
     if (line === 'BEGIN:VEVENT') {
+      inValarm = false;
       cur = { uid: '', summary: 'Пара', dtstartRaw: '', dtstartParams: '', exdates: [], exdateUtcMs: [] };
       continue;
     }
     if (line === 'END:VEVENT') {
+      inValarm = false;
       if (cur && cur.dtstartRaw) {
         events.push(cur);
       }
       cur = null;
       continue;
     }
-    if (!cur) continue;
+    if (line === 'BEGIN:VALARM') {
+      if (cur) inValarm = true;
+      continue;
+    }
+    if (line === 'END:VALARM') {
+      inValarm = false;
+      continue;
+    }
+    if (!cur || inValarm) continue;
 
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
@@ -372,7 +404,7 @@ export function parseICSLessons(
     );
     const endDt = ev.dtendRaw ? parseICSDateTime(ev.dtendRaw, ev.dtendParams || '') : null;
     const durationMs =
-      endDt && endDt.utcMs > startUtcMs ? endDt.utcMs - startUtcMs : 90 * 60000;
+      endDt && endDt.utcMs >= startUtcMs ? endDt.utcMs - startUtcMs : 90 * 60000;
 
     if (!ev.rrule || ev.recurrenceId) {
       emitIntervalSegments(results, ev, startUtcMs, startUtcMs + durationMs, windowStartIso, windowEndIso);
@@ -404,12 +436,25 @@ export function parseICSLessons(
 
     const originDateOnly = new Date(Date.UTC(startWc.y, startWc.m - 1, startWc.d));
     const hasByDay = Boolean(ruleParts['BYDAY']);
-    const byDays = hasByDay
+    const byDaySpecs = hasByDay
       ? ruleParts['BYDAY']
           .split(',')
-          .map((d) => BYDAY_MAP[d.slice(-2)])
-          .filter((n) => n !== undefined)
+          .map((token) => {
+            const m = token.trim().match(/^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/);
+            if (!m) return null;
+            return { ord: m[1] ? Number(m[1]) : null, dow: BYDAY_MAP[m[2]] };
+          })
+          .filter((x): x is { ord: number | null; dow: number } => x !== null)
+      : [];
+    const byDays = hasByDay
+      ? byDaySpecs.map((s) => s.dow)
       : [originDateOnly.getUTCDay()];
+    const byMonthDays = ruleParts['BYMONTHDAY']
+      ? ruleParts['BYMONTHDAY']
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n) && n !== 0)
+      : [];
 
     const originMondayOffset = (originDateOnly.getUTCDay() + 6) % 7;
     const originWeekMonday = new Date(originDateOnly.getTime() - originMondayOffset * 86400000);
@@ -440,7 +485,21 @@ export function parseICSLessons(
           }
         } else if (freq === 'MONTHLY') {
           const monthsDiff = (cy - startWc.y) * 12 + (cm - startWc.m);
-          matches = monthsDiff >= 0 && monthsDiff % interval === 0 && cd === startWc.d;
+          if (monthsDiff >= 0 && monthsDiff % interval === 0) {
+            const dim = new Date(Date.UTC(cy, cm, 0)).getUTCDate();
+            if (byMonthDays.length > 0) {
+              matches = byMonthDays.some((d) => (d > 0 ? cd === d : dim + 1 + d === cd));
+            } else if (hasByDay && byDaySpecs.length > 0) {
+              matches = byDaySpecs.some((spec) => {
+                if (spec.dow !== cdow) return false;
+                if (spec.ord === null) return true;
+                if (spec.ord > 0) return Math.floor((cd - 1) / 7) + 1 === spec.ord;
+                return Math.floor((dim - cd) / 7) + 1 === -spec.ord;
+              });
+            } else {
+              matches = cd === startWc.d;
+            }
+          }
         } else if (freq === 'YEARLY') {
           const yearsDiff = cy - startWc.y;
           matches = yearsDiff >= 0 && yearsDiff % interval === 0 && cm === startWc.m && cd === startWc.d;

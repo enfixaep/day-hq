@@ -281,7 +281,9 @@ export function findSmartSlotForDay(
     const s = timeToMinutes(l.startTime);
     const e = timeToMinutes(l.endTime);
     if (s !== null && e !== null) {
-      blocked.push([Math.max(0, s - LESSON_BUFFER), e + LESSON_BUFFER]);
+      if (e === s) continue;
+      const effEnd = e < s ? 1440 : e;
+      blocked.push([Math.max(0, s - LESSON_BUFFER), effEnd + LESSON_BUFFER]);
     }
   }
 
@@ -290,7 +292,9 @@ export function findSmartSlotForDay(
     const s = timeToMinutes(t.startTime);
     const e = timeToMinutes(t.endTime);
     if (s !== null && e !== null) {
-      blocked.push([s, e + TASK_BUFFER]);
+      if (e === s) continue;
+      const effEnd = e < s ? 1440 : e;
+      blocked.push([s, effEnd + TASK_BUFFER]);
     }
   }
 
