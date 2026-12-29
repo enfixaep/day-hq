@@ -656,32 +656,45 @@ function doPost(e) {
       const nowIso = new Date().toISOString();
       const stripDemo = (current.revision || 1) > 2;
 
-      // A4: Deduplicate replayed opIds BEFORE applying restoredIds or any state mutation
+      // F3 / A4: Partition incoming opIds into already-confirmed vs new BEFORE applying restores
       const incomingOpIds = Array.isArray(body.opIds)
         ? body.opIds.map(String).filter(Boolean)
         : [];
       const prevConfirmedOps = Array.isArray(current.confirmedOpIds) ? current.confirmedOpIds : [];
-      if (incomingOpIds.length > 0) {
-        const confirmedLookup = {};
-        prevConfirmedOps.forEach(function (oid) { confirmedLookup[oid] = true; });
-        const allAlreadyConfirmed = incomingOpIds.every(function (oid) { return Boolean(confirmedLookup[oid]); });
-        if (allAlreadyConfirmed) {
-          const dedupState = Object.assign({}, current);
-          delete dedupState.lessonsCache;
-          delete dedupState.agentLogs;
-          return jsonResponse({
-            ok: true,
-            deduped: true,
-            version: SERVER_API_VERSION,
-            buildId: SERVER_BUILD_ID,
-            schemaVersion: SERVER_SCHEMA_VERSION,
-            protocolVersion: SERVER_PROTOCOL_VERSION,
-            revision: current.revision || 1,
-            minSupportedRevision: Number(current.minSupportedRevision || 1),
-            confirmedOpIds: incomingOpIds,
-            state: dedupState,
-          });
+      const prevRestoreHistory =
+        current.confirmedRestoreHistory && typeof current.confirmedRestoreHistory === 'object'
+          ? Object.assign({}, current.confirmedRestoreHistory)
+          : {};
+      const confirmedLookup = {};
+      prevConfirmedOps.forEach(function (oid) { confirmedLookup[oid] = true; });
+      Object.keys(prevRestoreHistory).forEach(function (oid) { confirmedLookup[oid] = true; });
+
+      const alreadyConfirmedOpIds = [];
+      const newOpIds = [];
+      incomingOpIds.forEach(function (oid) {
+        if (confirmedLookup[oid]) {
+          alreadyConfirmedOpIds.push(oid);
+        } else {
+          newOpIds.push(oid);
         }
+      });
+
+      if (incomingOpIds.length > 0 && newOpIds.length === 0) {
+        const dedupState = Object.assign({}, current);
+        delete dedupState.lessonsCache;
+        delete dedupState.agentLogs;
+        return jsonResponse({
+          ok: true,
+          deduped: true,
+          version: SERVER_API_VERSION,
+          buildId: SERVER_BUILD_ID,
+          schemaVersion: SERVER_SCHEMA_VERSION,
+          protocolVersion: SERVER_PROTOCOL_VERSION,
+          revision: current.revision || 1,
+          minSupportedRevision: Number(current.minSupportedRevision || 1),
+          confirmedOpIds: incomingOpIds,
+          state: dedupState,
+        });
       }
 
       // A4 / P1 #3: Reject stale OR legacy (missing baseRevision) clients once tombstones have pruned
@@ -711,19 +724,75 @@ function doPost(e) {
         current.deletedEpochs && typeof current.deletedEpochs === 'object'
           ? Object.assign({}, current.deletedEpochs)
           : {};
+      const restoreHistoryPrunedBeforeRev = Number(current.restoreHistoryPrunedBeforeRev || 0);
       const restoredMap = {};
-      (body.restoredIds || []).forEach(function (rid) {
-        if (!rid) return;
-        // Ignore stale restore targeting a deletion newer than client's baseRevision
-        if (
-          hasExplicitBase &&
-          typeof prevDeletedEpochs[rid] === 'number' &&
-          clientBaseRev < prevDeletedEpochs[rid]
-        ) {
-          return;
-        }
-        restoredMap[rid] = true;
-      });
+      const ignoredRestoredIds = [];
+      const appliedRestoreBindings = {};
+
+      if (Array.isArray(body.restoredOps) && body.restoredOps.length > 0) {
+        // Structured restore intents bound to (opId, entityId, deletedEpoch)
+        body.restoredOps.forEach(function (intent) {
+          if (!intent || typeof intent !== 'object') return;
+          const rOpId = intent.opId ? String(intent.opId).trim() : '';
+          const rEntityId = intent.entityId ? String(intent.entityId).trim() : '';
+          if (!rOpId || !rEntityId) return;
+          if (confirmedLookup[rOpId]) {
+            ignoredRestoredIds.push(rEntityId);
+            return;
+          }
+          const curDelEpoch = prevDeletedEpochs[rEntityId];
+          const hasIntentEpoch =
+            typeof intent.deletedEpoch === 'number' && !isNaN(intent.deletedEpoch);
+          if (typeof curDelEpoch === 'number') {
+            if (hasIntentEpoch && intent.deletedEpoch < curDelEpoch) {
+              ignoredRestoredIds.push(rEntityId);
+              return;
+            }
+            if (!hasIntentEpoch && hasExplicitBase && clientBaseRev < curDelEpoch) {
+              ignoredRestoredIds.push(rEntityId);
+              return;
+            }
+          }
+          restoredMap[rEntityId] = true;
+          if (!appliedRestoreBindings[rOpId]) appliedRestoreBindings[rOpId] = [];
+          if (appliedRestoreBindings[rOpId].indexOf(rEntityId) === -1) {
+            appliedRestoreBindings[rOpId].push(rEntityId);
+          }
+        });
+      } else {
+        // Legacy unstructured restoredIds: refuse to lift tombstones in ambiguous mixed batches
+        (body.restoredIds || []).forEach(function (rid) {
+          if (!rid) return;
+          const cleanRid = String(rid);
+          if (
+            hasExplicitBase &&
+            typeof prevDeletedEpochs[cleanRid] === 'number' &&
+            clientBaseRev < prevDeletedEpochs[cleanRid]
+          ) {
+            ignoredRestoredIds.push(cleanRid);
+            return;
+          }
+          if (alreadyConfirmedOpIds.length > 0) {
+            ignoredRestoredIds.push(cleanRid);
+            return;
+          }
+          if (
+            restoreHistoryPrunedBeforeRev > 0 &&
+            typeof prevDeletedEpochs[cleanRid] === 'number' &&
+            (!hasExplicitBase || clientBaseRev <= restoreHistoryPrunedBeforeRev)
+          ) {
+            ignoredRestoredIds.push(cleanRid);
+            return;
+          }
+          restoredMap[cleanRid] = true;
+          newOpIds.forEach(function (nid) {
+            if (!appliedRestoreBindings[nid]) appliedRestoreBindings[nid] = [];
+            if (appliedRestoreBindings[nid].indexOf(cleanRid) === -1) {
+              appliedRestoreBindings[nid].push(cleanRid);
+            }
+          });
+        });
+      }
 
       const deletedMap = {};
       const combinedDeleted = []
@@ -864,7 +933,29 @@ function doPost(e) {
         });
       }
 
-      const nextConfirmedOps = prevConfirmedOps.concat(incomingOpIds).slice(-500);
+      const nextRestoreHistory = Object.assign({}, prevRestoreHistory);
+      Object.keys(appliedRestoreBindings).forEach(function (opKey) {
+        nextRestoreHistory[opKey] = {
+          restoredIds: appliedRestoreBindings[opKey],
+          appliedAtRev: nextRevision,
+        };
+      });
+      let nextRestoreHistoryPrunedBeforeRev = restoreHistoryPrunedBeforeRev;
+      const restoreHistKeys = Object.keys(nextRestoreHistory);
+      if (restoreHistKeys.length > 1000) {
+        restoreHistKeys.slice(0, restoreHistKeys.length - 1000).forEach(function (k) {
+          const entry = nextRestoreHistory[k];
+          if (entry && typeof entry.appliedAtRev === 'number') {
+            nextRestoreHistoryPrunedBeforeRev = Math.max(
+              nextRestoreHistoryPrunedBeforeRev,
+              entry.appliedAtRev
+            );
+          }
+          delete nextRestoreHistory[k];
+        });
+      }
+
+      const nextConfirmedOps = prevConfirmedOps.concat(newOpIds).slice(-500);
 
       // P2 #6: Preserve explicit empty habits array [] instead of falling back to current.habits
       const finalHabits =
@@ -900,6 +991,8 @@ function doPost(e) {
         icloudDeadLetter: nextDeadLetter,
         confirmedRequestIds: current.confirmedRequestIds || [],
         confirmedOpIds: nextConfirmedOps,
+        confirmedRestoreHistory: nextRestoreHistory,
+        restoreHistoryPrunedBeforeRev: nextRestoreHistoryPrunedBeforeRev,
         processedTelegramUpdateIds: current.processedTelegramUpdateIds || [],
         agentLogs: mergedLogs,
       });
@@ -917,7 +1010,7 @@ function doPost(e) {
       const responseState = Object.assign({}, mergedState);
       delete responseState.lessonsCache;
       delete responseState.agentLogs;
-      return jsonResponse({
+      const pushResp = {
         ok: true,
         version: SERVER_API_VERSION,
         buildId: SERVER_BUILD_ID,
@@ -930,7 +1023,11 @@ function doPost(e) {
         inbox: mergedState.inbox,
         lessons: icsInfo.lessons,
         lessonsUpdatedAt: icsInfo.updatedAt,
-      });
+      };
+      if (ignoredRestoredIds.length > 0) {
+        pushResp.ignoredRestoredIds = ignoredRestoredIds;
+      }
+      return jsonResponse(pushResp);
     }
 
     return jsonResponse({ ok: false, error: 'Неизвестное действие' });
