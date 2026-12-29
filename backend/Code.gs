@@ -20,8 +20,8 @@ const STATE_CACHE_KEY = 'hq_state_v1';
 const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
-const SERVER_API_VERSION = 17;
-const SERVER_BUILD_ID = 'dayhq-gas-v17-instant';
+const SERVER_API_VERSION = 18;
+const SERVER_BUILD_ID = 'dayhq-gas-v18-smart-ctx';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -346,6 +346,7 @@ function doGet(e) {
           telegram: Boolean(cfg.telegramBotToken && cfg.telegramChatId),
           icloud: Boolean(cfg.icloudEmail && cfg.icloudAppPassword && cfg.icloudCalendarUrl),
           gemini: Boolean(cfg.geminiApiKey),
+          geminiDiag: readGeminiDiag(),
         },
       });
     }
@@ -441,6 +442,7 @@ function doPost(e) {
         telegram: Boolean(cfg.telegramBotToken && cfg.telegramChatId),
         icloud: Boolean(cfg.icloudEmail && cfg.icloudAppPassword && cfg.icloudCalendarUrl),
         gemini: Boolean(cfg.geminiApiKey),
+        geminiDiag: readGeminiDiag(),
       },
     });
   }
@@ -2104,35 +2106,133 @@ function applyMemoryUpdates(state, upserts, deletes, nowIso) {
   return { saved: saved, deleted: deleted, notFound: notFound };
 }
 
-function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText, memoryContext) {
+function readGeminiDiag() {
+  try {
+    const raw = CacheService.getScriptCache().get('last_gemini_diag_v1');
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeGeminiDiag(diag) {
+  try {
+    CacheService.getScriptCache().put('last_gemini_diag_v1', JSON.stringify(diag), 21600);
+  } catch (_) {}
+}
+
+function readTgDialogHistory() {
+  try {
+    const raw = CacheService.getScriptCache().get('tg_dialog_history_v1');
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function appendTgDialogHistory(role, content) {
+  const clean = String(content || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!clean) return;
+  try {
+    const arr = readTgDialogHistory();
+    arr.push({ role: role === 'bot' ? 'Бот' : 'Пользователь', text: clean });
+    const trimmed = arr.slice(-6);
+    CacheService.getScriptCache().put('tg_dialog_history_v1', JSON.stringify(trimmed), 2700);
+  } catch (_) {}
+}
+
+function formatTgDialogHistoryText() {
+  const arr = readTgDialogHistory();
+  if (!arr.length) return '';
+  return arr.map(function (m) { return m.role + ': ' + m.text; }).join('\n');
+}
+
+function getTimeOfDayLabelRu(hour) {
+  if (hour >= 5 && hour < 12) return 'утро';
+  if (hour >= 12 && hour < 17) return 'день';
+  if (hour >= 17 && hour < 22) return 'вечер';
+  if (hour >= 22) return 'поздний вечер';
+  return 'ночь';
+}
+
+function normalizeContextualItemTime(it, rawText, nowDate) {
+  if (!it || it.op === 'delete' || !it.startTime || !rawText) return it;
+  const low = String(rawText).toLowerCase();
+  const todayIso = fmtISO(nowDate);
+  if (it.date && it.date !== todayIso) return it;
+  if (/(?:^|[\s,;(])(утр(?:ом|а)|ноч(?:ью|и)|завтра|послезавтра)(?=$|[\s,;.!?)])/i.test(low)) return it;
+  // Respect explicit 24-hour / leading-zero time like "09:00" or "07:30"
+  if (/(?:^|[\s,;(])(?:в|с)\s+0\d(?::\d{2})?(?=$|[\s,;.!?)])/i.test(low)) return it;
+  const sm = toMins(it.startTime);
+  if (sm === null) return it;
+  const h1 = Math.floor(sm / 60);
+  const m1 = sm % 60;
+  if (h1 < 1 || h1 > 11) return it;
+  const nowH = Number(Utilities.formatDate(nowDate, TIMEZONE, 'H'));
+  const nowM = Number(Utilities.formatDate(nowDate, TIMEZONE, 'm'));
+  const nowMins = nowH * 60 + nowM;
+  const isNow = /(?:^|[\s,;(])сейчас(?=$|[\s,;.!?)])/i.test(low);
+  const isEvening = /(?:^|[\s,;(])вечер(?:ом|а)(?=$|[\s,;.!?)])/i.test(low);
+  const shouldShift = isEvening || ((isNow || sm < nowMins - 60) && (h1 + 12) * 60 + m1 >= nowMins - 90);
+  if (!shouldShift) return it;
+
+  const newStart = (h1 + 12) * 60 + m1;
+  const em = toMins(it.endTime);
+  let newEnd = null;
+  if (em !== null) {
+    const h2 = Math.floor(em / 60);
+    const m2 = em % 60;
+    if (h2 === 12 || (h2 === 0 && m2 === 0) || h2 === 24) {
+      newEnd = 23 * 60 + 59;
+    } else if (h2 >= 1 && h2 <= 11 && (h2 + 12) * 60 + m2 > newStart) {
+      newEnd = Math.min(23 * 60 + 59, (h2 + 12) * 60 + m2);
+    } else if (h2 >= 1 && h2 <= 5 && h1 + 12 >= 18) {
+      newEnd = 23 * 60 + 59;
+    } else if (em > newStart) {
+      newEnd = em;
+    } else {
+      newEnd = Math.min(23 * 60 + 59, newStart + Math.max(30, em - sm));
+    }
+  }
+  it.startTime = fromMins(newStart);
+  if (newEnd !== null) it.endTime = fromMins(newEnd);
+  return it;
+}
+
+function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText, memoryContext, dialogHistoryText) {
   if (!cfg || !cfg.geminiApiKey) return null;
 
   const todayIso = fmtISO(nowDate);
   const nowHHMM = fmtHHMM(nowDate);
+  const nowHour = Number(Utilities.formatDate(nowDate, TIMEZONE, 'H'));
+  const todLabel = getTimeOfDayLabelRu(nowHour);
   const dowNames = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'];
   const dowRu = dowNames[nowDate.getDay()];
 
   const sysPrompt =
-    'Ты — личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
-    'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + '.\n' +
+    'Ты — умный личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
+    'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + ' (' + todLabel + ').\n' +
     (memoryContext ? 'ДОЛГОСРОЧНАЯ ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ (люди, сленг, учёба, привычки — ОБЯЗАТЕЛЬНО учитывай при разборе!):\n' + memoryContext + '\n' : '') +
     (busySummary ? 'Ближайшие пары и занятые часы:\n' + busySummary + '\n' : '') +
     (existingContext ? 'УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ ПОЛЬЗОВАТЕЛЯ (используй их id для правок и удаления!):\n' + existingContext + '\n' : '') +
+    (dialogHistoryText ? 'НЕДАВНИЙ ДИАЛОГ С ПОЛЬЗОВАТЕЛЕМ (учитывай контекст переписки и уточнения вдогонку!):\n' + dialogHistoryText + '\n' : '') +
     (lastItemText ? 'ТОЛЬКО ЧТО ДОБАВЛЕНО/ИЗМЕНЕНО (если пользователь говорит "ой, не до 20 а до 21", "поменяй", "исправь", "перенеси", "отмени" — это про эту запись!):\n' + lastItemText + '\n' : '') +
     (replyText ? 'Пользователь ОТВЕТИЛ (reply) на сообщение бота:\n' + replyText + '\n' : '') +
     'Разбери входящее сообщение (текст или голосовое) и верни СТРОГО JSON:\n' +
     '{\n' +
     '  "transcript": "точный расшифрованный текст (если было голосовое, иначе исходный текст)",\n' +
+    '  "reply": "прямой короткий дружелюбный ответ на русском, ЕСЛИ пользователь задаёт вопрос о расписании/свободных окнах/памяти или болтает без добавления задач (иначе null)",\n' +
     '  "items": [\n' +
     '    {\n' +
     '      "op": "create" | "update" | "delete",\n' +
     '      "targetId": "точный id из списка УЖЕ СУЩЕСТВУЮЩИХ ЗАПИСЕЙ для update/delete, иначе null",\n' +
     '      "kind": "event" | "task" | "deadline" | "inbox",\n' +
-    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки, убери маркеры даты/времени)",\n' +
+    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки, убери маркеры даты/времени и слова-паразиты вроде сейчас/наверное)",\n' +
     '      "tag": "Учёба" | "Быт" | "Зал" | "Личное",\n' +
     '      "date": "YYYY-MM-DD" или null,\n' +
-    '      "startTime": "HH:MM" или null,\n' +
-    '      "endTime": "HH:MM" или null,\n' +
+    '      "startTime": "HH:MM" (строго 24-часовой формат!) или null,\n' +
+    '      "endTime": "HH:MM" (строго 24-часовой формат!) или null,\n' +
     '      "durationMins": 60,\n' +
     '      "size": "S" | "M" | "L",\n' +
     '      "location": "место или null",\n' +
@@ -2149,15 +2249,19 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
     '  "memoryDeletes": ["ключ или слово, которое пользователь попросил забыть"]\n' +
     '}\n' +
     'КРИТИЧЕСКИЕ ПРАВИЛА:\n' +
-    '1. ДОЛГОСРОЧНАЯ ПАМЯТЬ: Если пользователь говорит "запомни..." ИЛИ по ходу речи упоминает новый устойчивый факт о своей жизни (кто девушка/друг/преподаватель/мастер, значение сленга вроде "рубежка = 8 недель", привычные длительности дел, любимые места) — добавь это в memoryUpserts! Если сообщение ТОЛЬКО про запоминание/забывание без новой задачи — оставь items:[]. НЕ сохраняй в память разовые однодневные мелочи.\n' +
-    '2. ЗАБЫВАНИЕ: Если пользователь просит "забудь про..." / "удали из памяти..." — передавай в memoryDeletes ТОЧНЫЙ ключ из списка ДОЛГОСРОЧНОЙ ПАМЯТИ в именительном падеже (например, "Арина", а не "Арину").\n' +
-    '3. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: Если пользователь уточняет время/длительность/дату/название уже существующего события или задачи — ОБЯЗАТЕЛЬНО ставь op="update" и точный targetId! НИКОГДА не создавай дубль.\n' +
-    '4. УДАЛЕНИЕ: Если пользователь говорит "удали", "отмени", "убери", "не пойду на..." — ставь op="delete" и targetId.\n' +
-    '5. kind="event": записи, встречи, прогулки, стрижка, врач, гости, поездки с фиксированным временем (календарь, НЕ задача с галочкой).\n' +
-    '6. kind="deadline": учебные сдачи, рубежки, проекты, курсовые, макеты, экзамены с датой сдачи. Для M/L добавь 3-4 шага в subtasks.\n' +
-    '7. kind="task": гибкие дела с галочкой ("купить ватман", "вычертить разрез", "сходить в зал"). Если время не названо — оставь startTime:null и endTime:null.\n' +
-    '8. kind="inbox": ТОЛЬКО если человек явно просит сохранить мысль на потом без постановки в план.\n' +
-    '9. При op="update" сохраняй нетронутые поля (title, date, startTime) такими же, как в существующей записи.';
+    '1. ПОНИМАНИЕ 12-ЧАСОВОГО ВРЕМЕНИ И ТЕКУЩЕГО ЧАСА (ОЧЕНЬ ВАЖНО!): В русском разговоре числа 1–12 без "утра" и без ведущего нуля понимаются ПО ТЕКУЩЕМУ ВРЕМЕНИ (' + nowHHMM + ', ' + todLabel + ')!\n' +
+    '   • Если сейчас 22:32 (' + todLabel + ') и пользователь пишет "сейчас играю с 10 до 12" — это СТРОГО 22:00–23:59 (НИКОГДА не 10:00–12:00 утра!).\n' +
+    '   • Если сейчас 15:00 и говорят "в 7 зал" — это 19:00–20:00. Если сейчас 10:00 и говорят "встреча с 2 до 4" — это 14:00–16:00.\n' +
+    '   • Если явно сказано "завтра с 10 до 12" или "утром в 9" или "в 09:00" — оставляй утреннее время 10:00 / 09:00.\n' +
+    '   • Относительное время считай от ' + nowHHMM + ': "через полчаса", "через 30 минут", "через час", "сейчас ... на 2 часа".\n' +
+    '   • Всегда убирай из title слова "сейчас", "с 10 до 12", "наверное", "примерно" (например: "Пабг с Владом").\n' +
+    '2. ВОПРОСЫ И СВОБОДНЫЙ РАЗГОВОР: Если пользователь спрашивает ("когда я завтра свободен?", "что у меня на неделе?", "кто такой Влад?"), верни items:[] и полезный ответ в reply.\n' +
+    '3. ДОЛГОСРОЧНАЯ ПАМЯТЬ: Сохраняй устойчивые факты (люди, сленг, учёба, привычные длительности) в memoryUpserts. Разовые мелочи не сохраняй.\n' +
+    '4. ЗАБЫВАНИЕ: В memoryDeletes передавай ТОЧНЫЙ ключ из списка ДОЛГОСРОЧНОЙ ПАМЯТИ в именительном падеже.\n' +
+    '5. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: При уточнении времени/даты/названия существующей записи ставь op="update" и точный targetId.\n' +
+    '6. УДАЛЕНИЕ: При "удали", "отмени", "убери" ставь op="delete" и targetId.\n' +
+    '7. kind="event": встречи, прогулки, игры с друзьями, стрижка, врач, поездки с временем. kind="deadline": сдачи, рубежки, курсовые, проекты. kind="task": гибкие дела. kind="inbox": только явные идеи на потом.\n' +
+    '8. При op="update" сохраняй нетронутые поля существующей записи.';
 
   const parts = [{ text: sysPrompt }];
   if (audioBase64 && audioMime) {
@@ -2184,16 +2288,16 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
   const models =
     Array.isArray(cfg.geminiModels) && cfg.geminiModels.length
       ? cfg.geminiModels
-      : ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest'];
+      : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-lite-latest', 'gemini-flash-latest'];
 
   const bodyObj = {
     contents: [{ role: 'user', parts: parts }],
     generationConfig: {
       responseMimeType: 'application/json',
-      temperature: 0.1,
     },
   };
 
+  let lastErr = null;
   for (let i = 0; i < models.length; i++) {
     const modelName = String(models[i]).replace(/^models\//, '');
     const ep =
@@ -2208,7 +2312,20 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
         payload: JSON.stringify(bodyObj),
         muteHttpExceptions: true,
       });
-      if (resp.getResponseCode() !== 200) continue;
+      const code = resp.getResponseCode();
+      if (code !== 200) {
+        let reason = 'HTTP ' + code;
+        try {
+          const errJson = JSON.parse(resp.getContentText('UTF-8'));
+          if (errJson && errJson.error && errJson.error.message) {
+            reason = String(errJson.error.message).slice(0, 140);
+          }
+        } catch (_) {}
+        lastErr = { ok: false, code: code, reason: reason, model: modelName, at: new Date().toISOString() };
+        Logger.log('Gemini model ' + modelName + ' HTTP ' + code);
+        if (code === 402 || code === 401 || code === 403) break;
+        continue;
+      }
       const data = JSON.parse(resp.getContentText('UTF-8'));
       const rawOut =
         data &&
@@ -2221,18 +2338,23 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
       if (!rawOut) continue;
       const cleaned = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
       const parsed = JSON.parse(cleaned);
+      const hasReply = parsed && typeof parsed.reply === 'string' && parsed.reply.trim().length > 0;
       if (
         parsed &&
         ((Array.isArray(parsed.items) && parsed.items.length > 0) ||
           (Array.isArray(parsed.memoryUpserts) && parsed.memoryUpserts.length > 0) ||
-          (Array.isArray(parsed.memoryDeletes) && parsed.memoryDeletes.length > 0))
+          (Array.isArray(parsed.memoryDeletes) && parsed.memoryDeletes.length > 0) ||
+          hasReply)
       ) {
+        writeGeminiDiag({ ok: true, code: 200, model: modelName, at: new Date().toISOString() });
         return parsed;
       }
     } catch (e) {
+      lastErr = { ok: false, code: 0, reason: String(e).slice(0, 140), model: modelName, at: new Date().toISOString() };
       Logger.log('Gemini model ' + modelName + ' failed: ' + e);
     }
   }
+  if (lastErr) writeGeminiDiag(lastErr);
   return null;
 }
 
@@ -2271,6 +2393,7 @@ function prepareIncomingClassification(stateSnap, cfg, text, audioBase64, audioM
   const busySummary = buildCompactBusySummary(stateSnap, lessons, now);
   const existingContext = buildExistingItemsContext(stateSnap, todayIso);
   const memoryContext = buildMemoryContext(stateSnap);
+  const dialogHistoryText = formatTgDialogHistoryText();
   const aiRes = classifyWithGemini(
     cfg,
     text,
@@ -2281,7 +2404,8 @@ function prepareIncomingClassification(stateSnap, cfg, text, audioBase64, audioM
     existingContext,
     lastItemRaw,
     replyText || '',
-    memoryContext
+    memoryContext,
+    dialogHistoryText
   );
   return { aiRes: aiRes, icsInfo: icsInfo };
 }
@@ -2307,29 +2431,38 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     const busySummary = buildCompactBusySummary(state, lessons, now);
     const existingContext = buildExistingItemsContext(state, todayIso);
     const memoryContext = buildMemoryContext(state);
+    const dialogHistoryText = formatTgDialogHistoryText();
     aiRes = classifyWithGemini(
       cfg,
       text,
-      audioBase64,
+      audioB64,
       audioMime,
       now,
       busySummary,
       existingContext,
       lastItemRaw,
       replyText || '',
-      memoryContext
+      memoryContext,
+      dialogHistoryText
     );
   }
 
   let transcript = text || '';
   let items = [];
   let usedAi = false;
+  let aiReply = '';
   let memChanges = { saved: [], deleted: [] };
 
   if (aiRes) {
     usedAi = true;
     transcript = aiRes.transcript || text || '';
+    aiReply = typeof aiRes.reply === 'string' ? aiRes.reply.trim() : '';
     items = Array.isArray(aiRes.items) ? aiRes.items : [];
+    items.forEach(function (it) {
+      if (it && String(it.op || 'create').toLowerCase() === 'create') {
+        normalizeContextualItemTime(it, transcript || text || '', now);
+      }
+    });
     memChanges = applyMemoryUpdates(
       state,
       aiRes.memoryUpserts || [],
@@ -2355,7 +2488,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       },
     ];
   } else {
-    return { usedAi: false, transcript: '', placed: [] };
+    return { usedAi: false, transcript: '', placed: [], reply: '' };
   }
 
   const placed = [];
@@ -2909,6 +3042,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     usedAi: usedAi,
     transcript: transcript,
     placed: placed,
+    reply: aiReply,
     memorySaved: memChanges.saved,
     memoryDeleted: memChanges.deleted,
     memoryNotFound: memChanges.notFound || [],
@@ -3068,17 +3202,23 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
   const reToday = /(?:^|[\s,;(])сегодня(?=$|[\s,;.!?)])/i;
 
   let refDay = parseIsoLocalDay(fmtISO(nowDate));
+  let nowHour = Number(Utilities.formatDate(nowDate, TIMEZONE, 'H'));
+  let nowMin = Number(Utilities.formatDate(nowDate, TIMEZONE, 'm'));
   if (createdAtIso) {
     const cDt = new Date(createdAtIso);
     if (!isNaN(cDt.getTime())) {
       const cHour = Number(Utilities.formatDate(cDt, TIMEZONE, 'H'));
+      const cMin = Number(Utilities.formatDate(cDt, TIMEZONE, 'm'));
       const cIso = fmtISO(cDt);
       refDay = parseIsoLocalDay(cIso);
+      nowHour = cHour;
+      nowMin = cMin;
       if (cHour < 5 && reTomorrow.test(low)) {
         refDay = addDaysDate(refDay, -1);
       }
     }
   }
+  const nowMins = nowHour * 60 + nowMin;
 
   let targetDateIso = null;
   if (reDayAfter.test(low)) {
@@ -3139,40 +3279,152 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
     }
   }
 
+  const todayIsoNow = fmtISO(refDay);
+  const targetIsToday = !targetDateIso || targetDateIso === todayIsoNow;
+  const isMorning = /(?:^|[\s,;(])утр(?:ом|а)(?=$|[\s,;.!?)])/i.test(low);
+  const isDay = /(?:^|[\s,;(])дн(?:ём|ем|я)(?=$|[\s,;.!?)])/i.test(low);
+  const isEvening = /(?:^|[\s,;(])вечер(?:ом|а)(?=$|[\s,;.!?)])/i.test(low);
+  const isNight = /(?:^|[\s,;(])ноч(?:ью|и)(?=$|[\s,;.!?)])/i.test(low);
+  const isNow = /(?:^|[\s,;(])сейчас(?=$|[\s,;.!?)])/i.test(low);
+
+  let explicitDurMins = null;
+  const durMatch = low.match(
+    /(?:^|[\s,;(])на\s+(полтора\s+часа|полчаса|час|(\d+(?:[.,]\d+)?)\s*(ч(?:ас(?:а|ов)?)?|мин(?:ут[уы]?)?))(?=$|[\s,;.!?)])/i
+  );
+  if (durMatch) {
+    const rawDur = durMatch[1].toLowerCase();
+    if (rawDur.indexOf('полтора') === 0) explicitDurMins = 90;
+    else if (rawDur.indexOf('полчаса') === 0) explicitDurMins = 30;
+    else if (rawDur === 'час') explicitDurMins = 60;
+    else if (durMatch[2] && durMatch[3]) {
+      const dVal = Number(String(durMatch[2]).replace(',', '.'));
+      const dIsHours = String(durMatch[3]).indexOf('ч') === 0;
+      if (!isNaN(dVal) && dVal > 0) {
+        explicitDurMins = Math.max(15, Math.min(360, Math.round(dIsHours ? dVal * 60 : dVal)));
+      }
+    }
+  }
+
   let startTime = null;
   let endTime = null;
 
   const rangeMatch = low.match(/(?:(?:^|\s)с\s+)?(\d{1,2})(?:[:.\s](\d{2}))?\s*(?:до|[-–—])\s*(\d{1,2})(?:[:.\s](\d{2}))?(?=$|[\s,;.!?)])/);
   if (rangeMatch && (/(?:^|\s)с\s+\d/.test(low) || low.indexOf(':') !== -1)) {
-    const h1 = Number(rangeMatch[1]);
+    const rawH1 = rangeMatch[1];
+    const rawH2 = rangeMatch[3];
+    const hasLeadingZero1 = /^0\d$/.test(rawH1);
+    let h1 = Number(rawH1);
     const m1 = rangeMatch[2] ? Number(rangeMatch[2]) : 0;
-    const h2 = Number(rangeMatch[3]);
+    let h2 = Number(rawH2);
     const m2 = rangeMatch[4] ? Number(rangeMatch[4]) : 0;
     if (
       h1 >= 0 && h1 <= 23 &&
       m1 >= 0 && m1 <= 59 &&
-      h2 >= 0 && h2 <= 23 &&
-      m2 >= 0 && m2 <= 59 &&
-      h2 * 60 + m2 > h1 * 60 + m1
+      ((h2 >= 0 && h2 <= 23) || (h2 === 24 && m2 === 0)) &&
+      m2 >= 0 && m2 <= 59
     ) {
-      startTime = fromMins(h1 * 60 + m1);
-      endTime = fromMins(h2 * 60 + m2);
+      let startMins = h1 * 60 + m1;
+      let endMins = h2 === 24 ? 23 * 60 + 59 : h2 * 60 + m2;
+
+      if (isEvening && !isMorning && !hasLeadingZero1) {
+        if (h1 >= 1 && h1 <= 11) h1 += 12;
+        startMins = h1 * 60 + m1;
+        if (h2 === 12 && h1 >= 13) endMins = 23 * 60 + 59;
+        else if (h2 >= 1 && h2 <= 11) endMins = (h2 + 12) * 60 + m2;
+      } else if (isDay && !isMorning && !hasLeadingZero1) {
+        if (h1 >= 1 && h1 <= 6) h1 += 12;
+        startMins = h1 * 60 + m1;
+        if (h2 >= 1 && h2 <= 6) endMins = (h2 + 12) * 60 + m2;
+      } else if (
+        targetIsToday &&
+        !isMorning &&
+        !isNight &&
+        !hasLeadingZero1 &&
+        h1 >= 1 &&
+        h1 <= 11 &&
+        (isNow || startMins < nowMins - 60) &&
+        (h1 + 12) * 60 + m1 >= nowMins - 90
+      ) {
+        h1 += 12;
+        startMins = h1 * 60 + m1;
+        if (h2 === 12 || (h2 === 0 && m2 === 0) || h2 === 24) {
+          endMins = 23 * 60 + 59;
+        } else if (h2 >= 1 && h2 <= 11 && (h2 + 12) * 60 + m2 > startMins) {
+          endMins = (h2 + 12) * 60 + m2;
+        } else if (h2 >= 1 && h2 <= 5 && h1 >= 18) {
+          endMins = 23 * 60 + 59;
+        }
+      } else if (h1 >= 18 && h2 === 0 && m2 === 0) {
+        endMins = 23 * 60 + 59;
+      }
+
+      if (endMins > startMins) {
+        startTime = fromMins(startMins);
+        endTime = fromMins(Math.min(23 * 60 + 59, endMins));
+      }
     }
   }
 
   if (!startTime && !rangeMatch) {
     const atMatch = low.match(/(?:^|[\s,;(])в\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/i);
     if (atMatch) {
-      const hh = Number(atMatch[1]);
+      const rawHh = atMatch[1];
+      const hasLeadingZero = /^0\d$/.test(rawHh);
+      let hh = Number(rawHh);
       const mm = atMatch[2] ? Number(atMatch[2]) : 0;
       if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        if (isEvening && !isMorning && !hasLeadingZero && hh >= 1 && hh <= 11) {
+          hh += 12;
+        } else if (isDay && !isMorning && !hasLeadingZero && hh >= 1 && hh <= 6) {
+          hh += 12;
+        } else if (
+          targetIsToday &&
+          !isMorning &&
+          !isNight &&
+          !hasLeadingZero &&
+          hh >= 1 &&
+          hh <= 11 &&
+          (isNow || hh * 60 + mm < nowMins - 60) &&
+          (hh + 12) * 60 + mm >= nowMins - 90
+        ) {
+          hh += 12;
+        }
         const startM = hh * 60 + mm;
-        const endM = Math.min(23 * 60 + 59, startM + 60);
+        const dur = explicitDurMins !== null ? explicitDurMins : 60;
+        const endM = Math.min(23 * 60 + 59, startM + dur);
         if (endM - startM >= 5) {
           startTime = fromMins(startM);
           endTime = fromMins(endM);
         }
       }
+    }
+  }
+
+  if (!startTime && !rangeMatch && targetIsToday) {
+    const relMatch = low.match(
+      /(?:^|[\s,;(])через\s+(полтора\s+часа|полчаса|час|(\d+(?:[.,]\d+)?)\s*(ч(?:ас(?:а|ов)?)?|мин(?:ут[уы]?)?))(?=$|[\s,;.!?)])/i
+    );
+    if (relMatch) {
+      let delta = 0;
+      const rw = relMatch[1].toLowerCase();
+      if (rw.indexOf('полтора') === 0) delta = 90;
+      else if (rw.indexOf('полчаса') === 0) delta = 30;
+      else if (rw === 'час') delta = 60;
+      else if (relMatch[2] && relMatch[3]) {
+        const rVal = Number(String(relMatch[2]).replace(',', '.'));
+        if (!isNaN(rVal) && rVal > 0) {
+          delta = Math.round(String(relMatch[3]).indexOf('ч') === 0 ? rVal * 60 : rVal);
+        }
+      }
+      if (delta > 0 && nowMins + delta <= 23 * 60 + 54) {
+        const sM = nowMins + delta;
+        const dur = explicitDurMins !== null ? explicitDurMins : 60;
+        startTime = fromMins(sM);
+        endTime = fromMins(Math.min(23 * 60 + 59, sM + dur));
+      }
+    } else if (isNow && explicitDurMins !== null && nowMins <= 23 * 60 + 54) {
+      startTime = fromMins(nowMins);
+      endTime = fromMins(Math.min(23 * 60 + 59, nowMins + explicitDurMins));
     }
   }
 
@@ -3187,8 +3439,16 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
 
   let cleanTitle = text
     .replace(/(?:^|\s)#(учёба|учеба|зал|быт|личное)(?=$|\s)/gi, ' ')
-    .replace(/(?:^|\s)(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}(?:[:.\s]\d{2})?(?=$|[\s,;.!?)])/gi, ' ')
-    .replace(/(?:^|\s)в\s+\d{1,2}(?:[:.\s]\d{2})(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)(сегодня|завтра|послезавтра)\s+(?:(?:утром|днём|днем|вечером|ночью)\s+)?(?:с\s+\d{1,2}(?:[:.\s]\d{2})?\s*(?:до|[-–—])\s*\d{1,2}(?:[:.\s]\d{2})?|в\s+\d{1,2}(?:[:.\s]\d{2})?(?:\s*ч(?:ас(?:а|ов)?)?)?)(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)(?:с\s+)?\d{1,2}(?:[:.\s]\d{2})?\s*(?:до|[-–—])\s*\d{1,2}(?:[:.\s]\d{2})?(?=$|[\s,;.!?)])/gi, function (m) {
+      return m.toLowerCase().indexOf('с ') !== -1 || m.indexOf(':') !== -1 ? ' ' : m;
+    })
+    .replace(/(?:^|\s)в\s+\d{1,2}(?:[:.\s]\d{2})?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)через\s+(?:полтора\s+часа|полчаса|час|\d+(?:[.,]\d+)?\s*(?:ч(?:ас(?:а|ов)?)?|мин(?:ут[уы]?)?))(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)на\s+(?:полтора\s+часа|полчаса|час|\d+(?:[.,]\d+)?\s*(?:ч(?:ас(?:а|ов)?)?|мин(?:ут[уы]?)?))(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/(?:^|\s)(?:утром|днём|днем|вечером|ночью)(?=$|[\s,;.!?)])/gi, ' ')
+    .replace(/^\s*(?:сейчас\s+я|я\s+сейчас|сейчас)\s+/i, '')
+    .replace(/\s+(?:наверное|наверно|примерно|вроде)(?=$|[.!?,;])/gi, '')
     .replace(/^\s*(дедлайн\s*[:—-]?\s*)/i, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -4577,6 +4837,12 @@ function handleTelegramUpdate(upd, cfg) {
     (res.memoryNotFound && res.memoryNotFound.length > 0);
 
   if ((!res.placed || !res.placed.length) && !hasMemChanges) {
+    if (res.reply) {
+      appendTgDialogHistory('user', res.transcript || inputText);
+      appendTgDialogHistory('bot', res.reply);
+      tgSend(token, chatId, res.reply, null);
+      return;
+    }
     tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
     return;
   }
@@ -4586,6 +4852,9 @@ function handleTelegramUpdate(upd, cfg) {
     replyLines.push('🖼 _Распознано с фото_\n');
   } else if (audioB64 && res.transcript) {
     replyLines.push('🎙 _«' + res.transcript + '»_\n');
+  }
+  if (res.reply) {
+    replyLines.push(res.reply);
   }
 
   (res.placed || []).forEach(function (p) {
@@ -4649,11 +4918,30 @@ function handleTelegramUpdate(upd, cfg) {
     replyLines.push('🤔 *Не нашёл в памяти:* ' + res.memoryNotFound.join(', '));
   }
 
+  if (!res.usedAi) {
+    const gDiag = readGeminiDiag();
+    if (gDiag && (gDiag.code === 402 || gDiag.code === 401 || gDiag.code === 403)) {
+      const warnCache = CacheService.getScriptCache();
+      if (!warnCache.get('tg_ai_warn_402_v1')) {
+        warnCache.put('tg_ai_warn_402_v1', '1', 21600);
+        replyLines.push(
+          gDiag.code === 402
+            ? '_⚠️ ИИ-режим временно недоступен (HTTP 402: закончились кредиты AI Studio). Сработал умный офлайн-разбор._'
+            : '_⚠️ ИИ-режим временно недоступен (HTTP ' + gDiag.code + '). Сработал умный офлайн-разбор._'
+        );
+      }
+    }
+  }
+
+  const finalText = replyLines.join('\n\n');
+  appendTgDialogHistory('user', res.transcript || inputText);
+  appendTgDialogHistory('bot', finalText);
+
   const kb =
     res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete' && res.placed[0].op !== 'not_found'
       ? buildItemQuickActionsKeyboard(res.placed[0])
       : null;
-  tgSend(token, chatId, replyLines.join('\n\n'), kb);
+  tgSend(token, chatId, finalText, kb);
 }
 
 /**

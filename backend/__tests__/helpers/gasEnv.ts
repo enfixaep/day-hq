@@ -9,6 +9,8 @@ export interface GasEnvOptions {
   failIcloud?: boolean;
   disableTelegram?: boolean;
   failGemini?: boolean;
+  now?: number;
+  onFetch?: (url: string, opts: { method?: string; payload?: string }) => { code: number; body: string } | null;
 }
 
 export function createGasEnv(opts: GasEnvOptions = {}) {
@@ -59,9 +61,23 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     geminiApiKey: opts.failGemini ? 'bad-key' : 'test-gemini-key',
   };
 
+  const BaseDate = Date;
+  const FakeDate = opts.now
+    ? class extends BaseDate {
+        constructor(...args: unknown[]) {
+          if (args.length === 0) super(opts.now as number);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          else super(...(args as [any]));
+        }
+        static now() {
+          return opts.now as number;
+        }
+      }
+    : Date;
+
   const sandbox: Record<string, unknown> = {
     console,
-    Date,
+    Date: FakeDate,
     Math,
     JSON,
     Object,
@@ -155,6 +171,9 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
         if (fmt === 'H') {
           return String(Number(hr));
         }
+        if (fmt === 'm') {
+          return String(Number(parts.minute));
+        }
         if (fmt === 'yyyy-MM-dd-HH-mm-ss') {
           return `${parts.year}-${parts.month}-${parts.day}-${hr}-${parts.minute}-${parts.second}`;
         }
@@ -195,6 +214,25 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     UrlFetchApp: {
       fetch: (url: string, fetchOpts?: { method?: string; payload?: string }) => {
         const u = String(url);
+        if (opts.onFetch) {
+          const custom = opts.onFetch(u, fetchOpts || {});
+          if (custom) {
+            if (u.includes('api.telegram.org')) {
+              const method = u.split('/').pop() || '';
+              const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
+              tgCalls.push({ method, payload });
+            }
+            if (u.includes('generativelanguage.googleapis.com')) {
+              const payload = fetchOpts?.payload ? JSON.parse(fetchOpts.payload) : {};
+              geminiCalls.push({ url: u, payload });
+            }
+            return {
+              getResponseCode: () => custom.code,
+              getContentText: () => custom.body,
+              getAllHeaders: () => ({}),
+            };
+          }
+        }
         if (u.includes('api.telegram.org')) {
           if (lockHeld) tgCallsWhileLocked++;
           const method = u.split('/').pop() || '';

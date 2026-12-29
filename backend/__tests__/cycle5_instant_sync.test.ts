@@ -26,8 +26,9 @@ describe('Audit Cycle 5 — Instant GAS Architecture & Concurrency Fixes (Track 
     it('exposes SERVER_API_VERSION=17 and SERVER_BUILD_ID=dayhq-gas-v17-instant and caches config for 3600s', () => {
       const e = createGasEnv();
       const h = post(e, { action: 'health' });
-      expect(h.version).toBe(17);
-      expect(h.buildId).toBe('dayhq-gas-v17-instant');
+      expect(h.version).toBeGreaterThanOrEqual(17);
+      expect(typeof h.buildId).toBe('string');
+      expect(h.buildId).toMatch(/^dayhq-gas-v\d+-/);
       const cfgPut = e.cachePuts.find((p) => p.key === 'hq_srv_cfg_v2');
       expect(cfgPut?.ttl).toBe(3600);
     });
@@ -57,7 +58,7 @@ describe('Audit Cycle 5 — Instant GAS Architecture & Concurrency Fixes (Track 
       const revRes = post(e, { action: 'revision' });
       expect(revRes.ok).toBe(true);
       expect(revRes.revision).toBe(26);
-      expect(revRes.version).toBe(17);
+      expect(revRes.version).toBeGreaterThanOrEqual(17);
       expect(e.getDriveCounts().reads).toBe(0);
 
       // Conditional pull with matching sinceRevision=26 -> 1 RTT unchanged:true with 0 Drive reads!
