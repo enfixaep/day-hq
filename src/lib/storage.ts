@@ -1,4 +1,5 @@
 import { createInitialState } from '../defaults';
+import { IDB_SCHEMA_VERSION } from '../core/contracts';
 import { normalizeStatePure } from '../core/merge';
 import { CloudHealthReport, CloudSettings, HQState, LessonBlock } from '../types';
 
@@ -7,6 +8,7 @@ const SETTINGS_KEY = 'day_hq_settings_v1';
 const DIRTY_KEY = 'day_hq_dirty_v1';
 const IDB_NAME = 'day_hq_idb';
 const IDB_STORE = 'kv';
+const IDB_V2_STORE = 'hq_v2';
 
 const DEFAULT_ENDPOINT_URL =
   'https://script.google.com/macros/s/AKfycbwD7Xri7bpg1z56qt7gVUrAKJhlobIS5yViGVX9J_ElvtjB88SD1x-x-NNrtY5a6oap/exec';
@@ -15,10 +17,14 @@ function openIDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, IDB_SCHEMA_VERSION);
       req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
-          req.result.createObjectStore(IDB_STORE);
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_V2_STORE)) {
+          db.createObjectStore(IDB_V2_STORE);
         }
       };
       req.onsuccess = () => resolve(req.result);

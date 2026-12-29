@@ -174,4 +174,47 @@ describe('localRepo v1 -> v2 migration, persistence & privacy', () => {
       expect(c.body).toContain('super-secret-token-123');
     }
   });
+
+  it('opens day_hq_idb with IDB_SCHEMA_VERSION (v2) in storage.ts and creates both kv and hq_v2 stores', async () => {
+    const opened: Array<{ name: string; version?: number }> = [];
+    const createdStores: string[] = [];
+    const origIdb = globalThis.indexedDB;
+    try {
+      (globalThis as unknown as { indexedDB: unknown }).indexedDB = {
+        open: (name: string, version?: number) => {
+          opened.push({ name, version });
+          const req: Record<string, unknown> = {
+            result: {
+              objectStoreNames: { contains: () => false },
+              createObjectStore: (s: string) => {
+                createdStores.push(s);
+              },
+              transaction: () => ({
+                objectStore: () => ({
+                  get: () => {
+                    const r: Record<string, unknown> = { result: null };
+                    queueMicrotask(() => (r.onsuccess as (() => void) | undefined)?.());
+                    return r;
+                  },
+                }),
+              }),
+            },
+          };
+          queueMicrotask(() => {
+            (req.onupgradeneeded as (() => void) | undefined)?.();
+            (req.onsuccess as (() => void) | undefined)?.();
+          });
+          return req;
+        },
+      };
+      const { recoverFromIndexedDB } = await import('../../lib/storage');
+      await recoverFromIndexedDB();
+      expect(opened.length).toBeGreaterThan(0);
+      expect(opened[0]).toEqual({ name: 'day_hq_idb', version: 2 });
+      expect(createdStores).toContain('kv');
+      expect(createdStores).toContain('hq_v2');
+    } finally {
+      (globalThis as unknown as { indexedDB: unknown }).indexedDB = origIdb;
+    }
+  });
 });
