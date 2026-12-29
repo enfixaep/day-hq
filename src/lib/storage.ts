@@ -13,11 +13,19 @@ const IDB_V2_STORE = 'hq_v2';
 const DEFAULT_ENDPOINT_URL =
   'https://script.google.com/macros/s/AKfycbwD7Xri7bpg1z56qt7gVUrAKJhlobIS5yViGVX9J_ElvtjB88SD1x-x-NNrtY5a6oap/exec';
 
+let cachedIdbFactory: IDBFactory | null = null;
+let cachedIdbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openIDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (cachedIdbPromise && cachedIdbFactory === indexedDB) {
+    return cachedIdbPromise;
+  }
+  const factory = indexedDB;
+  cachedIdbFactory = factory;
+  const promise = new Promise<IDBDatabase | null>((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, IDB_SCHEMA_VERSION);
+      const req = factory.open(IDB_NAME, IDB_SCHEMA_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
@@ -27,12 +35,39 @@ function openIDB(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_V2_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        const clearCache = () => {
+          if (cachedIdbPromise === promise) {
+            cachedIdbPromise = null;
+          }
+        };
+        try {
+          db.onclose = clearCache;
+          db.onversionchange = () => {
+            clearCache();
+            try {
+              db.close();
+            } catch {
+              // ignore
+            }
+          };
+        } catch {
+          // ignore mocked IDB without event properties
+        }
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (cachedIdbPromise === promise) cachedIdbPromise = null;
+        resolve(null);
+      };
     } catch {
+      if (cachedIdbPromise === promise) cachedIdbPromise = null;
       resolve(null);
     }
   });
+  cachedIdbPromise = promise;
+  return promise;
 }
 
 async function idbSet(key: string, value: unknown): Promise<void> {
@@ -70,7 +105,7 @@ async function idbGet<T>(key: string): Promise<T | null> {
  * via URL fragment (never sent over HTTP) for instant zero-setup sign-in,
  * immediately stripping the hash from window.location.
  */
-function consumeUrlHashAuth(): string | null {
+export function consumeUrlHashAuth(): string | null {
   if (typeof window === 'undefined' || !window.location.hash) return null;
   try {
     const hash = window.location.hash.slice(1);
@@ -226,6 +261,7 @@ export function normalizeState(s: Partial<HQState>): HQState {
 
 export interface RemoteSyncResponse {
   ok: boolean;
+  unchanged?: boolean;
   retry?: boolean;
   code?: string;
   requireResync?: boolean;
@@ -235,6 +271,7 @@ export interface RemoteSyncResponse {
   revision?: number;
   confirmedOpIds?: string[];
   pendingIcloudCount?: number;
+  deadLetterIcloudCount?: number;
   usedAi?: boolean;
   deduped?: boolean;
   error?: string;
@@ -249,7 +286,7 @@ export interface RemoteSyncResponse {
     title?: string;
     matches?: number;
     icloudOk?: boolean;
-    icloudStatus?: 'saved_local' | 'saved_hq' | 'pending_icloud' | 'in_calendar' | 'failed_icloud';
+    icloudStatus?: 'saved_local' | 'saved_hq' | 'pending' | 'pending_icloud' | 'in_calendar' | 'failed_icloud';
   }>;
 }
 
@@ -305,14 +342,24 @@ export async function retryCloudIcloudFailed(
   };
 }
 
-export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
+export async function pullCloudState(
+  settings: CloudSettings,
+  opts?: { sinceRevision?: number; forceRefreshIcs?: boolean }
+): Promise<RemoteSyncResponse> {
+  const payload: Record<string, unknown> = {
+    action: 'pull',
+    key: settings.secretKey.trim(),
+  };
+  if (typeof opts?.sinceRevision === 'number' && opts.sinceRevision > 0) {
+    payload.sinceRevision = opts.sinceRevision;
+  }
+  if (opts?.forceRefreshIcs) {
+    payload.forceRefreshIcs = true;
+  }
   const res = await fetch(settings.endpointUrl.trim(), {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      action: 'pull',
-      key: settings.secretKey.trim(),
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
@@ -403,52 +450,4 @@ export async function sendTestTelegramReminder(
     throw new Error(`HTTP ${res.status}`);
   }
   return (await res.json()) as { ok: boolean; error?: string };
-}
-
-export async function syncEventToICloud(
-  settings: CloudSettings,
-  event: {
-    icloudUid: string;
-    title: string;
-    date: string;
-    startTime: string;
-    endTime: string;
-    location?: string;
-    description?: string;
-  }
-): Promise<void> {
-  if (!settings.endpointUrl || !settings.secretKey || !navigator.onLine) return;
-  try {
-    await fetch(settings.endpointUrl.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'icloud.syncEvent',
-        key: settings.secretKey.trim(),
-        event,
-      }),
-    });
-  } catch {
-    // non-blocking background iCloud sync
-  }
-}
-
-export async function deleteEventFromICloud(
-  settings: CloudSettings,
-  icloudUid: string
-): Promise<void> {
-  if (!settings.endpointUrl || !settings.secretKey || !navigator.onLine || !icloudUid) return;
-  try {
-    await fetch(settings.endpointUrl.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'icloud.deleteEvent',
-        key: settings.secretKey.trim(),
-        icloudUid,
-      }),
-    });
-  } catch {
-    // non-blocking background iCloud delete
-  }
 }

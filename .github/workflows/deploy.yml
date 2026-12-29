@@ -3,35 +3,70 @@ name: Deploy Day HQ PWA to GitHub Pages
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Secret and local-file hygiene guard
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+
+          const tracked = execFileSync('git', ['ls-files'], { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .filter(Boolean);
+          const forbiddenFiles = tracked.filter((f) =>
+            /(?:^|\/).*\.local(?:\.|$)|^backend\/hq-state\.json$/.test(f)
+          );
+          if (forbiddenFiles.length) {
+            console.error('Tracked local/private files:', forbiddenFiles);
+            process.exit(1);
+          }
+          const patterns = [
+            ['Google API key', /AIza[0-9A-Za-z_-]{20,}/],
+            ['Telegram bot token', /(?<![A-Za-z0-9_])\d{8,10}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/],
+            ['Published iCloud CalDAV URL', /p\d+-caldav\.icloud\.com\/published/i],
+            ['GitHub PAT', /(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/],
+            ['Private key block', /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/],
+          ];
+          for (const f of tracked) {
+            if (!/\.(ts|tsx|js|mjs|cjs|gs|json|html|yml|yaml|cs|py|md)$/.test(f)) continue;
+            const txt = fs.readFileSync(f, 'utf8');
+            for (const [label, rx] of patterns) {
+              if (rx.test(txt)) {
+                console.error(`Secret guard tripped: ${label} in ${f}`);
+                process.exit(1);
+              }
+            }
+          }
+          console.log(`Hygiene guard PASSED (${tracked.length} tracked files checked)`);
+          EOF
 
       - name: Run tests, verify GAS & build PWA
         run: |
@@ -40,10 +75,25 @@ jobs:
           npm run build
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./dist
 
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact metadata propagation
+        run: sleep 3
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

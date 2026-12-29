@@ -54,7 +54,7 @@ import {
   saveRestoredIdsSync,
 } from '../core/localRepo';
 import {
-  checkCloudRevision,
+  consumeUrlHashAuth,
   extractSecretKey,
   isLocalDirty,
   loadCloudSettings,
@@ -68,6 +68,81 @@ import {
   sendTestTelegramReminder,
   smartAddCloudItem,
 } from '../lib/storage';
+
+export const LOCAL_PUSH_DEBOUNCE_MS = 180;
+export const ACTIVE_POLL_INTERVAL_MS = 8000;
+export const IDLE_POLL_INTERVAL_MS = 20000;
+export const ACTIVE_INTERACTION_WINDOW_MS = 180000;
+
+export function computeNextPollDelayMs(
+  isVisible: boolean,
+  msSinceInteraction: number
+): number | null {
+  if (!isVisible) return null;
+  return msSinceInteraction < ACTIVE_INTERACTION_WINDOW_MS
+    ? ACTIVE_POLL_INTERVAL_MS
+    : IDLE_POLL_INTERVAL_MS;
+}
+
+export function shouldMarkSyncedAfterPush(
+  allBatchConfirmed: boolean,
+  remainingForConn: number,
+  seqUnchanged: boolean
+): boolean {
+  return allBatchConfirmed && remainingForConn === 0 && seqUnchanged;
+}
+
+export interface OptimisticQuickEntry {
+  reqId: string;
+  task?: ScheduledTask;
+  inbox?: InboxItem;
+}
+
+export function buildOptimisticQuickEntry(
+  reqId: string,
+  text: string,
+  tag: TaskTag,
+  currentState: HQState,
+  nowIso: string
+): OptimisticQuickEntry {
+  const parsed = parseNaturalRussianTask(text, nowIso, tag);
+  const targetDate = parsed.date || todayISO();
+  const allCal = getUnifiedCalendarEvents(currentState);
+  const slot =
+    parsed.startTime && parsed.endTime
+      ? { date: targetDate, startTime: parsed.startTime, endTime: parsed.endTime }
+      : findNextSlot(targetDate, allCal, currentState.tasks, 60);
+  const optId = `opt-${reqId}`;
+  if (!slot) {
+    return {
+      reqId,
+      inbox: {
+        id: optId,
+        text,
+        tag: parsed.tag,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        source: 'pwa',
+      },
+    };
+  }
+  return {
+    reqId,
+    task: {
+      id: optId,
+      title: parsed.title,
+      tag: parsed.tag,
+      date: slot.date,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      done: false,
+      subtasks: [],
+      icloudSyncStatus: 'pending_icloud',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  };
+}
 
 function uid(prefix: string): string {
   const uuid =
@@ -107,6 +182,7 @@ export function useHQStore() {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => initialRecordRef.current!.lastSyncedAt);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
+  const [optimisticItems, setOptimisticItems] = useState<OptimisticQuickEntry[]>([]);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -126,6 +202,10 @@ export function useHQStore() {
   const ackedOpIdsRef = useRef<string[]>((initialRecordRef.current!.ackedOpIds || []).slice());
   const lastSyncedAtRef = useRef<string | null>(lastSyncedAt);
   lastSyncedAtRef.current = lastSyncedAt;
+  const pendingIcloudCountRef = useRef<number>(0);
+  const deadLetterIcloudCountRef = useRef<number>(0);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+  const lastInteractionAtRef = useRef<number>(Date.now());
   const pushTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const mutationSeqRef = useRef(0);
@@ -138,6 +218,19 @@ export function useHQStore() {
   const nextAutoPushAtRef = useRef(0);
   const nextPollAllowedAtRef = useRef(0);
   const schedulePushRef = useRef<(s: HQState, delayMs?: number) => void>(() => {});
+  const updateCloudSettingsRef = useRef<(patch: Partial<CloudSettings>) => void>(() => {});
+
+  const postTabSyncMessage = useCallback((connectionId: string, localSeq: number) => {
+    try {
+      broadcastChannelRef.current?.postMessage({
+        type: 'hq_tab_sync',
+        connectionId,
+        localSeq,
+      });
+    } catch {
+      // ignore BroadcastChannel errors in restricted contexts
+    }
+  }, []);
 
   const recordDiagnostic = useCallback((opId: string, code: string, durationMs: number) => {
     const ev = buildDiagnosticEvent(opId, code, durationMs, pendingOpsRef.current);
@@ -193,15 +286,6 @@ export function useHQStore() {
   type UndoAction = {
     restore: UndoRestoreTarget;
     removeInboxId?: string;
-    restoreICloud?: {
-      icloudUid: string;
-      title: string;
-      date: string;
-      startTime: string;
-      endTime: string;
-      location?: string;
-      description?: string;
-    };
   };
 
   const undoActionRef = useRef<UndoAction | null>(null);
@@ -222,7 +306,18 @@ export function useHQStore() {
     undoActionRef.current = null;
   }, []);
 
-  const calendarEvents = useMemo(() => getUnifiedCalendarEvents(state), [state]);
+  const visibleState = useMemo<HQState>(() => {
+    if (optimisticItems.length === 0) return state;
+    const extraTasks = optimisticItems.map((o) => o.task).filter((t): t is ScheduledTask => Boolean(t));
+    const extraInbox = optimisticItems.map((o) => o.inbox).filter((i): i is InboxItem => Boolean(i));
+    return {
+      ...state,
+      tasks: extraTasks.length ? [...state.tasks, ...extraTasks] : state.tasks,
+      inbox: extraInbox.length ? [...extraInbox, ...state.inbox] : state.inbox,
+    };
+  }, [state, optimisticItems]);
+
+  const calendarEvents = useMemo(() => getUnifiedCalendarEvents(visibleState), [visibleState]);
 
   useEffect(() => {
     const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
@@ -357,6 +452,7 @@ export function useHQStore() {
       if (typeof BroadcastChannel !== 'undefined') {
         bc = new BroadcastChannel('day_hq_tabs_v2');
         bc.onmessage = () => syncFromSiblingTab();
+        broadcastChannelRef.current = bc;
       }
     } catch {
       bc = null;
@@ -364,12 +460,26 @@ export function useHQStore() {
 
     return () => {
       window.removeEventListener('storage', onStorage);
+      if (broadcastChannelRef.current === bc) {
+        broadcastChannelRef.current = null;
+      }
       try {
         bc?.close();
       } catch {
         // ignore
       }
     };
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const hashKey = consumeUrlHashAuth();
+      if (hashKey && hashKey !== settingsRef.current.secretKey) {
+        updateCloudSettingsRef.current({ secretKey: hashKey });
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
   useEffect(() => {
@@ -523,10 +633,18 @@ export function useHQStore() {
         isDemoRef.current = false;
         stateRef.current = nextState;
         conflictsRef.current = nextConflicts;
+        const remainingForConn = remainingOps.filter(
+          (op) => op.connectionId === activeConnId
+        ).length;
+        const markSynced = shouldMarkSyncedAfterPush(
+          allBatchConfirmed,
+          remainingForConn,
+          mutationSeqRef.current === seqAtStart
+        );
         if (allBatchConfirmed) {
           lastSyncedAtRef.current = syncedNow;
           setLastSyncedAt(syncedNow);
-          setSyncStatus('synced');
+          setSyncStatus(markSynced ? 'synced' : 'syncing');
           backoffStepRef.current = 0;
           staleStreakRef.current = 0;
           autoRetryPausedRef.current = false;
@@ -568,19 +686,7 @@ export function useHQStore() {
           setConflicts(c.conflicts);
         }
         if (confirmedSet.size > 0 || confirmedRestoredSet.size > 0) {
-          try {
-            if (typeof BroadcastChannel !== 'undefined') {
-              const bc = new BroadcastChannel('day_hq_tabs_v2');
-              bc.postMessage({
-                type: 'hq_tab_sync',
-                connectionId: activeConnId,
-                localSeq: localSeqRef.current,
-              });
-              bc.close();
-            }
-          } catch {
-            // ignore BroadcastChannel errors in restricted contexts
-          }
+          postTabSyncMessage(activeConnId, localSeqRef.current);
         }
         recordDiagnostic(
           batchOpIds[0] || 'push',
@@ -607,12 +713,12 @@ export function useHQStore() {
             !autoRetryPausedRef.current &&
             Date.now() >= nextAutoPushAtRef.current
           ) {
-            schedulePushRef.current(stateRef.current);
+            schedulePushRef.current(stateRef.current, 0);
           }
         }
       }
     },
-    [persistCurrent, recordDiagnostic]
+    [persistCurrent, postTabSyncMessage, recordDiagnostic]
   );
 
   const schedulePush = useCallback(
@@ -632,7 +738,7 @@ export function useHQStore() {
       const waitMs =
         delayMs !== undefined
           ? Math.max(0, delayMs)
-          : Math.max(380, nextAutoPushAtRef.current - Date.now());
+          : Math.max(LOCAL_PUSH_DEBOUNCE_MS, nextAutoPushAtRef.current - Date.now());
       pushTimerRef.current = window.setTimeout(() => {
         void flushPush(nextState, cfg);
       }, waitMs);
@@ -645,6 +751,7 @@ export function useHQStore() {
   // Rebase synchronously against live localStorage so concurrent offline tabs never overwrite each other (A1).
   const mutate = useCallback(
     (updater: (prev: HQState) => HQState, meta?: { restoredEntityId?: string }) => {
+      lastInteractionAtRef.current = Date.now();
       mutationSeqRef.current += 1;
       staleStreakRef.current = 0;
       autoRetryPausedRef.current = false;
@@ -737,22 +844,19 @@ export function useHQStore() {
       setPendingOps(nextOps);
       setConflicts(baseConflicts);
       void persistCurrent(next, nextOps, baseRestored, baseConflicts, lastSyncedAtRef.current, activeConnId);
-      try {
-        if (typeof BroadcastChannel !== 'undefined') {
-          const bc = new BroadcastChannel('day_hq_tabs_v2');
-          bc.postMessage({ type: 'hq_tab_sync', connectionId: activeConnId, localSeq: localSeqRef.current });
-          bc.close();
-        }
-      } catch {
-        // ignore BroadcastChannel errors in restricted contexts
-      }
+      postTabSyncMessage(activeConnId, localSeqRef.current);
       schedulePush(next);
     },
-    [persistCurrent, schedulePush]
+    [persistCurrent, postTabSyncMessage, schedulePush]
   );
 
   const syncNow = useCallback(
-    async (overrideSettings?: CloudSettings, pullOnly = false, force = true) => {
+    async (
+      overrideSettings?: CloudSettings,
+      pullOnly = false,
+      force = true,
+      conditional = false
+    ) => {
       const cfg = overrideSettings ?? settingsRef.current;
       if (!cfg.endpointUrl || !cfg.secretKey) {
         setSyncStatus('local');
@@ -784,22 +888,16 @@ export function useHQStore() {
         restoredIdsRef.current.length > 0 ||
         isLocalDirty();
 
-      if (!force && !pullOnly && !hasPending()) {
-        if (Date.now() < nextPollAllowedAtRef.current) return;
-        try {
-          const revResp = await checkCloudRevision(cfg);
-          if (computeConnectionId(settingsRef.current.endpointUrl) !== activeConnId) return;
-          if (revResp.ok && typeof revResp.revision === 'number' && revResp.revision === serverRevisionRef.current) {
-            lastWakeSyncRef.current = Date.now();
-            backoffStepRef.current = 0;
-            return;
-          }
-        } catch {
-          // fall through to standard pull/error handling
-        }
+      const useConditionalPull =
+        !pullOnly && !hasPending() && !isDemoRef.current && (!force || conditional);
+
+      if (!force && !pullOnly && !hasPending() && Date.now() < nextPollAllowedAtRef.current) {
+        return;
       }
 
-      setSyncStatus('syncing');
+      if (force || hasPending()) {
+        setSyncStatus('syncing');
+      }
       setSyncError(null);
       const startedAt = Date.now();
       try {
@@ -813,12 +911,32 @@ export function useHQStore() {
         }
         pullInFlightRef.current = true;
         try {
-          const resp = await pullCloudState(cfg);
+          const pullOpts =
+            useConditionalPull && serverRevisionRef.current > 0
+              ? { sinceRevision: serverRevisionRef.current }
+              : undefined;
+          const resp = await pullCloudState(cfg, pullOpts);
           if (computeConnectionId(settingsRef.current.endpointUrl) !== activeConnId) {
             return;
           }
           if (!resp.ok) {
             throw new Error(resp.error || 'Неверный ключ или URL');
+          }
+          if (typeof resp.pendingIcloudCount === 'number') {
+            pendingIcloudCountRef.current = resp.pendingIcloudCount;
+          }
+          if (typeof resp.deadLetterIcloudCount === 'number') {
+            deadLetterIcloudCountRef.current = resp.deadLetterIcloudCount;
+          }
+          if (resp.unchanged === true) {
+            if (typeof resp.revision === 'number') {
+              serverRevisionRef.current = resp.revision;
+            }
+            backoffStepRef.current = 0;
+            nextPollAllowedAtRef.current = 0;
+            setSyncStatus(hasPending() ? 'syncing' : 'synced');
+            recordDiagnostic('pull', 'PULL_UNCHANGED', Date.now() - startedAt);
+            return;
           }
           if (resp.state) {
             const remote = normalizeState({
@@ -880,14 +998,62 @@ export function useHQStore() {
         isLocalDirty();
       // Pull-first ONLY for untouched demo database with zero pending user ops
       const pullFirst = isDemoRef.current && !hasPending;
-      void syncNow(undefined, pullFirst, true);
+      void syncNow(undefined, pullFirst, true, !pullFirst);
     }
+
+    let pollTimerId: number | null = null;
+    let activeModeWasIdle = false;
+
+    const clearPollTimer = () => {
+      if (pollTimerId !== null) {
+        window.clearTimeout(pollTimerId);
+        pollTimerId = null;
+      }
+    };
+
+    const scheduleNextPoll = () => {
+      clearPollTimer();
+      if (!settingsRef.current.endpointUrl || !settingsRef.current.secretKey) return;
+      const msSinceInteraction = Date.now() - lastInteractionAtRef.current;
+      const delay = computeNextPollDelayMs(
+        document.visibilityState !== 'hidden',
+        msSinceInteraction
+      );
+      if (delay === null) return;
+      activeModeWasIdle = delay >= IDLE_POLL_INTERVAL_MS;
+      pollTimerId = window.setTimeout(() => {
+        pollTimerId = null;
+        if (
+          document.visibilityState !== 'hidden' &&
+          navigator.onLine &&
+          settingsRef.current.endpointUrl &&
+          settingsRef.current.secretKey
+        ) {
+          void syncNow(undefined, false, false, true).finally(() => {
+            scheduleNextPoll();
+          });
+        } else {
+          scheduleNextPoll();
+        }
+      }, delay);
+    };
+
+    const onInteraction = () => {
+      lastInteractionAtRef.current = Date.now();
+      if (activeModeWasIdle && document.visibilityState !== 'hidden') {
+        activeModeWasIdle = false;
+        scheduleNextPoll();
+      }
+    };
+
     const onOnline = () => {
       backoffStepRef.current = 0;
       nextPollAllowedAtRef.current = 0;
+      lastWakeSyncRef.current = 0;
       if (settingsRef.current.endpointUrl && settingsRef.current.secretKey) {
-        void syncNow(undefined, false, true);
+        void syncNow(undefined, false, true, true);
       }
+      scheduleNextPoll();
     };
     const onWake = () => {
       if (
@@ -896,29 +1062,40 @@ export function useHQStore() {
         settingsRef.current.endpointUrl &&
         settingsRef.current.secretKey
       ) {
-        void syncNow(undefined, false, false);
+        void syncNow(undefined, false, false, true);
       }
+      scheduleNextPoll();
     };
     const onVis = () => {
       if (document.visibilityState === 'visible') {
+        lastInteractionAtRef.current = Date.now();
         backoffStepRef.current = 0;
         nextPollAllowedAtRef.current = 0;
         onWake();
+      } else {
+        clearPollTimer();
       }
     };
-    const pollId = window.setInterval(() => {
-      onWake();
-    }, 15000);
+
+    scheduleNextPoll();
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pageshow', onWake);
     window.addEventListener('focus', onWake);
+    window.addEventListener('pointerdown', onInteraction, { passive: true });
+    window.addEventListener('keydown', onInteraction, { passive: true });
+    window.addEventListener('touchstart', onInteraction, { passive: true });
+    window.addEventListener('input', onInteraction, { passive: true });
     return () => {
-      window.clearInterval(pollId);
+      clearPollTimer();
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pageshow', onWake);
       window.removeEventListener('focus', onWake);
+      window.removeEventListener('pointerdown', onInteraction);
+      window.removeEventListener('keydown', onInteraction);
+      window.removeEventListener('touchstart', onInteraction);
+      window.removeEventListener('input', onInteraction);
     };
   }, [settings.endpointUrl, settings.secretKey, syncNow]);
 
@@ -927,6 +1104,7 @@ export function useHQStore() {
     (text: string, autoPlace: boolean, tag: TaskTag = 'Учёба') => {
       const trimmed = text.trim();
       if (!trimmed) return;
+      lastInteractionAtRef.current = Date.now();
       const now = new Date().toISOString();
       const today = todayISO();
 
@@ -946,31 +1124,41 @@ export function useHQStore() {
       if (cfg.endpointUrl && cfg.secretKey && navigator.onLine) {
         const reqId = uid('req');
         const activeConnId = computeConnectionId(cfg.endpointUrl);
+        const optimisticEntry = buildOptimisticQuickEntry(
+          reqId,
+          trimmed,
+          tag,
+          stateRef.current,
+          now
+        );
+        setOptimisticItems((prev) => [...prev, optimisticEntry]);
         setSyncStatus('syncing');
         setSyncError(null);
         void (async () => {
+          const clearOptimistic = () => {
+            setOptimisticItems((prev) => prev.filter((item) => item.reqId !== reqId));
+          };
           try {
             const hasPending = pendingOpsRef.current.some((op) => op.connectionId === activeConnId);
             if (hasPending) {
               await flushPush(stateRef.current, cfg);
             }
             const seqBefore = mutationSeqRef.current;
-            let resp;
-            try {
-              resp = await smartAddCloudItem(cfg, trimmed, false, reqId);
-            } catch {
-              resp = await smartAddCloudItem(cfg, trimmed, false, reqId);
-            }
+            const resp = await smartAddCloudItem(cfg, trimmed, false, reqId);
             if (!resp.ok || !resp.state) {
               throw new Error(resp.error || 'Не удалось разобрать');
             }
+            clearOptimistic();
             const remote = normalizeState(resp.state);
             serverRevisionRef.current = remote.revision;
-            if (mutationSeqRef.current !== seqBefore || pendingOpsRef.current.some((op) => op.connectionId === activeConnId)) {
+            if (
+              mutationSeqRef.current !== seqBefore ||
+              pendingOpsRef.current.some((op) => op.connectionId === activeConnId)
+            ) {
               const replayed = applyPendingOpsToSnapshot(remote, pendingOpsRef.current);
               stateRef.current = replayed.state;
               setState(replayed.state);
-              schedulePushRef.current(replayed.state);
+              schedulePushRef.current(replayed.state, 0);
             } else {
               const syncedNow = new Date().toISOString();
               stateRef.current = remote;
@@ -978,23 +1166,44 @@ export function useHQStore() {
               setState(remote);
               setSyncStatus('synced');
               setLastSyncedAt(syncedNow);
-              await persistCurrent(remote, pendingOpsRef.current, restoredIdsRef.current, conflictsRef.current, syncedNow, activeConnId);
+              await persistCurrent(
+                remote,
+                pendingOpsRef.current,
+                restoredIdsRef.current,
+                conflictsRef.current,
+                syncedNow,
+                activeConnId
+              );
             }
             const results = resp.results || [];
             const notFound = results.some((r) => r.op === 'not_found');
             const calItems = results.filter((r) => r.kind === 'task' || r.kind === 'event');
-            const anyPendingIcloud = calItems.some((r) => r.icloudStatus === 'pending_icloud' || r.icloudOk === false);
-            const allInCalendar = calItems.length > 0 && calItems.every((r) => r.icloudStatus === 'in_calendar' || r.icloudOk === true);
+            const anyPendingIcloud = calItems.some(
+              (r) =>
+                r.icloudStatus === 'pending_icloud' ||
+                r.icloudStatus === 'pending' ||
+                r.icloudOk === false
+            );
+            const allInCalendar =
+              calItems.length > 0 &&
+              calItems.every((r) => r.icloudStatus === 'in_calendar' || r.icloudOk === true);
             if (notFound) {
               showToast('Не нашёл запись, ничего не изменено');
             } else if (anyPendingIcloud) {
               showToast('Сохранено в Day HQ · Ожидает iCloud');
             } else if (allInCalendar) {
-              showToast(resp.usedAi ? 'Разобрано через Gemini · В календаре' : 'Сохранено в Day HQ · В календаре');
+              showToast(
+                resp.usedAi
+                  ? 'Разобрано через Gemini · В календаре'
+                  : 'Сохранено в Day HQ · В календаре'
+              );
             } else {
-              showToast(resp.usedAi ? 'Разобрано через Gemini · Сохранено в Day HQ' : 'Сохранено в Day HQ');
+              showToast(
+                resp.usedAi ? 'Разобрано через Gemini · Сохранено в Day HQ' : 'Сохранено в Day HQ'
+              );
             }
           } catch {
+            clearOptimistic();
             let placed = false;
             mutate((prev) => {
               const parsed = parseNaturalRussianTask(trimmed, now, tag);
@@ -1131,7 +1340,6 @@ export function useHQStore() {
       if (!trimmed) return;
       const now = new Date().toISOString();
       const evId = uid('cal');
-      const shiftedToSync: ScheduledTask[] = [];
       mutate((prev) => {
         const newEv: LessonBlock = {
           id: evId,
@@ -1192,7 +1400,6 @@ export function useHQStore() {
             updatedAt: now,
           };
           keptTasks.push(updatedCt);
-          shiftedToSync.push(updatedCt);
         }
 
         return {
@@ -1237,7 +1444,6 @@ export function useHQStore() {
       const prevSnap = stateRef.current;
       const target = (prevSnap.customEvents || []).find((e) => e.id === eventId);
       if (!target) return;
-      const icUid = target.icloudUid || target.id;
       mutate((prev) => ({
         ...prev,
         customEvents: (prev.customEvents || []).filter((e) => e.id !== eventId),
@@ -1245,15 +1451,6 @@ export function useHQStore() {
       }));
       showToast(`Удалено: «${target.title}»`, {
         restore: { list: 'customEvents', item: target },
-        restoreICloud: {
-          icloudUid: icUid,
-          title: target.title,
-          date: target.date,
-          startTime: target.startTime,
-          endTime: target.endTime,
-          location: target.location,
-          description: 'Событие · Штаб дня',
-        },
       });
     },
     [mutate, showToast]
@@ -1304,17 +1501,6 @@ export function useHQStore() {
         showToast(`Во входящие: «${existing.title}»`, {
           restore: { list: 'tasks', item: existing },
           removeInboxId: createdInboxId,
-          restoreICloud:
-            existing.startTime && existing.endTime
-              ? {
-                  icloudUid: icUid,
-                  title: `▫️ ${existing.title}`,
-                  date: existing.date,
-                  startTime: existing.startTime,
-                  endTime: existing.endTime,
-                  description: `Слот задачи (${existing.tag}) · Штаб дня`,
-                }
-              : undefined,
         });
         return;
       }
@@ -1348,17 +1534,6 @@ export function useHQStore() {
       const dayLabel = slot.date === tomorrow ? 'на завтра' : `на ${slot.date}`;
       showToast(`Перенесено ${dayLabel} (${slot.startTime}–${endNew}): «${existing.title}»`, {
         restore: { list: 'tasks', item: existing },
-        restoreICloud:
-          existing.startTime && existing.endTime
-            ? {
-                icloudUid: icUid,
-                title: `▫️ ${existing.title}`,
-                date: existing.date,
-                startTime: existing.startTime,
-                endTime: existing.endTime,
-                description: `Слот задачи (${existing.tag}) · Штаб дня`,
-              }
-            : undefined,
       });
     },
     [mutate, showToast]
@@ -1481,7 +1656,6 @@ export function useHQStore() {
       const prevSnap = stateRef.current;
       const target = prevSnap.tasks.find((t) => t.id === taskId);
       if (!target) return;
-      const icUid = target.icloudUid || target.id;
       mutate((prev) => ({
         ...prev,
         tasks: prev.tasks.filter((t) => t.id !== taskId),
@@ -1489,17 +1663,6 @@ export function useHQStore() {
       }));
       showToast(`Удалена задача: «${target.title}»`, {
         restore: { list: 'tasks', item: target },
-        restoreICloud:
-          target.startTime && target.endTime
-            ? {
-                icloudUid: icUid,
-                title: `▫️ ${target.title}`,
-                date: target.date,
-                startTime: target.startTime,
-                endTime: target.endTime,
-                description: `Слот задачи (${target.tag}) · Штаб дня`,
-              }
-            : undefined,
       });
     },
     [mutate, showToast]
@@ -2149,6 +2312,7 @@ export function useHQStore() {
     },
     [syncNow, showToast]
   );
+  updateCloudSettingsRef.current = updateCloudSettings;
 
   const resolveConflict = useCallback(
     (conflictId: string, choice: 'local' | 'remote') => {
@@ -2272,7 +2436,7 @@ export function useHQStore() {
   const pendingOpsCount = pendingOps.filter((op) => op.connectionId === activeConnectionId).length;
 
   return {
-    state,
+    state: visibleState,
     calendarEvents,
     settings,
     syncStatus,

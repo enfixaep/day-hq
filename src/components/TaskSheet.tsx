@@ -104,18 +104,22 @@ export const TaskSheet: React.FC<TaskSheetProps> = ({
     <BottomSheet open={Boolean(task)} onClose={onClose} title="Детали слота и фокус">
       <div className="space-y-4">
         {/* Title & completion */}
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-2">
           <button
             type="button"
             onClick={() => onToggleDone(task.id)}
             aria-label={task.done ? 'Снять отметку' : 'Отметить выполненным'}
-            className={`mt-1 h-6 w-6 shrink-0 rounded-full border flex items-center justify-center transition-colors ${
-              task.done
-                ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                : 'border-[var(--border-strong)] bg-transparent'
-            }`}
+            className="-ml-2 -mt-1.5 min-h-[44px] min-w-[44px] h-11 w-11 shrink-0 flex items-center justify-center rounded-xl active:bg-[var(--bg-subtle)] transition-colors"
           >
-            {task.done && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
+            <span
+              className={`h-6 w-6 rounded-full border flex items-center justify-center transition-colors ${
+                task.done
+                  ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                  : 'border-[var(--border-strong)] bg-transparent'
+              }`}
+            >
+              {task.done && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
+            </span>
           </button>
           <input
             type="text"

@@ -95,9 +95,14 @@ export function daysUntil(fromIso: string, targetIso: string): number {
 }
 
 export function timeToMinutes(hhmm?: string): number | null {
-  if (!hhmm || !/^\d{1,2}:\d{2}$/.test(hhmm)) return null;
-  const [h, m] = hhmm.split(':').map(Number);
-  return h * 60 + m;
+  if (!hhmm || typeof hhmm !== 'string') return null;
+  const match = hhmm.match(/^\s*(\d{1,2}):(\d{2})\s*$/);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h === 24 && m === 0) return 1440;
+  if (h >= 0 && h <= 23 && m >= 0 && m <= 59) return h * 60 + m;
+  return null;
 }
 
 export function minutesToTime(mins: number): string {
@@ -194,8 +199,12 @@ export function computeFreeWindowsForDay(
     if (ev.date !== dateIso) continue;
     const s = timeToMinutes(ev.startTime);
     const e = timeToMinutes(ev.endTime);
-    if (s !== null && e !== null && e > s) {
-      blocked.push([Math.max(effectiveStart, s - CAL_BUFFER), Math.min(DAY_END, e + CAL_BUFFER)]);
+    if (s !== null && e !== null) {
+      if (e === s) continue;
+      const effEnd = e < s ? 1440 : e;
+      const bs = Math.max(effectiveStart, s - CAL_BUFFER);
+      const be = Math.min(DAY_END, effEnd + CAL_BUFFER);
+      if (be > bs) blocked.push([bs, be]);
     }
   }
 
@@ -203,8 +212,12 @@ export function computeFreeWindowsForDay(
     if (t.date !== dateIso || t.done) continue;
     const s = timeToMinutes(t.startTime);
     const e = timeToMinutes(t.endTime);
-    if (s !== null && e !== null && e > s) {
-      blocked.push([Math.max(effectiveStart, s), Math.min(DAY_END, e + 10)]);
+    if (s !== null && e !== null) {
+      if (e === s) continue;
+      const effEnd = e < s ? 1440 : e;
+      const bs = Math.max(effectiveStart, s);
+      const be = Math.min(DAY_END, effEnd + 10);
+      if (be > bs) blocked.push([bs, be]);
     }
   }
 
@@ -545,9 +558,11 @@ export function computeDayRealism(
       if (ev.date !== dateIso) continue;
       const s = timeToMinutes(ev.startTime);
       const e = timeToMinutes(ev.endTime);
-      if (s !== null && e !== null && e > s) {
+      if (s !== null && e !== null) {
+        if (e === s) continue;
+        const effEnd = e < s ? 1440 : e;
         const bs = Math.max(effectiveStart, s - CAL_BUFFER);
-        const be = Math.min(DAY_END, e + CAL_BUFFER);
+        const be = Math.min(DAY_END, effEnd + CAL_BUFFER);
         if (be > bs) blocked.push([bs, be]);
       }
     }

@@ -6,7 +6,7 @@ export function detectRussianTag(text: string, fallback: TaskTag = 'Учёба')
   if (/(?:^|\s)#зал(?=$|\s)/i.test(low) || /трениров|спорт|бег/.test(low)) return 'Зал';
   if (
     /(?:^|\s)#личное(?=$|\s)/i.test(low) ||
-    /стриж|подстрич|врач|стоматолог|встреч|друз|кино/.test(low)
+    /стриж|подстрич|пострич|врач|стоматолог|встреч|друз|кино/.test(low)
   ) {
     return 'Личное';
   }

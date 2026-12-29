@@ -33,6 +33,9 @@ interface CommandPaletteProps {
   onToggleTheme: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
@@ -49,6 +52,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [autoPlace, setAutoPlace] = useState(true);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const commands = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [
@@ -85,11 +90,62 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
     setQuery('');
     setSelectedIdx(0);
-    const t = window.setTimeout(() => inputRef.current?.focus(), 30);
-    return () => window.clearTimeout(t);
-  }, [open]);
+
+    const rafId = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        const panel = panelRef.current;
+        if (!panel) return;
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null || el === document.activeElement
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          panel.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (e.shiftKey) {
+          if (!active || active === first || !panel.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!active || active === last || !panel.contains(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onWindowKeyDown, true);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+        prev.focus();
+      }
+    };
+  }, [open, onClose]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -100,16 +156,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const trimmed = query.trim();
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-      return;
-    }
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      setAutoPlace((v) => !v);
-      return;
-    }
     const totalRows = (trimmed ? 1 : 0) + filtered.length;
     if (e.key === 'ArrowDown' && totalRows > 0) {
       e.preventDefault();
@@ -122,6 +168,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       return;
     }
     if (e.key === 'Enter') {
+      const active = document.activeElement as HTMLElement | null;
+      // Allow explicit Enter activation on focused buttons (e.g. mode toggle or command item)
+      if (active && active.tagName === 'BUTTON') return;
       e.preventDefault();
       if (trimmed && (selectedIdx === 0 || filtered.length === 0)) {
         onQuickAdd(trimmed, e.shiftKey ? false : autoPlace, 'Учёба');
@@ -143,10 +192,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClick={onClose}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Быстрая команда"
-        className="w-full max-w-lg rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl overflow-hidden"
+        tabIndex={-1}
+        className="w-full max-w-lg rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -227,7 +278,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         <div className="px-4 py-2 border-t border-[var(--border)] bg-[var(--bg)]/60 flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
           <span>Enter — выполнить · Shift+Enter — во входящие</span>
-          <span>Tab — режим · Esc — закрыть</span>
+          <span>Tab — фокус · Esc — закрыть</span>
         </div>
       </div>
     </div>

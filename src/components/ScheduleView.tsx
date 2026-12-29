@@ -329,9 +329,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           <button
             type="button"
             onClick={() => setEventSheetOpen(true)}
-            className="h-9 px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12.5px] font-medium flex items-center gap-1.5 shrink-0 active:scale-96"
+            className="min-h-[44px] h-11 px-3.5 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[12.5px] font-medium flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-4 h-4" strokeWidth={1.75} />
             Встреча
           </button>
         </div>
@@ -398,7 +398,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         </span>
                         {event.location && (
                           <span className="text-[11.5px] text-[var(--text-tertiary)] flex items-center gap-0.5 truncate">
-                            <MapPin className="w-3 h-3 shrink-0" />
+                            <MapPin className="w-3 h-3 shrink-0" strokeWidth={1.75} />
                             {event.location}
                           </span>
                         )}
@@ -468,7 +468,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         {task.title}
                       </div>
                     </button>
-                    <ChevronRight className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mr-1" />
+                    <ChevronRight className="w-4 h-4 text-[var(--text-tertiary)] shrink-0 mr-1" strokeWidth={1.75} />
                   </div>
                 );
               }
@@ -577,7 +577,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             type="submit"
             className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] font-medium flex items-center justify-center gap-2"
           >
-            <Calendar className="w-4 h-4" />
+            <Calendar className="w-4 h-4" strokeWidth={1.75} />
             Поставить в расписание
           </button>
         </form>
@@ -656,7 +656,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             type="submit"
             className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] font-medium flex items-center justify-center gap-2"
           >
-            <Clock className="w-4 h-4" />
+            <Clock className="w-4 h-4" strokeWidth={1.75} />
             Поставить задачу в слот
           </button>
         </form>

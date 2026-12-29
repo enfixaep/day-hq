@@ -64,6 +64,7 @@ function safeLocalGet(key: string): string | null {
 function safeLocalSet(key: string, val: string): boolean {
   try {
     if (typeof localStorage === 'undefined') return false;
+    if (localStorage.getItem(key) === val) return true;
     localStorage.setItem(key, val);
     return true;
   } catch {
@@ -71,11 +72,19 @@ function safeLocalSet(key: string, val: string): boolean {
   }
 }
 
+let cachedIdbFactory: IDBFactory | null = null;
+let cachedIdbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openIDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (cachedIdbPromise && cachedIdbFactory === indexedDB) {
+    return cachedIdbPromise;
+  }
+  const factory = indexedDB;
+  cachedIdbFactory = factory;
+  const promise = new Promise<IDBDatabase | null>((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, IDB_SCHEMA_VERSION);
+      const req = factory.open(IDB_NAME, IDB_SCHEMA_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_LEGACY_STORE)) {
@@ -85,12 +94,39 @@ function openIDB(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_V2_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        const clearCache = () => {
+          if (cachedIdbPromise === promise) {
+            cachedIdbPromise = null;
+          }
+        };
+        try {
+          db.onclose = clearCache;
+          db.onversionchange = () => {
+            clearCache();
+            try {
+              db.close();
+            } catch {
+              // ignore
+            }
+          };
+        } catch {
+          // ignore mocked IDB without event properties
+        }
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (cachedIdbPromise === promise) cachedIdbPromise = null;
+        resolve(null);
+      };
     } catch {
+      if (cachedIdbPromise === promise) cachedIdbPromise = null;
       resolve(null);
     }
   });
+  cachedIdbPromise = promise;
+  return promise;
 }
 
 export function mergeLocalStates(a: HQState, b: HQState, restoredIds: string[] = []): HQState {
@@ -670,6 +706,13 @@ export async function persistLocalTransaction(
   const idbRes = await commitRecordToIDB(preMerged, ackOpts);
 
   let finalRecord = idbRes.committed || preMerged;
+  let changedAfterBeforeMirror =
+    Boolean(idbRes.committed) &&
+    (idbRes.committed!.localSeq !== preMerged.localSeq ||
+      idbRes.committed!.pendingOps.length !== preMerged.pendingOps.length ||
+      idbRes.committed!.restoredIds.length !== preMerged.restoredIds.length ||
+      idbRes.committed!.state.updatedAt !== preMerged.state.updatedAt);
+
   const liveAfter = readLiveRecordForConn(connId);
   if (liveAfter && liveAfter.connectionId === connId) {
     const allAcked = mergeAckedIds(connId, liveAfter.ackedOpIds, finalRecord.ackedOpIds, ackOpts);
@@ -680,9 +723,10 @@ export async function persistLocalTransaction(
     );
     if (liveAfter.localSeq > finalRecord.localSeq || hasConcurrentLiveOps) {
       finalRecord = mergeLocalRecords(finalRecord, liveAfter, ackOpts);
+      changedAfterBeforeMirror = true;
     }
   }
-  const sAfter = mirrorRecordToLocalStorage(finalRecord);
+  const sAfter = changedAfterBeforeMirror ? mirrorRecordToLocalStorage(finalRecord) : true;
 
   if (!sBefore || !sAfter) {
     return { ok: false, committed: finalRecord, error: 'Недостаточно прав или места в локальном хранилище браузера' };

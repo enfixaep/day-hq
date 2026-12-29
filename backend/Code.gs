@@ -15,8 +15,13 @@ const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
 const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
-const SERVER_API_VERSION = 16;
-const SERVER_BUILD_ID = 'dayhq-gas-v16-cycle4';
+const ICS_WARM_WINDOW_MS = 60 * 60 * 1000; // 60 минут для тёплого pull
+const STATE_CACHE_KEY = 'hq_state_v1';
+const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
+const STATE_CACHE_TTL_SEC = 600;
+const STATE_CACHE_MAX_BYTES = 92000;
+const SERVER_API_VERSION = 17;
+const SERVER_BUILD_ID = 'dayhq-gas-v17-instant';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -28,7 +33,7 @@ function getServerConfig(skipCache) {
   }
   const raw = DriveApp.getFileById(CONFIG_FILE_ID).getBlob().getDataAsString('UTF-8');
   const cfg = JSON.parse(raw);
-  cache.put('hq_srv_cfg_v2', JSON.stringify(cfg), 120);
+  cache.put('hq_srv_cfg_v2', JSON.stringify(cfg), 3600);
   return cfg;
 }
 
@@ -53,6 +58,95 @@ function checkKey(provided, cfg) {
   return safeEq(provided.trim(), String(cfg.secretKey).trim());
 }
 
+function buildRevisionMeta(state) {
+  return {
+    revision: state.revision || 1,
+    minSupportedRevision: state.minSupportedRevision || 1,
+    updatedAt: state.updatedAt || null,
+    pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
+    deadLetterIcloudCount: Array.isArray(state.icloudDeadLetter) ? state.icloudDeadLetter.length : 0,
+  };
+}
+
+function utf8ByteLength(str) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function cacheStateSnapshot(state) {
+  if (!state || typeof CacheService === 'undefined') return;
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put(REV_META_CACHE_KEY, JSON.stringify(buildRevisionMeta(state)), STATE_CACHE_TTL_SEC);
+    const raw = JSON.stringify(state);
+    if (raw.length * 2 < STATE_CACHE_MAX_BYTES || utf8ByteLength(raw) < STATE_CACHE_MAX_BYTES) {
+      cache.put(STATE_CACHE_KEY, raw, STATE_CACHE_TTL_SEC);
+    } else {
+      cache.remove(STATE_CACHE_KEY);
+    }
+  } catch (_) {
+    // CacheService is best-effort
+  }
+}
+
+function readCachedRevisionMeta() {
+  if (typeof CacheService === 'undefined') return null;
+  try {
+    const raw = CacheService.getScriptCache().get(REV_META_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function readCachedState() {
+  if (typeof CacheService === 'undefined') return null;
+  try {
+    const raw = CacheService.getScriptCache().get(STATE_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function readStateHot() {
+  const cached = readCachedState();
+  if (cached) return cached;
+  const fresh = readDriveState();
+  cacheStateSnapshot(fresh);
+  return fresh;
+}
+
+function isLessonsCacheWarm(state) {
+  if (!state) return false;
+  if (!state.icsUrl && !state.extraIcsUrl) return true;
+  const ts = Date.parse(state.lessonsUpdatedAt || '');
+  return !isNaN(ts) && Date.now() - ts < ICS_WARM_WINDOW_MS;
+}
+
+function fetchAllCompat(requests) {
+  if (!Array.isArray(requests) || requests.length === 0) return [];
+  if (requests.length === 1) {
+    const r = requests[0];
+    return [typeof r === 'string' ? UrlFetchApp.fetch(r) : UrlFetchApp.fetch(r.url, r)];
+  }
+  if (typeof UrlFetchApp !== 'undefined' && typeof UrlFetchApp.fetchAll === 'function') {
+    return UrlFetchApp.fetchAll(requests);
+  }
+  return requests.map(function (r) {
+    return typeof r === 'string' ? UrlFetchApp.fetch(r) : UrlFetchApp.fetch(r.url, r);
+  });
+}
+
 function readDriveState() {
   const file = DriveApp.getFileById(STATE_FILE_ID);
   return JSON.parse(file.getBlob().getDataAsString('UTF-8'));
@@ -61,21 +155,47 @@ function readDriveState() {
 function writeDriveState(state) {
   const file = DriveApp.getFileById(STATE_FILE_ID);
   file.setContent(JSON.stringify(state, null, 2));
+  cacheStateSnapshot(state);
 }
 
 function uid(prefix) {
   return prefix + '-' + new Date().getTime().toString(36) + '-' + Math.random().toString(36).slice(2, 5);
 }
 
-function recordServerDeletedId(state, id) {
+function stampFieldUpdatedAt(item, fields, nowIso) {
+  if (!item || !Array.isArray(fields) || !fields.length) return;
+  if (!item.fieldUpdatedAt || typeof item.fieldUpdatedAt !== 'object') {
+    item.fieldUpdatedAt = {};
+  }
+  for (let i = 0; i < fields.length; i++) {
+    item.fieldUpdatedAt[fields[i]] = nowIso;
+  }
+}
+
+function enqueueCaldavOp(state, op) {
+  if (!state || !op || !op.uid) return;
+  state.icloudPending = mergeIcloudPending(state.icloudPending || [], [op]);
+}
+
+function recordServerDeletedId(state, id, nextRev) {
   if (!id) return;
+  const rev = typeof nextRev === 'number' && !isNaN(nextRev) ? nextRev : (state.revision || 1) + 1;
   const list = Array.isArray(state.deletedIds) ? state.deletedIds.slice() : [];
   if (list.indexOf(id) === -1) list.push(id);
   if (list.length > 300) {
-    state.minSupportedRevision = Math.max(state.minSupportedRevision || 1, state.revision || 1);
+    state.minSupportedRevision = Math.max(state.minSupportedRevision || 1, rev);
     state.deletedIds = list.slice(-300);
   } else {
     state.deletedIds = list;
+  }
+  state.deletedEpochs =
+    state.deletedEpochs && typeof state.deletedEpochs === 'object' ? state.deletedEpochs : {};
+  state.deletedEpochs[id] = rev;
+  const epochKeys = Object.keys(state.deletedEpochs);
+  if (epochKeys.length > 600) {
+    epochKeys.slice(0, epochKeys.length - 600).forEach(function (k) {
+      delete state.deletedEpochs[k];
+    });
   }
 }
 
@@ -134,12 +254,13 @@ function mergeEntityItem(sItem, cItem) {
     const sf = Date.parse(sFieldTs[k] || '') || 0;
     const cf = Date.parse(cFieldTs[k] || '') || 0;
     if (sf || cf) {
-      if (cf >= sf) {
+      const clientWins = cf > sf || (cf === sf && cTs >= sTs);
+      if (clientWins) {
         merged[k] = cItem[k];
         mergedFieldTs[k] = cFieldTs[k] || cItem.updatedAt || new Date().toISOString();
       } else {
         merged[k] = sItem[k];
-        mergedFieldTs[k] = sFieldTs[k] || sItem.updatedAt || new Date().toISOString();
+        mergedFieldTs[k] = (sTs > sf ? sItem.updatedAt : sFieldTs[k]) || sItem.updatedAt || new Date().toISOString();
       }
     }
   });
@@ -189,7 +310,7 @@ function doGet(e) {
     if (!checkKey(params.key, cfg)) {
       return jsonResponse({ ok: false, error: 'Неверный секретный ключ' });
     }
-    const state = readDriveState();
+    const state = readStateHot();
 
     if (params.action === 'health') {
       const triggers = ScriptApp.getProjectTriggers().map(function (t) {
@@ -229,7 +350,11 @@ function doGet(e) {
       });
     }
 
-    const icsInfo = getCombinedIcsLessons(state, false);
+    const forceIcs = params.forceRefreshIcs === '1' || params.forceRefreshIcs === 'true';
+    const icsInfo =
+      !forceIcs && isLessonsCacheWarm(state)
+        ? { lessons: Array.isArray(state.lessonsCache) ? state.lessonsCache : [], updatedAt: state.lessonsUpdatedAt || '', stale: false }
+        : getCombinedIcsLessons(state, forceIcs);
     return jsonResponse({
       ok: true,
       version: SERVER_API_VERSION,
@@ -321,24 +446,56 @@ function doPost(e) {
   }
 
   if (body.action === 'revision') {
-    const state = readDriveState();
+    let meta = readCachedRevisionMeta();
+    if (!meta) {
+      const state = readDriveState();
+      cacheStateSnapshot(state);
+      meta = buildRevisionMeta(state);
+    }
     return jsonResponse({
       ok: true,
       version: SERVER_API_VERSION,
       buildId: SERVER_BUILD_ID,
       schemaVersion: SERVER_SCHEMA_VERSION,
       protocolVersion: SERVER_PROTOCOL_VERSION,
-      revision: state.revision || 1,
-      minSupportedRevision: state.minSupportedRevision || 1,
-      updatedAt: state.updatedAt || null,
-      pendingIcloudCount: Array.isArray(state.icloudPending) ? state.icloudPending.length : 0,
-      deadLetterIcloudCount: Array.isArray(state.icloudDeadLetter) ? state.icloudDeadLetter.length : 0,
+      revision: meta.revision,
+      minSupportedRevision: meta.minSupportedRevision,
+      updatedAt: meta.updatedAt,
+      pendingIcloudCount: meta.pendingIcloudCount,
+      deadLetterIcloudCount: meta.deadLetterIcloudCount,
     });
   }
 
   if (body.action === 'pull') {
-    const state = readDriveState();
-    const icsInfo = getCombinedIcsLessons(state, false);
+    const forceIcs = Boolean(body.forceRefreshIcs);
+    if (!forceIcs && typeof body.sinceRevision === 'number' && body.sinceRevision > 0) {
+      let meta = readCachedRevisionMeta();
+      if (!meta) {
+        const fresh = readDriveState();
+        cacheStateSnapshot(fresh);
+        meta = buildRevisionMeta(fresh);
+      }
+      if (meta.revision === body.sinceRevision && meta.minSupportedRevision <= body.sinceRevision) {
+        return jsonResponse({
+          ok: true,
+          unchanged: true,
+          version: SERVER_API_VERSION,
+          buildId: SERVER_BUILD_ID,
+          schemaVersion: SERVER_SCHEMA_VERSION,
+          protocolVersion: SERVER_PROTOCOL_VERSION,
+          revision: meta.revision,
+          minSupportedRevision: meta.minSupportedRevision,
+          updatedAt: meta.updatedAt,
+          pendingIcloudCount: meta.pendingIcloudCount,
+          deadLetterIcloudCount: meta.deadLetterIcloudCount,
+        });
+      }
+    }
+    const state = readStateHot();
+    const icsInfo =
+      !forceIcs && isLessonsCacheWarm(state)
+        ? { lessons: Array.isArray(state.lessonsCache) ? state.lessonsCache : [], updatedAt: state.lessonsUpdatedAt || '', stale: false }
+        : getCombinedIcsLessons(state, forceIcs);
     return jsonResponse({
       ok: true,
       version: SERVER_API_VERSION,
@@ -364,7 +521,7 @@ function doPost(e) {
       const cleanPre = String(body.text || '').trim();
       if (cleanPre) {
         try {
-          const snap = readDriveState();
+          const snap = readStateHot();
           if (!getConfirmedRequest(snap, reqIdPre)) {
             preClassified = prepareIncomingClassification(snap, cfg, cleanPre, null, null, '');
           }
@@ -605,7 +762,7 @@ function doPost(e) {
           maxPasses: 1,
           deferBackoffOnFirstFailure: true,
         });
-        const latest = readDriveState();
+        const latest = readStateHot();
         const stillPending = {};
         (latest.icloudPending || []).forEach(function (item) {
           if (item && item.uid) stillPending[item.uid] = true;
@@ -616,7 +773,7 @@ function doPost(e) {
         });
         (result.placed || []).forEach(function (p) {
           const pUid = p.icloudUid || p.id;
-          if (pUid && (p.kind === 'task' || p.kind === 'event') && p.startTime) {
+          if (pUid && (p.op === 'delete' || ((p.kind === 'task' || p.kind === 'event') && p.startTime))) {
             if (!stillPending[pUid] && !stillDead[pUid]) {
               p.icloudOk = true;
               p.icloudStatus = 'in_calendar';
@@ -1043,17 +1200,28 @@ function doPost(e) {
         agentLogs: mergedLogs,
       });
 
-      const icsInfo = getCombinedIcsLessons(mergedState, urlChanged);
-      mergedState.lessonsCache = icsInfo.lessons;
-      mergedState.lessonsUpdatedAt = icsInfo.updatedAt;
+      let icsInfo;
+      if (urlChanged) {
+        icsInfo = getCombinedIcsLessons(mergedState, true);
+        mergedState.lessonsCache = icsInfo.lessons;
+        mergedState.lessonsUpdatedAt = icsInfo.updatedAt;
+      } else {
+        icsInfo = {
+          lessons: Array.isArray(mergedState.lessonsCache) ? mergedState.lessonsCache : [],
+          updatedAt: mergedState.lessonsUpdatedAt || '',
+          stale: false,
+        };
+      }
 
       writeDriveState(mergedState);
       lock.releaseLock();
       locked = false;
+      let finalPushState = mergedState;
       if (pendingIcloud.length > 0) {
         drainIcloudPendingWithLease(cfg, { respectBackoff: true });
+        finalPushState = readStateHot();
       }
-      const responseState = Object.assign({}, mergedState);
+      const responseState = Object.assign({}, finalPushState);
       delete responseState.lessonsCache;
       delete responseState.agentLogs;
       const pushResp = {
@@ -1062,11 +1230,11 @@ function doPost(e) {
         buildId: SERVER_BUILD_ID,
         schemaVersion: SERVER_SCHEMA_VERSION,
         protocolVersion: SERVER_PROTOCOL_VERSION,
-        revision: mergedState.revision,
-        minSupportedRevision: mergedState.minSupportedRevision,
+        revision: finalPushState.revision || mergedState.revision,
+        minSupportedRevision: finalPushState.minSupportedRevision || mergedState.minSupportedRevision,
         confirmedOpIds: incomingOpIds,
         state: responseState,
-        inbox: mergedState.inbox,
+        inbox: finalPushState.inbox || mergedState.inbox,
         lessons: icsInfo.lessons,
         lessonsUpdatedAt: icsInfo.updatedAt,
       };
@@ -1117,17 +1285,72 @@ function escapeIcsText(s) {
     .replace(/\r?\n/g, '\\n');
 }
 
-function icloudPutEvent(cfg, ev) {
+function parseRetryAfterMs(headers, nowMs) {
+  if (!headers || typeof headers !== 'object') return 0;
+  let raw = '';
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    if (String(keys[i]).toLowerCase() === 'retry-after') {
+      raw = headers[keys[i]];
+      break;
+    }
+  }
+  if (Array.isArray(raw)) raw = raw[0] || '';
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 0;
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!isNaN(parsedMs)) {
+    const baseNow = typeof nowMs === 'number' && !isNaN(nowMs) ? nowMs : Date.now();
+    return Math.max(0, parsedMs - baseNow);
+  }
+  return 0;
+}
+
+function interpretIcloudResponse(op, eventUid, resp, nowMs) {
+  const code = resp.getResponseCode();
+  if (op === 'delete') {
+    if (code === 200 || code === 204 || code === 404 || code === 410) {
+      return { ok: true, status: code };
+    }
+  } else if (code === 200 || code === 201 || code === 204) {
+    return { ok: true, icloudUid: eventUid, status: code };
+  }
+  const headers = typeof resp.getAllHeaders === 'function' ? resp.getAllHeaders() : {};
+  const retryAfterMs = parseRetryAfterMs(headers, nowMs);
+  const errorKind =
+    code === 401 || code === 403
+      ? 'auth'
+      : code === 429
+      ? 'rate_limit'
+      : code >= 400 && code < 500
+      ? 'permanent'
+      : 'transient';
+  return {
+    ok: false,
+    status: code,
+    errorKind: errorKind,
+    retryAfterMs: retryAfterMs,
+    error:
+      op === 'delete'
+        ? 'HTTP ' + code
+        : (typeof resp.getContentText === 'function' ? resp.getContentText('UTF-8').slice(0, 200) : '') || 'HTTP ' + code,
+  };
+}
+
+function buildIcloudPutRequest(cfg, ev) {
   if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
-    return { ok: false, error: 'iCloud CalDAV не настроен' };
+    return { ok: false, errorKind: 'permanent', error: 'iCloud CalDAV не настроен' };
   }
   if (!ev || !ev.date || !ev.startTime || !ev.endTime) {
-    return { ok: false, error: 'Нет даты или времени события' };
+    return { ok: false, errorKind: 'permanent', error: 'Нет даты или времени события' };
   }
   const sM = toMins(ev.startTime);
   const eM = toMins(ev.endTime);
   if (sM === null || eM === null || eM <= sM) {
-    return { ok: false, error: 'Некорректное время события (конец <= начала)' };
+    return { ok: false, errorKind: 'permanent', error: 'Некорректное время события (конец <= начала)' };
   }
   const eventUid = ev.uid || uid('dhq');
   const nowUtc = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
@@ -1168,77 +1391,56 @@ function icloudPutEvent(cfg, ev) {
   const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
   const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
   const authHeader = 'Basic ' + Utilities.base64Encode(cfg.icloudEmail + ':' + cfg.icloudAppPassword);
-
-  try {
-    const resp = UrlFetchApp.fetch(targetUrl, {
+  return {
+    ok: true,
+    eventUid: eventUid,
+    request: {
+      url: targetUrl,
       method: 'put',
       contentType: 'text/calendar; charset=utf-8',
       headers: { Authorization: authHeader },
       payload: lines.join('\r\n'),
       muteHttpExceptions: true,
-    });
-    const code = resp.getResponseCode();
-    if (code === 200 || code === 201 || code === 204) {
-      return { ok: true, icloudUid: eventUid, status: code };
-    }
-    const headers = typeof resp.getAllHeaders === 'function' ? resp.getAllHeaders() : {};
-    const retryAfterRaw = headers['Retry-After'] || headers['retry-after'] || '';
-    const retryAfterSec = /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(retryAfterRaw) : 0;
-    const errorKind =
-      code === 401 || code === 403
-        ? 'auth'
-        : code === 429
-        ? 'rate_limit'
-        : code >= 400 && code < 500
-        ? 'permanent'
-        : 'transient';
-    return {
-      ok: false,
-      status: code,
-      errorKind: errorKind,
-      retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
-      error: resp.getContentText('UTF-8').slice(0, 200) || 'HTTP ' + code,
-    };
-  } catch (err) {
-    return { ok: false, errorKind: 'transient', error: String(err.message || err) };
-  }
+    },
+  };
 }
 
-function icloudDeleteEvent(cfg, eventUid) {
+function buildIcloudDeleteRequest(cfg, eventUid) {
   if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl || !eventUid) {
     return { ok: false, errorKind: 'permanent', error: 'Missing CalDAV config' };
   }
   const baseUrl = String(cfg.icloudCalendarUrl).replace(/\/?$/, '/');
   const targetUrl = baseUrl + encodeURIComponent(eventUid) + '.ics';
   const authHeader = 'Basic ' + Utilities.base64Encode(cfg.icloudEmail + ':' + cfg.icloudAppPassword);
-  try {
-    const resp = UrlFetchApp.fetch(targetUrl, {
+  return {
+    ok: true,
+    eventUid: eventUid,
+    request: {
+      url: targetUrl,
       method: 'delete',
       headers: { Authorization: authHeader },
       muteHttpExceptions: true,
-    });
-    const code = resp.getResponseCode();
-    if (code === 200 || code === 204 || code === 404 || code === 410) {
-      return { ok: true, status: code };
-    }
-    const headers = typeof resp.getAllHeaders === 'function' ? resp.getAllHeaders() : {};
-    const retryAfterRaw = headers['Retry-After'] || headers['retry-after'] || '';
-    const retryAfterSec = /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(retryAfterRaw) : 0;
-    const errorKind =
-      code === 401 || code === 403
-        ? 'auth'
-        : code === 429
-        ? 'rate_limit'
-        : code >= 400 && code < 500
-        ? 'permanent'
-        : 'transient';
-    return {
-      ok: false,
-      status: code,
-      errorKind: errorKind,
-      retryAfterMs: retryAfterSec > 0 ? retryAfterSec * 1000 : 0,
-      error: 'HTTP ' + code,
-    };
+    },
+  };
+}
+
+function icloudPutEvent(cfg, ev, nowMs) {
+  const built = buildIcloudPutRequest(cfg, ev);
+  if (!built.ok) return built;
+  try {
+    const resp = UrlFetchApp.fetch(built.request.url, built.request);
+    return interpretIcloudResponse('put', built.eventUid, resp, nowMs);
+  } catch (err) {
+    return { ok: false, errorKind: 'transient', error: String(err.message || err) };
+  }
+}
+
+function icloudDeleteEvent(cfg, eventUid, nowMs) {
+  const built = buildIcloudDeleteRequest(cfg, eventUid);
+  if (!built.ok) return built;
+  try {
+    const resp = UrlFetchApp.fetch(built.request.url, built.request);
+    return interpretIcloudResponse('delete', built.eventUid, resp, nowMs);
   } catch (err) {
     return { ok: false, errorKind: 'transient', error: String(err.message || err) };
   }
@@ -1389,6 +1591,7 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
   let changed = false;
   let processed = 0;
 
+  const eligible = [];
   (queue || []).forEach(function (item) {
     if (!item || !item.uid) return;
     if (uidFilter && !uidFilter[item.uid]) return;
@@ -1398,11 +1601,51 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
 
     processed++;
     sentByUid[item.uid] = item;
+    eligible.push(item);
+  });
 
-    const res =
+  const builtEntries = [];
+  const httpReqs = [];
+  const immediateResults = {};
+  eligible.forEach(function (item, idx) {
+    const built =
       item.op === 'delete'
-        ? icloudDeleteEvent(cfg, item.uid)
-        : icloudPutEvent(cfg, item);
+        ? buildIcloudDeleteRequest(cfg, item.uid)
+        : buildIcloudPutRequest(cfg, item);
+    if (!built.ok) {
+      immediateResults[idx] = built;
+    } else {
+      builtEntries.push({ idx: idx, item: item, eventUid: built.eventUid });
+      httpReqs.push(built.request);
+    }
+  });
+
+  if (httpReqs.length > 0) {
+    let responses = null;
+    try {
+      responses = fetchAllCompat(httpReqs);
+    } catch (_) {
+      responses = null;
+    }
+    builtEntries.forEach(function (entry, rIdx) {
+      if (responses && responses[rIdx]) {
+        immediateResults[entry.idx] = interpretIcloudResponse(
+          entry.item.op === 'delete' ? 'delete' : 'put',
+          entry.eventUid,
+          responses[rIdx],
+          nowMs
+        );
+      } else {
+        immediateResults[entry.idx] =
+          entry.item.op === 'delete'
+            ? icloudDeleteEvent(cfg, entry.item.uid, nowMs)
+            : icloudPutEvent(cfg, entry.item, nowMs);
+      }
+    });
+  }
+
+  eligible.forEach(function (item, idx) {
+    const res = immediateResults[idx];
 
     if (res && res.ok) {
       doneUids[item.uid] = item.opId || true;
@@ -2177,9 +2420,27 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           return true;
         });
       }
-      if (icUid) icloudDeleteEvent(cfg, icUid);
+      let delIcOk = false;
+      if (icUid) {
+        const delOp = { op: 'delete', opId: uid('calop'), uid: icUid };
+        if (deferFlush) {
+          enqueueCaldavOp(state, delOp);
+        } else {
+          const delRes = icloudDeleteEvent(cfg, icUid);
+          if (delRes && delRes.ok) delIcOk = true;
+          else enqueueCaldavOp(state, delOp);
+        }
+      }
       recordServerDeletedId(state, targetId);
-      placed.push({ op: 'delete', kind: kind, id: targetId, title: removedTitle, icloudOk: Boolean(icUid) });
+      placed.push({
+        op: 'delete',
+        kind: kind,
+        id: targetId,
+        icloudUid: icUid || undefined,
+        title: removedTitle,
+        icloudOk: delIcOk,
+        icloudStatus: icUid ? (delIcOk ? 'in_calendar' : 'pending_icloud') : 'saved_hq',
+      });
       return;
     }
 
@@ -2217,6 +2478,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
 
       if (existingEv) {
         const oldRange = existingEv.date + ' ' + existingEv.startTime + '–' + existingEv.endTime;
+        const updIso = now.toISOString();
         existingEv.title = title || existingEv.title;
         existingEv.date = it.date || existingEv.date;
         existingEv.startTime = it.startTime || existingEv.startTime;
@@ -2227,9 +2489,13 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           existingEv.endTime = fromMins(Math.min(23 * 60 + 55, (sm !== null ? sm : 600) + dur));
         }
         if (it.location) existingEv.location = it.location;
-        existingEv.updatedAt = now.toISOString();
+        existingEv.updatedAt = updIso;
+        stampFieldUpdatedAt(existingEv, ['title', 'date', 'startTime', 'endTime', 'location'], updIso);
         const icUid = existingEv.icloudUid || existingEv.id;
-        const icRes = icloudPutEvent(cfg, {
+        existingEv.icloudUid = icUid;
+        const evUpdOp = {
+          op: 'put',
+          opId: uid('calop'),
           uid: icUid,
           title: existingEv.title,
           date: existingEv.date,
@@ -2237,25 +2503,35 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           endTime: existingEv.endTime,
           location: existingEv.location || '',
           description: 'Событие (' + tag + ') · Штаб дня',
-        });
-        if (icRes.ok) existingEv.icloudUid = icRes.icloudUid;
+        };
+        let evUpdOk = false;
+        if (deferFlush) {
+          enqueueCaldavOp(state, evUpdOp);
+        } else {
+          const icRes = icloudPutEvent(cfg, evUpdOp);
+          if (icRes && icRes.ok) evUpdOk = true;
+          else enqueueCaldavOp(state, evUpdOp);
+        }
         placed.push({
           op: 'update',
           kind: 'event',
           id: existingEv.id,
+          icloudUid: icUid,
           title: existingEv.title,
           tag: tag,
           date: existingEv.date,
           startTime: existingEv.startTime,
           endTime: existingEv.endTime,
           oldRange: oldRange,
-          icloudOk: icRes.ok,
+          icloudOk: evUpdOk,
+          icloudStatus: evUpdOk ? 'in_calendar' : 'pending_icloud',
         });
         return;
       }
 
       if (existingTask) {
         const oldRange = existingTask.date + ' ' + (existingTask.startTime || '') + '–' + (existingTask.endTime || '');
+        const updIso = now.toISOString();
         existingTask.title = title || existingTask.title;
         existingTask.tag = tag || existingTask.tag;
         existingTask.date = it.date || existingTask.date;
@@ -2263,28 +2539,43 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
           existingTask.startTime = it.startTime;
           existingTask.endTime = it.endTime || fromMins(Math.min(23 * 60 + 55, (toMins(it.startTime) || 600) + dur));
         }
-        existingTask.updatedAt = now.toISOString();
+        existingTask.updatedAt = updIso;
+        stampFieldUpdatedAt(existingTask, ['title', 'tag', 'date', 'startTime', 'endTime'], updIso);
         const icUid = existingTask.icloudUid || existingTask.id;
-        const icRes = icloudPutEvent(cfg, {
-          uid: icUid,
-          title: '▫️ ' + existingTask.title,
-          date: existingTask.date,
-          startTime: existingTask.startTime,
-          endTime: existingTask.endTime,
-          description: 'Слот задачи (' + existingTask.tag + ') · Штаб дня',
-        });
-        if (icRes.ok) existingTask.icloudUid = icRes.icloudUid;
+        existingTask.icloudUid = icUid;
+        let tkUpdOk = false;
+        if (existingTask.startTime && existingTask.endTime) {
+          const tkUpdOp = {
+            op: 'put',
+            opId: uid('calop'),
+            uid: icUid,
+            title: '▫️ ' + existingTask.title,
+            date: existingTask.date,
+            startTime: existingTask.startTime,
+            endTime: existingTask.endTime,
+            description: 'Слот задачи (' + existingTask.tag + ') · Штаб дня',
+          };
+          if (deferFlush) {
+            enqueueCaldavOp(state, tkUpdOp);
+          } else {
+            const icRes = icloudPutEvent(cfg, tkUpdOp);
+            if (icRes && icRes.ok) tkUpdOk = true;
+            else enqueueCaldavOp(state, tkUpdOp);
+          }
+        }
         placed.push({
           op: 'update',
           kind: 'task',
           id: existingTask.id,
+          icloudUid: icUid,
           title: existingTask.title,
           tag: existingTask.tag,
           date: existingTask.date,
           startTime: existingTask.startTime,
           endTime: existingTask.endTime,
           oldRange: oldRange,
-          icloudOk: icRes.ok,
+          icloudOk: tkUpdOk,
+          icloudStatus: existingTask.startTime && existingTask.endTime ? (tkUpdOk ? 'in_calendar' : 'pending_icloud') : 'saved_hq',
         });
         return;
       }
@@ -2328,7 +2619,9 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       }
 
       const evId = uid('cal');
-      const icloudRes = icloudPutEvent(cfg, {
+      const evCalOp = {
+        op: 'put',
+        opId: uid('calop'),
         uid: evId,
         title: title,
         date: targetDay,
@@ -2336,7 +2629,15 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         endTime: eTime,
         location: it.location || '',
         description: 'Событие (' + tag + ') · Штаб дня',
-      });
+      };
+      let evIcOk = false;
+      if (deferFlush) {
+        enqueueCaldavOp(state, evCalOp);
+      } else {
+        const icloudRes = icloudPutEvent(cfg, evCalOp);
+        if (icloudRes && icloudRes.ok) evIcOk = true;
+        else enqueueCaldavOp(state, evCalOp);
+      }
 
       const newEv = {
         id: evId,
@@ -2346,12 +2647,13 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         startTime: sTime,
         endTime: eTime,
         source: 'manual',
-        icloudUid: icloudRes.ok ? icloudRes.icloudUid : undefined,
+        icloudUid: evId,
+        icloudSyncStatus: evIcOk ? 'in_calendar' : 'pending_icloud',
         updatedAt: now.toISOString(),
       };
       state.customEvents.push(newEv);
 
-      // Сдвигаем пересекающиеся гибкие задачи в соседние окна (+ обновляем их в iCloud!)
+      // Сдвигаем пересекающиеся гибкие задачи в соседние окна (+ обновляем их в iCloud через очередь!)
       const pStart = toMins(sTime);
       const pEnd = toMins(eTime);
       const shifted = [];
@@ -2371,6 +2673,7 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
         });
         state.tasks = kept;
         colliding.forEach(function (ct) {
+          const shiftIso = now.toISOString();
           const cdur = Math.max(30, (toMins(ct.endTime) || 60) - (toMins(ct.startTime) || 0));
           const mv = findFreeSlotCloud(state, lessons, targetDay, cdur);
           if (mv) {
@@ -2385,16 +2688,25 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
               ct.endTime = tomSlot.endTime;
             }
           }
-          ct.updatedAt = now.toISOString();
-          if (ct.icloudUid) {
-            icloudPutEvent(cfg, {
+          ct.updatedAt = shiftIso;
+          stampFieldUpdatedAt(ct, ['date', 'startTime', 'endTime'], shiftIso);
+          if (ct.icloudUid && ct.startTime && ct.endTime) {
+            const shiftOp = {
+              op: 'put',
+              opId: uid('calop'),
               uid: ct.icloudUid,
               title: '▫️ ' + ct.title,
               date: ct.date,
               startTime: ct.startTime,
               endTime: ct.endTime,
               description: 'Слот задачи (' + ct.tag + ') · Штаб дня',
-            });
+            };
+            if (deferFlush) {
+              enqueueCaldavOp(state, shiftOp);
+            } else {
+              const sRes = icloudPutEvent(cfg, shiftOp);
+              if (!sRes || !sRes.ok) enqueueCaldavOp(state, shiftOp);
+            }
           }
           state.tasks.push(ct);
           shifted.push(ct.title + ' → ' + ct.date + ' ' + ct.startTime);
@@ -2404,12 +2716,14 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
       placed.push({
         kind: 'event',
         id: evId,
+        icloudUid: evId,
         title: title,
         tag: tag,
         date: targetDay,
         startTime: sTime,
         endTime: eTime,
-        icloudOk: icloudRes.ok,
+        icloudOk: evIcOk,
+        icloudStatus: evIcOk ? 'in_calendar' : 'pending_icloud',
         shifted: shifted,
       });
       return;
@@ -2690,9 +3004,14 @@ const RU_DOW_PARSE = [
 ];
 
 function toMins(hhmm) {
-  if (!hhmm || String(hhmm).indexOf(':') === -1) return null;
-  const p = String(hhmm).split(':');
-  return Number(p[0]) * 60 + Number(p[1]);
+  if (!hhmm || typeof hhmm !== 'string') return null;
+  const m = hhmm.match(/^\s*(\d{1,2}):(\d{2})\s*$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const mn = Number(m[2]);
+  if (h === 24 && mn === 0) return 1440;
+  if (h >= 0 && h <= 23 && mn >= 0 && mn <= 59) return h * 60 + mn;
+  return null;
 }
 
 function fromMins(m) {
@@ -2713,9 +3032,14 @@ function parseIsoLocalDay(isoStr) {
 
 function detectTag(text) {
   const low = String(text || '').toLowerCase();
-  if (low.indexOf('#зал') !== -1 || low.indexOf('трениров') !== -1 || low.indexOf('спорт') !== -1) return 'Зал';
   if (
-    low.indexOf('#личное') !== -1 ||
+    /(?:^|\s)#зал(?=$|\s)/i.test(low) ||
+    low.indexOf('трениров') !== -1 ||
+    low.indexOf('спорт') !== -1 ||
+    low.indexOf('бег') !== -1
+  ) return 'Зал';
+  if (
+    /(?:^|\s)#личное(?=$|\s)/i.test(low) ||
     low.indexOf('стриж') !== -1 ||
     low.indexOf('подстрич') !== -1 ||
     low.indexOf('пострич') !== -1 ||
@@ -2726,7 +3050,7 @@ function detectTag(text) {
     low.indexOf('кино') !== -1
   ) return 'Личное';
   if (
-    low.indexOf('#быт') !== -1 ||
+    /(?:^|\s)#быт(?=$|\s)/i.test(low) ||
     low.indexOf('купить') !== -1 ||
     low.indexOf('магазин') !== -1 ||
     low.indexOf('уборк') !== -1 ||
@@ -2836,7 +3160,7 @@ function parseRussianItem(rawText, createdAtIso, nowDate) {
     }
   }
 
-  if (!startTime) {
+  if (!startTime && !rangeMatch) {
     const atMatch = low.match(/(?:^|[\s,;(])в\s+(\d{1,2})(?:[:.\s](\d{2}))?(?:\s*ч(?:ас(?:а|ов)?)?)?(?=$|[\s,;.!?)])/i);
     if (atMatch) {
       const hh = Number(atMatch[1]);
@@ -3293,7 +3617,9 @@ function eveningCloudWrapTrigger() {
             : 60;
         // P1 #4: Exclude moving task ID and find slot BEFORE mutating date/time
         const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur, t.id);
-        t.updatedAt = now.toISOString();
+        const wrapIso = now.toISOString();
+        t.updatedAt = wrapIso;
+        stampFieldUpdatedAt(t, ['date', 'startTime', 'endTime'], wrapIso);
         if (slot) {
           t.date = tomorrowIso;
           t.startTime = slot.startTime;
@@ -3609,306 +3935,350 @@ function handleTelegramUpdate(upd, cfg) {
     const data = String(cb.data || '');
     const lock = LockService.getScriptLock();
     lock.waitLock(15000);
+    let locked = true;
+    let postLockTgCalls = [];
+    let needsCaldavDrain = false;
     try {
       const state = readDriveState();
       if (isTelegramUpdateProcessed(state, upd.update_id)) {
-        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Уже обработано' });
-        return;
-      }
-      const todayIso = fmtISO(new Date());
+        postLockTgCalls.push({ method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Уже обработано' } });
+      } else {
+        const todayIso = fmtISO(new Date());
 
-      if (data.indexOf('hab:') === 0 || data.indexOf('habc:') === 0) {
-        const isConfirmedOld = data.indexOf('habc:') === 0;
-        const rest = isConfirmedOld ? data.slice(5) : data.slice(4);
-        const dateMatch = rest.match(/^(\d{4}-\d{2}-\d{2}):(.+)$/);
+        if (data.indexOf('hab:') === 0 || data.indexOf('habc:') === 0) {
+          const isConfirmedOld = data.indexOf('habc:') === 0;
+          const rest = isConfirmedOld ? data.slice(5) : data.slice(4);
+          const dateMatch = rest.match(/^(\d{4}-\d{2}-\d{2}):(.+)$/);
 
-        // B3: Legacy hab:<id> button without date must NOT silently mutate today's log
-        if (!isConfirmedOld && !dateMatch) {
-          tgApi(token, 'editMessageReplyMarkup', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            reply_markup: buildHabitsKeyboard(state, todayIso),
-          });
-          tgApi(token, 'answerCallbackQuery', {
-            callback_query_id: cb.id,
-            text: 'Кнопка устарела — обновил список привычек на ' + todayIso + ', нажми ещё раз',
-            show_alert: true,
-          });
-          return;
-        }
+          // B3: Legacy hab:<id> button without date must NOT silently mutate today's log
+          if (!isConfirmedOld && !dateMatch) {
+            const kb = buildHabitsKeyboard(state, todayIso);
+            postLockTgCalls.push(
+              { method: 'editMessageReplyMarkup', payload: { chat_id: chatId, message_id: cb.message.message_id, reply_markup: kb } },
+              {
+                method: 'answerCallbackQuery',
+                payload: {
+                  callback_query_id: cb.id,
+                  text: 'Кнопка устарела — обновил список привычек на ' + todayIso + ', нажми ещё раз',
+                  show_alert: true,
+                },
+              }
+            );
+          } else {
+            const targetDate = dateMatch ? dateMatch[1] : todayIso;
+            const habitId = dateMatch ? dateMatch[2] : rest;
 
-        const targetDate = dateMatch ? dateMatch[1] : todayIso;
-        const habitId = dateMatch ? dateMatch[2] : rest;
-
-        // P2 #12: Stale button pressed after midnight must NOT silently mutate today's log
-        if (!isConfirmedOld && dateMatch && targetDate !== todayIso) {
-          tgApi(token, 'editMessageReplyMarkup', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            reply_markup: {
-              inline_keyboard: [
-                [
-                  {
-                    text: '✅ Отметить за ' + targetDate,
-                    callback_data: 'habc:' + targetDate + ':' + habitId,
+            // P2 #12: Stale button pressed after midnight must NOT silently mutate today's log
+            if (!isConfirmedOld && dateMatch && targetDate !== todayIso) {
+              const kbStale = {
+                inline_keyboard: [
+                  [
+                    {
+                      text: '✅ Отметить за ' + targetDate,
+                      callback_data: 'habc:' + targetDate + ':' + habitId,
+                    },
+                  ],
+                ].concat(buildHabitsKeyboard(state, todayIso).inline_keyboard),
+              };
+              postLockTgCalls.push(
+                { method: 'editMessageReplyMarkup', payload: { chat_id: chatId, message_id: cb.message.message_id, reply_markup: kbStale } },
+                {
+                  method: 'answerCallbackQuery',
+                  payload: {
+                    callback_query_id: cb.id,
+                    text: 'Кнопка за ' + targetDate + ' устарела. Подтвердите дату или отметьте за ' + todayIso,
+                    show_alert: true,
                   },
-                ],
-              ].concat(buildHabitsKeyboard(state, todayIso).inline_keyboard),
-            },
-          });
-          tgApi(token, 'answerCallbackQuery', {
-            callback_query_id: cb.id,
-            text: 'Кнопка за ' + targetDate + ' устарела. Подтвердите дату или отметьте за ' + todayIso,
-            show_alert: true,
-          });
-          return;
-        }
-
-        state.habitLogs = state.habitLogs || {};
-        const cur = Array.isArray(state.habitLogs[targetDate]) ? state.habitLogs[targetDate].slice() : [];
-        const idx = cur.indexOf(habitId);
-        if (idx === -1) cur.push(habitId);
-        else cur.splice(idx, 1);
-        state.habitLogs[targetDate] = cur;
-        state.habitLogsUpdatedAt = state.habitLogsUpdatedAt || {};
-        state.habitLogsUpdatedAt[targetDate] = new Date().toISOString();
-        state.habitLogsUpdatedAt[targetDate + '|' + habitId] = new Date().toISOString();
-        state.revision = (state.revision || 1) + 1;
-        state.updatedAt = new Date().toISOString();
-        recordTelegramUpdateProcessed(state, upd.update_id);
-        writeDriveState(state);
-
-        tgApi(token, 'editMessageReplyMarkup', {
-          chat_id: chatId,
-          message_id: cb.message.message_id,
-          reply_markup: buildHabitsKeyboard(state, targetDate),
-        });
-        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Сохранено за ' + targetDate });
-        return;
-      }
-
-      // Быстрые кнопки под добавленной записью и напоминаниями: done / snz / del / inb / mvt
-      const parts = data.split(':');
-      if (parts.length === 3 && parts[0] === 'done' && parts[1] === 'tk') {
-        const itemId = parts[2];
-        const nowIso = new Date().toISOString();
-        let doneTitle = '';
-        (state.tasks || []).forEach(function (t) {
-          if (t.id === itemId) {
-            t.done = true;
-            t.doneAt = nowIso;
-            t.updatedAt = nowIso;
-            doneTitle = t.title;
-            if (t.icloudUid && t.startTime && t.endTime) {
-              icloudPutEvent(cfg, {
-                uid: t.icloudUid,
-                title: '▫️ ' + t.title,
-                date: t.date,
-                startTime: t.startTime,
-                endTime: t.endTime,
-                description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
-                skipAlarms: true,
-              });
-            }
-          }
-        });
-        state.revision = (state.revision || 1) + 1;
-        state.updatedAt = nowIso;
-        writeDriveState(state);
-        tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: cb.message.message_id,
-          text: '✅ Выполнено: «' + (doneTitle || 'задача') + '»',
-        });
-        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Отмечено выполненным' });
-        return;
-      }
-
-      if (parts.length === 3 && parts[0] === 'snz') {
-        const kind = parts[1];
-        const itemId = parts[2];
-        let title = 'Напоминание';
-        let startTime = '';
-        let endTime = '';
-        let label = 'Штаб дня';
-        if (kind === 'tk') {
-          (state.tasks || []).forEach(function (t) {
-            if (t.id === itemId) {
-              title = t.title;
-              startTime = t.startTime || '';
-              endTime = t.endTime || '';
-              label = 'Слот · ' + (t.tag || 'Учёба');
-            }
-          });
-        } else if (kind === 'ev') {
-          (state.customEvents || []).forEach(function (e) {
-            if (e.id === itemId) {
-              title = e.title;
-              startTime = e.startTime || '';
-              endTime = e.endTime || '';
-              label = 'Календарь';
-            }
-          });
-        } else {
-          (state.lessonsCache || []).forEach(function (l) {
-            if (l.id === itemId) {
-              title = l.title;
-              startTime = l.startTime || '';
-              endTime = l.endTime || '';
-              label = 'Пара · iCloud';
-            }
-          });
-        }
-        const dueMs = Date.now() + 15 * 60000;
-        const props = PropertiesService.getScriptProperties();
-        props.setProperty(
-          'snz_' + dueMs + '_' + kind + '_' + itemId,
-          JSON.stringify({
-            dueMs: dueMs,
-            kind: kind,
-            id: itemId,
-            title: title,
-            startTime: startTime,
-            endTime: endTime,
-            label: label,
-          })
-        );
-        tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: cb.message.message_id,
-          text: '⏰ Напомню ещё раз через 15 минут: «' + title + '»',
-        });
-        tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Отложено на 15 мин' });
-        return;
-      }
-
-      if (parts.length === 3 && (parts[0] === 'del' || parts[0] === 'inb' || parts[0] === 'mvt')) {
-        const act = parts[0];
-        const kind = parts[1];
-        const itemId = parts[2];
-
-        if (act === 'del' || act === 'inb') {
-          let titleRemoved = '';
-          let tagRemoved = 'Учёба';
-          let icUid = null;
-
-          if (kind === 'ev') {
-            state.customEvents = (state.customEvents || []).filter(function (e) {
-              if (e.id === itemId) {
-                titleRemoved = e.title;
-                icUid = e.icloudUid || e.id;
-                return false;
-              }
-              return true;
-            });
-          } else if (kind === 'tk') {
-            state.tasks = (state.tasks || []).filter(function (t) {
-              if (t.id === itemId) {
-                titleRemoved = t.title;
-                tagRemoved = t.tag || 'Учёба';
-                icUid = t.icloudUid || t.id;
-                return false;
-              }
-              return true;
-            });
-          } else if (kind === 'dl') {
-            state.deadlines = (state.deadlines || []).filter(function (d) {
-              if (d.id === itemId) {
-                titleRemoved = d.title;
-                return false;
-              }
-              return true;
-            });
-          }
-
-          if (icUid) icloudDeleteEvent(cfg, icUid);
-          recordServerDeletedId(state, itemId);
-
-          if (act === 'inb' && titleRemoved) {
-            state.inbox = [
-              { id: uid('inb'), text: titleRemoved, tag: tagRemoved, createdAt: new Date().toISOString(), source: 'shortcut' },
-            ].concat(state.inbox || []);
-          }
-
-          state.revision = (state.revision || 1) + 1;
-          state.updatedAt = new Date().toISOString();
-          writeDriveState(state);
-
-          tgApi(token, 'editMessageText', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            text:
-              act === 'del'
-                ? '🗑 Удалено из Штаба дня и iCloud: «' + (titleRemoved || 'запись') + '»'
-                : '↩️ Перенесено во Входящие (и убрано из iCloud): «' + (titleRemoved || 'запись') + '»',
-          });
-          tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Готово' });
-          return;
-        }
-
-        if (act === 'mvt') {
-          const tomorrowIso = fmtISO(addDaysDate(new Date(), 1));
-          const lessons = getCombinedIcsLessons(state, false).lessons;
-          let movedLabel = '';
-          if (kind === 'ev') {
-            (state.customEvents || []).forEach(function (e) {
-              if (e.id === itemId) {
-                e.date = tomorrowIso;
-                e.updatedAt = new Date().toISOString();
-                if (e.icloudUid) {
-                  icloudPutEvent(cfg, {
-                    uid: e.icloudUid,
-                    title: e.title,
-                    date: e.date,
-                    startTime: e.startTime,
-                    endTime: e.endTime,
-                    location: e.location || '',
-                    description: 'Событие · Штаб дня',
-                  });
                 }
-                movedLabel = e.title + ' → ' + e.date + ' ' + e.startTime + '–' + e.endTime;
-              }
-            });
-          } else if (kind === 'tk') {
+              );
+            } else {
+              state.habitLogs = state.habitLogs || {};
+              const cur = Array.isArray(state.habitLogs[targetDate]) ? state.habitLogs[targetDate].slice() : [];
+              const idx = cur.indexOf(habitId);
+              if (idx === -1) cur.push(habitId);
+              else cur.splice(idx, 1);
+              state.habitLogs[targetDate] = cur;
+              state.habitLogsUpdatedAt = state.habitLogsUpdatedAt || {};
+              const habIso = new Date().toISOString();
+              state.habitLogsUpdatedAt[targetDate] = habIso;
+              state.habitLogsUpdatedAt[targetDate + '|' + habitId] = habIso;
+              state.revision = (state.revision || 1) + 1;
+              state.updatedAt = habIso;
+              recordTelegramUpdateProcessed(state, upd.update_id);
+              writeDriveState(state);
+
+              const kbUpdated = buildHabitsKeyboard(state, targetDate);
+              postLockTgCalls.push(
+                { method: 'editMessageReplyMarkup', payload: { chat_id: chatId, message_id: cb.message.message_id, reply_markup: kbUpdated } },
+                { method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Сохранено за ' + targetDate } }
+              );
+            }
+          }
+        } else {
+          // Быстрые кнопки под добавленной записью и напоминаниями: done / snz / del / inb / mvt
+          const parts = data.split(':');
+          if (parts.length === 3 && parts[0] === 'done' && parts[1] === 'tk') {
+            const itemId = parts[2];
+            const nowIso = new Date().toISOString();
+            let doneTitle = '';
             (state.tasks || []).forEach(function (t) {
               if (t.id === itemId) {
-                const dur = Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0));
-                const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur);
-                t.date = tomorrowIso;
-                t.updatedAt = new Date().toISOString();
-                if (slot) {
-                  t.startTime = slot.startTime;
-                  t.endTime = slot.endTime;
-                }
+                t.done = true;
+                t.doneAt = nowIso;
+                t.updatedAt = nowIso;
+                stampFieldUpdatedAt(t, ['done', 'doneAt'], nowIso);
+                doneTitle = t.title;
                 if (t.icloudUid && t.startTime && t.endTime) {
-                  icloudPutEvent(cfg, {
+                  enqueueCaldavOp(state, {
+                    op: 'put',
+                    opId: uid('calop'),
                     uid: t.icloudUid,
                     title: '▫️ ' + t.title,
                     date: t.date,
                     startTime: t.startTime,
                     endTime: t.endTime,
-                    description: 'Слот задачи · Штаб дня',
+                    description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
+                    skipAlarms: true,
                   });
+                  needsCaldavDrain = true;
                 }
-                movedLabel = t.title + ' → ' + t.date + ' ' + t.startTime + '–' + t.endTime;
               }
             });
+            state.revision = (state.revision || 1) + 1;
+            state.updatedAt = nowIso;
+            recordTelegramUpdateProcessed(state, upd.update_id);
+            writeDriveState(state);
+            postLockTgCalls.push(
+              { method: 'editMessageText', payload: { chat_id: chatId, message_id: cb.message.message_id, text: '✅ Выполнено: «' + (doneTitle || 'задача') + '»' } },
+              { method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Отмечено выполненным' } }
+            );
+          } else if (parts.length === 3 && parts[0] === 'snz') {
+            const kind = parts[1];
+            const itemId = parts[2];
+            let title = 'Напоминание';
+            let startTime = '';
+            let endTime = '';
+            let label = 'Штаб дня';
+            if (kind === 'tk') {
+              (state.tasks || []).forEach(function (t) {
+                if (t.id === itemId) {
+                  title = t.title;
+                  startTime = t.startTime || '';
+                  endTime = t.endTime || '';
+                  label = 'Слот · ' + (t.tag || 'Учёба');
+                }
+              });
+            } else if (kind === 'ev') {
+              (state.customEvents || []).forEach(function (e) {
+                if (e.id === itemId) {
+                  title = e.title;
+                  startTime = e.startTime || '';
+                  endTime = e.endTime || '';
+                  label = 'Календарь';
+                }
+              });
+            } else {
+              (state.lessonsCache || []).forEach(function (l) {
+                if (l.id === itemId) {
+                  title = l.title;
+                  startTime = l.startTime || '';
+                  endTime = l.endTime || '';
+                  label = 'Пара · iCloud';
+                }
+              });
+            }
+            const dueMs = Date.now() + 15 * 60000;
+            const props = PropertiesService.getScriptProperties();
+            props.setProperty(
+              'snz_' + dueMs + '_' + kind + '_' + itemId,
+              JSON.stringify({
+                dueMs: dueMs,
+                kind: kind,
+                id: itemId,
+                title: title,
+                startTime: startTime,
+                endTime: endTime,
+                label: label,
+              })
+            );
+            if (upd.update_id !== undefined && upd.update_id !== null) {
+              recordTelegramUpdateProcessed(state, upd.update_id);
+              writeDriveState(state);
+            }
+            postLockTgCalls.push(
+              { method: 'editMessageText', payload: { chat_id: chatId, message_id: cb.message.message_id, text: '⏰ Напомню ещё раз через 15 минут: «' + title + '»' } },
+              { method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Отложено на 15 мин' } }
+            );
+          } else if (parts.length === 3 && (parts[0] === 'del' || parts[0] === 'inb' || parts[0] === 'mvt')) {
+            const act = parts[0];
+            const kind = parts[1];
+            const itemId = parts[2];
+
+            if (act === 'del' || act === 'inb') {
+              let titleRemoved = '';
+              let tagRemoved = 'Учёба';
+              let icUid = null;
+
+              if (kind === 'ev') {
+                state.customEvents = (state.customEvents || []).filter(function (e) {
+                  if (e.id === itemId) {
+                    titleRemoved = e.title;
+                    icUid = e.icloudUid || e.id;
+                    return false;
+                  }
+                  return true;
+                });
+              } else if (kind === 'tk') {
+                state.tasks = (state.tasks || []).filter(function (t) {
+                  if (t.id === itemId) {
+                    titleRemoved = t.title;
+                    tagRemoved = t.tag || 'Учёба';
+                    icUid = t.icloudUid || t.id;
+                    return false;
+                  }
+                  return true;
+                });
+              } else if (kind === 'dl') {
+                state.deadlines = (state.deadlines || []).filter(function (d) {
+                  if (d.id === itemId) {
+                    titleRemoved = d.title;
+                    return false;
+                  }
+                  return true;
+                });
+              }
+
+              if (icUid) {
+                enqueueCaldavOp(state, { op: 'delete', opId: uid('calop'), uid: icUid });
+                needsCaldavDrain = true;
+              }
+              const nextRevDel = (state.revision || 1) + 1;
+              recordServerDeletedId(state, itemId, nextRevDel);
+
+              if (act === 'inb' && titleRemoved) {
+                state.inbox = [
+                  { id: uid('inb'), text: titleRemoved, tag: tagRemoved, createdAt: new Date().toISOString(), source: 'shortcut' },
+                ].concat(state.inbox || []);
+              }
+
+              state.revision = nextRevDel;
+              state.updatedAt = new Date().toISOString();
+              recordTelegramUpdateProcessed(state, upd.update_id);
+              writeDriveState(state);
+
+              postLockTgCalls.push(
+                {
+                  method: 'editMessageText',
+                  payload: {
+                    chat_id: chatId,
+                    message_id: cb.message.message_id,
+                    text:
+                      act === 'del'
+                        ? '🗑 Удалено из Штаба дня и iCloud: «' + (titleRemoved || 'запись') + '»'
+                        : '↩️ Перенесено во Входящие (и убрано из iCloud): «' + (titleRemoved || 'запись') + '»',
+                  },
+                },
+                { method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Готово' } }
+              );
+            } else if (act === 'mvt') {
+              const tomorrowIso = fmtISO(addDaysDate(new Date(), 1));
+              const lessons = isLessonsCacheWarm(state)
+                ? (Array.isArray(state.lessonsCache) ? state.lessonsCache : [])
+                : getCombinedIcsLessons(state, false).lessons;
+              const mvtIso = new Date().toISOString();
+              let movedLabel = '';
+              if (kind === 'ev') {
+                (state.customEvents || []).forEach(function (e) {
+                  if (e.id === itemId) {
+                    e.date = tomorrowIso;
+                    e.updatedAt = mvtIso;
+                    stampFieldUpdatedAt(e, ['date'], mvtIso);
+                    if (e.icloudUid) {
+                      enqueueCaldavOp(state, {
+                        op: 'put',
+                        opId: uid('calop'),
+                        uid: e.icloudUid,
+                        title: e.title,
+                        date: e.date,
+                        startTime: e.startTime,
+                        endTime: e.endTime,
+                        location: e.location || '',
+                        description: 'Событие · Штаб дня',
+                      });
+                      needsCaldavDrain = true;
+                    }
+                    movedLabel = e.title + ' → ' + e.date + ' ' + e.startTime + '–' + e.endTime;
+                  }
+                });
+              } else if (kind === 'tk') {
+                (state.tasks || []).forEach(function (t) {
+                  if (t.id === itemId) {
+                    const hadSlot = Boolean(t.startTime && t.endTime);
+                    const dur = Math.max(30, (toMins(t.endTime) || 60) - (toMins(t.startTime) || 0));
+                    const slot = findFreeSlotCloud(state, lessons, tomorrowIso, dur, t.id);
+                    t.date = tomorrowIso;
+                    t.updatedAt = mvtIso;
+                    stampFieldUpdatedAt(t, ['date', 'startTime', 'endTime'], mvtIso);
+                    if (slot) {
+                      t.startTime = slot.startTime;
+                      t.endTime = slot.endTime;
+                      if (t.icloudUid) {
+                        enqueueCaldavOp(state, {
+                          op: 'put',
+                          opId: uid('calop'),
+                          uid: t.icloudUid,
+                          title: '▫️ ' + t.title,
+                          date: t.date,
+                          startTime: t.startTime,
+                          endTime: t.endTime,
+                          description: 'Слот задачи · Штаб дня',
+                        });
+                        needsCaldavDrain = true;
+                      }
+                      movedLabel = t.title + ' → ' + t.date + ' ' + t.startTime + '–' + t.endTime;
+                    } else {
+                      delete t.startTime;
+                      delete t.endTime;
+                      if (hadSlot || t.icloudUid) {
+                        enqueueCaldavOp(state, { op: 'delete', opId: uid('calop'), uid: t.icloudUid || t.id });
+                        needsCaldavDrain = true;
+                      }
+                      movedLabel = t.title + ' → ' + t.date + ' (без слота)';
+                    }
+                  }
+                });
+              }
+              state.revision = (state.revision || 1) + 1;
+              state.updatedAt = mvtIso;
+              recordTelegramUpdateProcessed(state, upd.update_id);
+              writeDriveState(state);
+              postLockTgCalls.push(
+                {
+                  method: 'editMessageText',
+                  payload: {
+                    chat_id: chatId,
+                    message_id: cb.message.message_id,
+                    text: '📅 Перенесено на завтра (и обновлено в iCloud):\n' + movedLabel,
+                  },
+                },
+                { method: 'answerCallbackQuery', payload: { callback_query_id: cb.id, text: 'Перенесено на завтра' } }
+              );
+            }
           }
-          state.revision = (state.revision || 1) + 1;
-          state.updatedAt = new Date().toISOString();
-          writeDriveState(state);
-          tgApi(token, 'editMessageText', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            text: '📅 Перенесено на завтра (и обновлено в iCloud):\n' + movedLabel,
-          });
-          tgApi(token, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Перенесено на завтра' });
-          return;
         }
       }
     } finally {
-      lock.releaseLock();
+      if (locked) {
+        lock.releaseLock();
+        locked = false;
+      }
     }
+    if (needsCaldavDrain) {
+      drainIcloudPendingWithLease(cfg, { respectBackoff: true, maxPasses: 1 });
+    }
+    postLockTgCalls.forEach(function (call) {
+      tgApi(token, call.method, call.payload);
+    });
     return;
   }
 
@@ -4107,23 +4477,30 @@ function handleTelegramUpdate(upd, cfg) {
   if (!audioB64 && inputText.indexOf('? ') === 0) {
     const lockInb = LockService.getScriptLock();
     lockInb.waitLock(15000);
+    let inbAdded = null;
     try {
       const st = readDriveState();
-      const cleanIdea = inputText.slice(2).trim();
-      const item = {
-        id: uid('inb-tg'),
-        text: cleanIdea,
-        tag: detectTag(cleanIdea),
-        createdAt: new Date().toISOString(),
-        source: 'shortcut',
-      };
-      st.inbox = [item].concat(st.inbox || []);
-      st.revision = (st.revision || 1) + 1;
-      st.updatedAt = new Date().toISOString();
-      writeDriveState(st);
-      tgSend(token, chatId, '💭 Сохранено во *Входящие* (без слота):\n' + cleanIdea, null);
+      if (!isTelegramUpdateProcessed(st, upd.update_id)) {
+        const cleanIdea = inputText.slice(2).trim();
+        const item = {
+          id: uid('inb-tg'),
+          text: cleanIdea,
+          tag: detectTag(cleanIdea),
+          createdAt: new Date().toISOString(),
+          source: 'shortcut',
+        };
+        st.inbox = [item].concat(st.inbox || []);
+        st.revision = (st.revision || 1) + 1;
+        st.updatedAt = new Date().toISOString();
+        recordTelegramUpdateProcessed(st, upd.update_id);
+        writeDriveState(st);
+        inbAdded = cleanIdea;
+      }
     } finally {
       lockInb.releaseLock();
+    }
+    if (inbAdded !== null) {
+      tgSend(token, chatId, '💭 Сохранено во *Входящие* (без слота):\n' + inbAdded, null);
     }
     return;
   }
@@ -4132,7 +4509,8 @@ function handleTelegramUpdate(upd, cfg) {
     msg.reply_to_message && msg.reply_to_message.text ? String(msg.reply_to_message.text).slice(0, 250) : '';
   let preClassifiedTg = null;
   try {
-    const snapTg = readDriveState();
+    const snapTg = readStateHot();
+    if (isTelegramUpdateProcessed(snapTg, upd.update_id)) return;
     preClassifiedTg = prepareIncomingClassification(snapTg, cfg, inputText, audioB64, audioMime, replyContext);
   } catch (_) {
     preClassifiedTg = null;
@@ -4140,105 +4518,142 @@ function handleTelegramUpdate(upd, cfg) {
 
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
+  let res = null;
+  let shouldDrainCaldav = false;
+  let alreadyDone = false;
   try {
     const state = readDriveState();
-    const res = processIncomingInstant(
-      state,
-      cfg,
-      inputText,
-      audioB64,
-      audioMime,
-      isPhotoInput ? 'Telegram-фото' : audioB64 ? 'Telegram-голос' : 'Telegram',
-      replyContext,
-      preClassifiedTg
-    );
-
-    const hasMemChanges =
-      (res.memorySaved && res.memorySaved.length > 0) ||
-      (res.memoryDeleted && res.memoryDeleted.length > 0) ||
-      (res.memoryNotFound && res.memoryNotFound.length > 0);
-
-    if ((!res.placed || !res.placed.length) && !hasMemChanges) {
-      tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
-      return;
+    if (isTelegramUpdateProcessed(state, upd.update_id)) {
+      alreadyDone = true;
+    } else {
+      res = processIncomingInstant(
+        state,
+        cfg,
+        inputText,
+        audioB64,
+        audioMime,
+        isPhotoInput ? 'Telegram-фото' : audioB64 ? 'Telegram-голос' : 'Telegram',
+        replyContext,
+        preClassifiedTg,
+        true // deferFlush: release LockService before CalDAV & Telegram HTTP calls (B4)
+      );
+      recordTelegramUpdateProcessed(state, upd.update_id);
+      writeDriveState(state);
+      shouldDrainCaldav = Array.isArray(state.icloudPending) && state.icloudPending.length > 0;
     }
-
-    const replyLines = [];
-    if (isPhotoInput) {
-      replyLines.push('🖼 _Распознано с фото_\n');
-    } else if (audioB64 && res.transcript) {
-      replyLines.push('🎙 _«' + res.transcript + '»_\n');
-    }
-
-    (res.placed || []).forEach(function (p) {
-      const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
-      if (p.op === 'not_found') {
-        replyLines.push(
-          p.matches > 1
-            ? '🤔 Нашёл несколько записей «' + p.title + '». Уточни дату или время.'
-            : '🤔 Не нашёл «' + p.title + '», ничего не менял. Уточни название или дату.'
-        );
-      } else if (p.op === 'delete') {
-        replyLines.push('🗑 *Удалено*' + icBadge + ':\n' + p.title);
-      } else if (p.op === 'update' && p.kind === 'event') {
-        replyLines.push(
-          '✏️ *Обновлено в календаре* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
-            p.title
-        );
-      } else if (p.op === 'update' && p.kind === 'task') {
-        replyLines.push(
-          '✏️ *Обновлён слот* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
-            p.title
-        );
-      } else if (p.op === 'update' && p.kind === 'deadline') {
-        replyLines.push('✏️ *Обновлён дедлайн* (`до ' + p.dueDate + '`)\n' + p.title);
-      } else if (p.kind === 'event') {
-        replyLines.push(
-          '📅 *В календарь* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
-            p.title
-        );
-        if (p.shifted && p.shifted.length) {
-          replyLines.push('_Сдвинуто:_ ' + p.shifted.join(', '));
-        }
-      } else if (p.kind === 'task') {
-        replyLines.push(
-          '📌 *Слот задачи* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
-            p.title
-        );
-      } else if (p.kind === 'deadline') {
-        replyLines.push(
-          '🎯 *Дедлайн* (`до ' + p.dueDate + '` · ' + p.size + ')\n' +
-            p.title +
-            (p.subtasksCount ? '\n_Разбито на ' + p.subtasksCount + ' шага_' : '')
-        );
-      } else {
-        replyLines.push('📥 *Во входящие:* ' + p.title);
-      }
-    });
-
-    if (res.memorySaved && res.memorySaved.length) {
-      const mText = res.memorySaved
-        .map(function (m) {
-          return '• *' + m.key + '* — ' + m.fact;
-        })
-        .join('\n');
-      replyLines.push('🧠 *Запомнил в долгую память:*\n' + mText);
-    }
-    if (res.memoryDeleted && res.memoryDeleted.length) {
-      replyLines.push('🧹 *Удалил из памяти:* ' + res.memoryDeleted.join(', '));
-    }
-    if (res.memoryNotFound && res.memoryNotFound.length) {
-      replyLines.push('🤔 *Не нашёл в памяти:* ' + res.memoryNotFound.join(', '));
-    }
-
-    const kb =
-      res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete' && res.placed[0].op !== 'not_found'
-        ? buildItemQuickActionsKeyboard(res.placed[0])
-        : null;
-    tgSend(token, chatId, replyLines.join('\n\n'), kb);
   } finally {
     lock.releaseLock();
   }
+
+  if (alreadyDone || !res) return;
+
+  if (shouldDrainCaldav) {
+    drainIcloudPendingWithLease(cfg, {
+      respectBackoff: true,
+      maxPasses: 1,
+      deferBackoffOnFirstFailure: true,
+    });
+    const latestAfterTg = readStateHot();
+    const stillPendingTg = {};
+    (latestAfterTg.icloudPending || []).forEach(function (item) {
+      if (item && item.uid) stillPendingTg[item.uid] = true;
+    });
+    const stillDeadTg = {};
+    (latestAfterTg.icloudDeadLetter || []).forEach(function (item) {
+      if (item && item.uid) stillDeadTg[item.uid] = true;
+    });
+    (res.placed || []).forEach(function (p) {
+      const pUid = p.icloudUid || p.id;
+      if (pUid && (p.op === 'delete' || ((p.kind === 'task' || p.kind === 'event') && p.startTime))) {
+        p.icloudOk = !stillPendingTg[pUid] && !stillDeadTg[pUid];
+        p.icloudStatus = p.icloudOk ? 'in_calendar' : 'pending_icloud';
+      }
+    });
+  }
+
+  const hasMemChanges =
+    (res.memorySaved && res.memorySaved.length > 0) ||
+    (res.memoryDeleted && res.memoryDeleted.length > 0) ||
+    (res.memoryNotFound && res.memoryNotFound.length > 0);
+
+  if ((!res.placed || !res.placed.length) && !hasMemChanges) {
+    tgSend(token, chatId, '🤔 Не удалось распознать задачу. Попробуй чуть конкретнее.', null);
+    return;
+  }
+
+  const replyLines = [];
+  if (isPhotoInput) {
+    replyLines.push('🖼 _Распознано с фото_\n');
+  } else if (audioB64 && res.transcript) {
+    replyLines.push('🎙 _«' + res.transcript + '»_\n');
+  }
+
+  (res.placed || []).forEach(function (p) {
+    const icBadge = p.icloudOk ? ' · ☁️ iCloud' : '';
+    if (p.op === 'not_found') {
+      replyLines.push(
+        p.matches > 1
+          ? '🤔 Нашёл несколько записей «' + p.title + '». Уточни дату или время.'
+          : '🤔 Не нашёл «' + p.title + '», ничего не менял. Уточни название или дату.'
+      );
+    } else if (p.op === 'delete') {
+      replyLines.push('🗑 *Удалено*' + icBadge + ':\n' + p.title);
+    } else if (p.op === 'update' && p.kind === 'event') {
+      replyLines.push(
+        '✏️ *Обновлено в календаре* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
+          p.title
+      );
+    } else if (p.op === 'update' && p.kind === 'task') {
+      replyLines.push(
+        '✏️ *Обновлён слот* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
+          p.title
+      );
+    } else if (p.op === 'update' && p.kind === 'deadline') {
+      replyLines.push('✏️ *Обновлён дедлайн* (`до ' + p.dueDate + '`)\n' + p.title);
+    } else if (p.kind === 'event') {
+      replyLines.push(
+        '📅 *В календарь* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '`' + icBadge + ')\n' +
+          p.title
+      );
+      if (p.shifted && p.shifted.length) {
+        replyLines.push('_Сдвинуто:_ ' + p.shifted.join(', '));
+      }
+    } else if (p.kind === 'task') {
+      replyLines.push(
+        '📌 *Слот задачи* (`' + p.date + ' ' + p.startTime + '–' + p.endTime + '` · ' + p.tag + icBadge + ')\n' +
+          p.title
+      );
+    } else if (p.kind === 'deadline') {
+      replyLines.push(
+        '🎯 *Дедлайн* (`до ' + p.dueDate + '` · ' + p.size + ')\n' +
+          p.title +
+          (p.subtasksCount ? '\n_Разбито на ' + p.subtasksCount + ' шага_' : '')
+      );
+    } else {
+      replyLines.push('📥 *Во входящие:* ' + p.title);
+    }
+  });
+
+  if (res.memorySaved && res.memorySaved.length) {
+    const mText = res.memorySaved
+      .map(function (m) {
+        return '• *' + m.key + '* — ' + m.fact;
+      })
+      .join('\n');
+    replyLines.push('🧠 *Запомнил в долгую память:*\n' + mText);
+  }
+  if (res.memoryDeleted && res.memoryDeleted.length) {
+    replyLines.push('🧹 *Удалил из памяти:* ' + res.memoryDeleted.join(', '));
+  }
+  if (res.memoryNotFound && res.memoryNotFound.length) {
+    replyLines.push('🤔 *Не нашёл в памяти:* ' + res.memoryNotFound.join(', '));
+  }
+
+  const kb =
+    res.placed && res.placed.length === 1 && res.placed[0].op !== 'delete' && res.placed[0].op !== 'not_found'
+      ? buildItemQuickActionsKeyboard(res.placed[0])
+      : null;
+  tgSend(token, chatId, replyLines.join('\n\n'), kb);
 }
 
 /**
@@ -4413,22 +4828,105 @@ function eveningHabitsReminderTrigger() {
 // ПАРСЕР КАЛЕНДАРЕЙ iCloud / Google (.ics)
 // ============================================================================
 
+function makeIcsCacheKey(srcTag, cleanUrl) {
+  const encoded =
+    typeof Utilities !== 'undefined' && typeof Utilities.base64EncodeWebSafe === 'function'
+      ? Utilities.base64EncodeWebSafe(cleanUrl)
+      : Utilities.base64Encode(cleanUrl).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return 'ics_v2_' + srcTag + '_' + encoded.slice(0, 70);
+}
+
 function getCombinedIcsLessons(state, forceRefresh) {
   const saved = Array.isArray(state.lessonsCache) ? state.lessonsCache : [];
   let failed = false;
-  function load(url, tag) {
-    if (!url) return [];
-    try {
-      return getLessonsFromIcs(url, forceRefresh, tag).lessons;
-    } catch (err) {
-      failed = true;
-      Logger.log('ICS ' + tag + ' недоступен, беру сохранённые пары: ' + err);
-      return saved.filter(function (l) {
-        return (l.source || 'icloud') === tag;
-      });
-    }
+  const sources = [];
+  if (state.icsUrl && typeof state.icsUrl === 'string' && state.icsUrl.trim()) {
+    sources.push({ rawUrl: state.icsUrl, tag: 'icloud' });
   }
-  const all = load(state.icsUrl, 'icloud').concat(load(state.extraIcsUrl, 'gcal'));
+  if (state.extraIcsUrl && typeof state.extraIcsUrl === 'string' && state.extraIcsUrl.trim()) {
+    sources.push({ rawUrl: state.extraIcsUrl, tag: 'gcal' });
+  }
+  if (sources.length === 0) {
+    return { lessons: [], updatedAt: new Date().toISOString(), stale: false };
+  }
+
+  const cache = CacheService.getScriptCache();
+  const resolved = {};
+  const toFetch = [];
+
+  sources.forEach(function (src) {
+    const cleanUrl = src.rawUrl.trim().replace(/^webcal:\/\//i, 'https://');
+    if (
+      !/^https:\/\//i.test(cleanUrl) ||
+      /^https:\/\/(localhost|127\.|10\.|192\.168\.|169\.254\.|\[::1\])/i.test(cleanUrl)
+    ) {
+      failed = true;
+      resolved[src.tag] = saved.filter(function (l) {
+        return (l.source || 'icloud') === src.tag;
+      });
+      return;
+    }
+    const cacheKey = makeIcsCacheKey(src.tag, cleanUrl);
+    if (!forceRefresh) {
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        try {
+          resolved[src.tag] = JSON.parse(cached).lessons || [];
+          return;
+        } catch (_) {}
+      }
+      if (cache.get(cacheKey + '_down')) {
+        failed = true;
+        resolved[src.tag] = saved.filter(function (l) {
+          return (l.source || 'icloud') === src.tag;
+        });
+        return;
+      }
+    }
+    toFetch.push({ tag: src.tag, cleanUrl: cleanUrl, cacheKey: cacheKey });
+  });
+
+  if (toFetch.length > 0) {
+    const reqs = toFetch.map(function (item) {
+      return { url: item.cleanUrl, muteHttpExceptions: true, followRedirects: true };
+    });
+    let resps = null;
+    try {
+      resps = fetchAllCompat(reqs);
+    } catch (_) {
+      resps = null;
+    }
+    toFetch.forEach(function (item, idx) {
+      try {
+        const resp = resps && resps[idx] ? resps[idx] : UrlFetchApp.fetch(item.cleanUrl, { muteHttpExceptions: true, followRedirects: true });
+        if (resp.getResponseCode() >= 400) {
+          cache.put(item.cacheKey + '_down', '1', 120);
+          throw new Error('HTTP ' + resp.getResponseCode());
+        }
+        const icsText = resp.getContentText('UTF-8');
+        const lessons = parseIcs16Days(icsText).map(function (ev) {
+          ev.source = item.tag;
+          return ev;
+        });
+        const payload = { lessons: lessons, updatedAt: new Date().toISOString() };
+        try {
+          cache.put(item.cacheKey, JSON.stringify(payload), ICS_CACHE_SECONDS);
+        } catch (cErr) {
+          Logger.log('ICS cache: ' + cErr);
+        }
+        resolved[item.tag] = lessons;
+      } catch (err) {
+        failed = true;
+        cache.put(item.cacheKey + '_down', '1', 120);
+        Logger.log('ICS ' + item.tag + ' недоступен, беру сохранённые пары: ' + err);
+        resolved[item.tag] = saved.filter(function (l) {
+          return (l.source || 'icloud') === item.tag;
+        });
+      }
+    });
+  }
+
+  const all = (resolved.icloud || []).concat(resolved.gcal || []);
   all.sort(function (a, b) {
     return a.date === b.date ? a.startTime.localeCompare(b.startTime) : a.date.localeCompare(b.date);
   });
@@ -4452,7 +4950,7 @@ function getLessonsFromIcs(icsUrl, forceRefresh, sourceTag) {
     throw new Error('Недопустимый URL календаря .ics');
   }
   const cache = CacheService.getScriptCache();
-  const cacheKey = 'ics_v2_' + src + '_' + Utilities.base64EncodeWebSafe(cleanUrl).slice(0, 70);
+  const cacheKey = makeIcsCacheKey(src, cleanUrl);
 
   if (!forceRefresh) {
     const cached = cache.get(cacheKey);
@@ -4764,7 +5262,13 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
     }
     else if (prop === 'EXDATE') {
       val.split(',').forEach(function (p) {
-        const dt = parseIcsDt(p, params);
+        const trimmed = p.trim();
+        const dateOnlyMatch = trimmed.match(/^(\d{4})(\d{2})(\d{2})$/);
+        if (dateOnlyMatch) {
+          cur.exdates.push(dateOnlyMatch[1] + '-' + dateOnlyMatch[2] + '-' + dateOnlyMatch[3]);
+          return;
+        }
+        const dt = parseIcsDt(trimmed, params);
         if (dt) {
           cur.exdates.push(fromUtcMsToPlannerGas(dt.getTime()).dateIso);
           cur.exdateUtcMs.push(dt.getTime());

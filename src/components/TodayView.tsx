@@ -466,7 +466,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenEveningCheckIn}
-                className={`min-h-[36px] px-3 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5 transition-colors ${
+                className={`min-h-[44px] h-11 px-3 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5 transition-colors ${
                   isEvening
                     ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'

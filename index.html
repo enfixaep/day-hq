@@ -9,10 +9,37 @@
     <meta name="apple-mobile-web-app-title" content="Штаб дня" />
     <meta name="theme-color" content="#F7F6F3" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
+    <link rel="preconnect" href="https://script.google.com" crossorigin />
+    <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin />
     <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon-v2.png" />
     <title>Штаб дня</title>
-    <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+    <script>
+      (function () {
+        try {
+          var isTg =
+            /(?:^|[?#&])tgWebApp(?:Data|Platform|Version)=/.test(
+              window.location.hash + window.location.search
+            ) ||
+            Boolean(window.TelegramWebviewProxy || window.TelegramWebview) ||
+            /Telegram/i.test(navigator.userAgent || '') ||
+            Boolean(sessionStorage.getItem('__telegram__initParams'));
+          if (isTg) {
+            var s = document.createElement('script');
+            s.src = 'https://telegram.org/js/telegram-web-app.js';
+            s.async = true;
+            s.onload = function () {
+              try {
+                var tg = window.Telegram && window.Telegram.WebApp;
+                if (tg && typeof tg.ready === 'function') tg.ready();
+                if (tg && typeof tg.expand === 'function') tg.expand();
+              } catch (e) {}
+            };
+            document.head.appendChild(s);
+          }
+        } catch (e) {}
+      })();
+    </script>
     <script>
       (function () {
         try {

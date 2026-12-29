@@ -347,15 +347,24 @@ export function parseICSLessons(
       case 'RRULE':
         cur.rrule = val.trim();
         break;
-      case 'EXDATE':
+      case 'EXDATE': {
+        const isValueDate = /(?:^|;)VALUE=DATE(?:$|;)/i.test(params);
         for (const part of val.split(',')) {
-          const dt = parseICSDateTime(part, params);
-          if (dt) {
-            cur.exdates.push(dt.dateIso);
-            cur.exdateUtcMs.push(dt.utcMs);
+          const wc = parseWallClock(part, params);
+          if (!wc) continue;
+          if (wc.isDateOnly || isValueDate) {
+            const iso = `${String(wc.y).padStart(4, '0')}-${String(wc.m).padStart(2, '0')}-${String(wc.d).padStart(2, '0')}`;
+            cur.exdates.push(iso);
+          } else {
+            const dt = parseICSDateTime(part, params);
+            if (dt) {
+              cur.exdates.push(dt.dateIso);
+              cur.exdateUtcMs.push(dt.utcMs);
+            }
           }
         }
         break;
+      }
       case 'RECURRENCE-ID': {
         const dt = parseICSDateTime(val, params);
         if (dt) {

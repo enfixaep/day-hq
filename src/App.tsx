@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Settings,
   Sun,
+  X,
 } from 'lucide-react';
 import { LessonBlock, ScheduledTask } from './types';
 import { formatRussianHeaderDate, todayISO } from './lib/dates';
@@ -584,14 +585,14 @@ export const App: React.FC = () => {
       {/* Floating Undo / Info Toast */}
       {store.toast && (
         <div className="fixed bottom-24 lg:bottom-6 inset-x-0 lg:left-[256px] z-50 px-4 pointer-events-none flex justify-center">
-          <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] px-4 py-3 shadow-lg flex items-center justify-between gap-3 text-[13px]">
-            <span className="truncate">{store.toast.message}</span>
-            <div className="flex items-center gap-2 shrink-0">
+          <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] pl-4 pr-1.5 py-1.5 shadow-lg flex items-center justify-between gap-2 text-[13px]">
+            <span className="truncate py-2">{store.toast.message}</span>
+            <div className="flex items-center gap-1 shrink-0">
               {store.toast.canUndo && (
                 <button
                   type="button"
                   onClick={store.undoLast}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)]/20 font-medium text-[12.5px] active:scale-95 transition-transform"
+                  className="min-h-[44px] h-11 px-3.5 rounded-xl bg-[var(--bg-elevated)]/20 font-medium text-[12.5px] flex items-center justify-center active:scale-95 transition-transform"
                 >
                   Отменить
                 </button>
@@ -600,9 +601,9 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={store.dismissToast}
                 aria-label="Закрыть"
-                className="opacity-70 hover:opacity-100 text-[12px] px-1.5 py-1"
+                className="min-h-[44px] min-w-[44px] h-11 w-11 rounded-xl flex items-center justify-center opacity-75 hover:opacity-100 active:bg-[var(--bg-elevated)]/15 transition-colors"
               >
-                ✕
+                <X className="w-4 h-4" strokeWidth={1.75} />
               </button>
             </div>
           </div>

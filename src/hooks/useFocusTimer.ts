@@ -99,6 +99,21 @@ export function markSessionCredited(sessionId: string): boolean {
   }
 }
 
+export function safeVibrate(pattern: number | number[]): boolean {
+  try {
+    if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') {
+      return false;
+    }
+    const nav = navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } };
+    if (nav.userActivation && nav.userActivation.hasBeenActive === false) {
+      return false;
+    }
+    return Boolean(navigator.vibrate(pattern));
+  } catch {
+    return false;
+  }
+}
+
 function playGentleChime() {
   try {
     const AudioCtx =
@@ -183,11 +198,7 @@ export function useFocusTimer(
     persistState(false, 0, null);
     if (!hasCreditedSession(sid) && markSessionCredited(sid)) {
       playGentleChime();
-      try {
-        navigator.vibrate?.([15, 40, 15]);
-      } catch {
-        // ignore
-      }
+      safeVibrate([15, 40, 15]);
       onFocusCompleted(activeTaskIdRef.current, presetMinsRef.current);
     }
   }, [onFocusCompleted, persistState]);

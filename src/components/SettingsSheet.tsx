@@ -393,7 +393,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                         aria-label="Редактировать рутину"
                         className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil className="w-4 h-4" strokeWidth={1.75} />
                       </button>
                       <button
                         type="button"
@@ -401,7 +401,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                         aria-label={r.enabled ? 'Отключить рутину' : 'Включить рутину'}
                         className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
                       >
-                        {r.enabled ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {r.enabled ? <EyeOff className="w-4 h-4" strokeWidth={1.75} /> : <Eye className="w-4 h-4" strokeWidth={1.75} />}
                       </button>
                       <button
                         type="button"
@@ -409,7 +409,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                         aria-label="Удалить рутину"
                         className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--terra)] active:bg-[var(--terra-soft)]"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                       </button>
                     </div>
                   </div>
@@ -504,7 +504,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 disabled={!rTitle.trim() || rDays.length === 0}
                 className="w-full h-11 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13.5px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-4 h-4" strokeWidth={1.75} />
                 {editRoutineId ? 'Сохранить рутину' : 'Добавить рутину'}
               </button>
             </form>
@@ -538,7 +538,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       aria-label="Редактировать"
                       className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
                     >
-                      <Pencil className="w-3.5 h-3.5" />
+                      <Pencil className="w-4 h-4" strokeWidth={1.75} />
                     </button>
                     <button
                       type="button"
@@ -546,7 +546,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       aria-label={h.hidden ? 'Показать' : 'Скрыть'}
                       className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] active:bg-[var(--bg-subtle)]"
                     >
-                      {h.hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      {h.hidden ? <Eye className="w-4 h-4" strokeWidth={1.75} /> : <EyeOff className="w-4 h-4" strokeWidth={1.75} />}
                     </button>
                     <button
                       type="button"
@@ -554,7 +554,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                       aria-label="Удалить"
                       className="h-9 w-9 rounded-lg flex items-center justify-center text-[var(--terra)] active:bg-[var(--terra-soft)]"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                     </button>
                   </div>
                 </div>
@@ -661,7 +661,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 type="submit"
                 className="w-full h-10 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13.5px] font-medium flex items-center justify-center gap-1.5"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-4 h-4" strokeWidth={1.75} />
                 {editingId ? 'Сохранить изменения' : 'Добавить привычку'}
               </button>
             </form>
@@ -761,7 +761,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             {!(settings.endpointUrl && settings.secretKey) && (
               <div className="pt-1">
                 <label className="w-full h-10 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg)] text-[12.5px] text-[var(--text-secondary)] flex items-center justify-center gap-2 cursor-pointer active:bg-[var(--bg-subtle)]">
-                  <Upload className="w-3.5 h-3.5" />
+                  <Upload className="w-4 h-4" strokeWidth={1.75} />
                   <span>Или загрузить файл `.ics` вручную (локальный режим)</span>
                   <input
                     type="file"
@@ -778,11 +778,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
                     {healthStatus === 'checking' ? (
-                      <Loader2 className="w-4 h-4 text-[var(--accent)] animate-spin" />
+                      <Loader2 className="w-4 h-4 text-[var(--accent)] animate-spin" strokeWidth={1.75} />
                     ) : healthStatus === 'ok' ? (
-                      <CheckCircle2 className="w-4 h-4 text-[var(--ok)]" />
+                      <CheckCircle2 className="w-4 h-4 text-[var(--ok)]" strokeWidth={1.75} />
                     ) : (
-                      <AlertTriangle className="w-4 h-4 text-[var(--terra)]" />
+                      <AlertTriangle className="w-4 h-4 text-[var(--terra)]" strokeWidth={1.75} />
                     )}
                     <span>
                       {healthStatus === 'checking'
@@ -819,9 +819,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                     setTestingPush(true);
                     void onTestReminder().finally(() => setTestingPush(false));
                   }}
-                  className="w-full h-9 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-98 disabled:opacity-50"
+                  className="w-full min-h-[44px] h-11 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-95 transition-colors disabled:opacity-50"
                 >
-                  <Bell className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <Bell className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.75} />
                   <span>
                     {testingPush
                       ? 'Отправляю в Telegram...'
@@ -846,9 +846,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                         })
                         .finally(() => setRetryingIcloud(false));
                     }}
-                    className="w-full h-9 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-98 disabled:opacity-50"
+                    className="w-full min-h-[44px] h-11 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-center gap-1.5 hover:bg-[var(--bg-subtle)]/60 active:scale-95 transition-colors disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent)] ${retryingIcloud ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-4 h-4 text-[var(--accent)] ${retryingIcloud ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                     <span>
                       {retryingIcloud
                         ? 'Повторяю отправку в iCloud...'
