@@ -612,15 +612,44 @@ function doPost(e) {
       const nowIso = new Date().toISOString();
       const stripDemo = (current.revision || 1) > 2;
 
-      // P1 #3: Reject stale client snapshots below minSupportedRevision so pruned tombstones cannot resurrect
-      const clientBaseRev =
-        typeof body.baseRevision === 'number'
-          ? body.baseRevision
-          : typeof incoming.revision === 'number'
-          ? incoming.revision
-          : 0;
+      // A4: Deduplicate replayed opIds BEFORE applying restoredIds or any state mutation
+      const incomingOpIds = Array.isArray(body.opIds)
+        ? body.opIds.map(String).filter(Boolean)
+        : [];
+      const prevConfirmedOps = Array.isArray(current.confirmedOpIds) ? current.confirmedOpIds : [];
+      if (incomingOpIds.length > 0) {
+        const confirmedLookup = {};
+        prevConfirmedOps.forEach(function (oid) { confirmedLookup[oid] = true; });
+        const allAlreadyConfirmed = incomingOpIds.every(function (oid) { return Boolean(confirmedLookup[oid]); });
+        if (allAlreadyConfirmed) {
+          const dedupState = Object.assign({}, current);
+          delete dedupState.lessonsCache;
+          delete dedupState.agentLogs;
+          return jsonResponse({
+            ok: true,
+            deduped: true,
+            version: 13,
+            revision: current.revision || 1,
+            minSupportedRevision: Number(current.minSupportedRevision || 1),
+            confirmedOpIds: incomingOpIds,
+            state: dedupState,
+          });
+        }
+      }
+
+      // A4 / P1 #3: Reject stale OR legacy (missing baseRevision) clients once tombstones have pruned
+      const hasExplicitBase =
+        body.baseRevision !== undefined &&
+        body.baseRevision !== null &&
+        body.baseRevision !== '' &&
+        !isNaN(Number(body.baseRevision));
+      const clientBaseRev = hasExplicitBase
+        ? Number(body.baseRevision)
+        : typeof incoming.revision === 'number'
+        ? incoming.revision
+        : 0;
       const minSupported = Number(current.minSupportedRevision || 1);
-      if (minSupported > 1 && clientBaseRev > 0 && clientBaseRev < minSupported) {
+      if (minSupported > 1 && (!hasExplicitBase || clientBaseRev < minSupported)) {
         return jsonResponse({
           ok: false,
           code: 'STALE_REVISION',
@@ -631,9 +660,22 @@ function doPost(e) {
         });
       }
 
+      const prevDeletedEpochs =
+        current.deletedEpochs && typeof current.deletedEpochs === 'object'
+          ? Object.assign({}, current.deletedEpochs)
+          : {};
       const restoredMap = {};
       (body.restoredIds || []).forEach(function (rid) {
-        if (rid) restoredMap[rid] = true;
+        if (!rid) return;
+        // Ignore stale restore targeting a deletion newer than client's baseRevision
+        if (
+          hasExplicitBase &&
+          typeof prevDeletedEpochs[rid] === 'number' &&
+          clientBaseRev < prevDeletedEpochs[rid]
+        ) {
+          return;
+        }
+        restoredMap[rid] = true;
       });
 
       const deletedMap = {};
@@ -759,9 +801,23 @@ function doPost(e) {
         nextMinSupported = Math.max(nextMinSupported, nextRevision);
       }
 
-      const incomingOpIds = Array.isArray(body.opIds) ? body.opIds.filter(Boolean) : [];
-      const prevConfirmedOps = Array.isArray(current.confirmedOpIds) ? current.confirmedOpIds : [];
-      const nextConfirmedOps = prevConfirmedOps.concat(incomingOpIds).slice(-200);
+      const nextDeletedEpochs = Object.assign({}, prevDeletedEpochs);
+      Object.keys(restoredMap).forEach(function (rid) {
+        delete nextDeletedEpochs[rid];
+      });
+      (incoming.deletedIds || []).concat(body.dismissedInboxIds || []).forEach(function (did) {
+        if (did && !restoredMap[did]) {
+          nextDeletedEpochs[did] = nextRevision;
+        }
+      });
+      const epochKeys = Object.keys(nextDeletedEpochs);
+      if (epochKeys.length > 600) {
+        epochKeys.slice(0, epochKeys.length - 600).forEach(function (k) {
+          delete nextDeletedEpochs[k];
+        });
+      }
+
+      const nextConfirmedOps = prevConfirmedOps.concat(incomingOpIds).slice(-500);
 
       // P2 #6: Preserve explicit empty habits array [] instead of falling back to current.habits
       const finalHabits =
@@ -787,6 +843,7 @@ function doPost(e) {
         memory: mergedMemory,
         routines: mergedRoutines,
         deletedIds: cleanDeletedList.slice(-300),
+        deletedEpochs: nextDeletedEpochs,
         gcalEventsCache: mergedGcal,
         gcalUpdatedAt: current.gcalUpdatedAt,
         icloudPending: pendingIcloud,
