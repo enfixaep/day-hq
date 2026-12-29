@@ -73,8 +73,30 @@ export function parseNaturalRussianTask(
   if (createdAtIso) {
     const cDt = new Date(createdAtIso);
     if (!Number.isNaN(cDt.getTime())) {
-      nowHour = cDt.getHours();
-      nowMin = cDt.getMinutes();
+      try {
+        const parts = Object.fromEntries(
+          new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Qyzylorda',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          })
+            .formatToParts(cDt)
+            .map((p) => [p.type, p.value])
+        );
+        const hrNum = parts.hour === '24' ? 0 : Number(parts.hour);
+        const minNum = Number(parts.minute);
+        if (Number.isFinite(hrNum) && Number.isFinite(minNum)) {
+          nowHour = hrNum;
+          nowMin = minNum;
+        } else {
+          nowHour = cDt.getHours();
+          nowMin = cDt.getMinutes();
+        }
+      } catch {
+        nowHour = cDt.getHours();
+        nowMin = cDt.getMinutes();
+      }
       hasRefClock = true;
     }
   }
