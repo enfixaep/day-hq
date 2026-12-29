@@ -15,6 +15,10 @@ const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
 const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
+const SERVER_API_VERSION = 14;
+const SERVER_BUILD_ID = 'dayhq-gas-v14-cycle2';
+const SERVER_SCHEMA_VERSION = 2;
+const SERVER_PROTOCOL_VERSION = 2;
 
 function getServerConfig(skipCache) {
   const cache = CacheService.getScriptCache();
@@ -197,7 +201,10 @@ function doGet(e) {
       });
       return jsonResponse({
         ok: true,
-        version: 12,
+        version: SERVER_API_VERSION,
+        buildId: SERVER_BUILD_ID,
+        schemaVersion: SERVER_SCHEMA_VERSION,
+        protocolVersion: SERVER_PROTOCOL_VERSION,
         reminderLeadMins: 60,
         reminderWindowMins: [35, 68],
         serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
@@ -223,7 +230,10 @@ function doGet(e) {
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
-      version: 12,
+      version: SERVER_API_VERSION,
+      buildId: SERVER_BUILD_ID,
+      schemaVersion: SERVER_SCHEMA_VERSION,
+      protocolVersion: SERVER_PROTOCOL_VERSION,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -307,7 +317,10 @@ function doPost(e) {
     const state = readDriveState();
     return jsonResponse({
       ok: true,
-      version: 13,
+      version: SERVER_API_VERSION,
+      buildId: SERVER_BUILD_ID,
+      schemaVersion: SERVER_SCHEMA_VERSION,
+      protocolVersion: SERVER_PROTOCOL_VERSION,
       revision: state.revision || 1,
       minSupportedRevision: state.minSupportedRevision || 1,
       updatedAt: state.updatedAt || null,
@@ -321,7 +334,10 @@ function doPost(e) {
     const icsInfo = getCombinedIcsLessons(state, false);
     return jsonResponse({
       ok: true,
-      version: 13,
+      version: SERVER_API_VERSION,
+      buildId: SERVER_BUILD_ID,
+      schemaVersion: SERVER_SCHEMA_VERSION,
+      protocolVersion: SERVER_PROTOCOL_VERSION,
       state: state,
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
@@ -470,31 +486,33 @@ function doPost(e) {
 
       let finalState = current;
       if (pendingSnapshot.length > 0) {
-        const flushRes = flushIcloudPendingQueue(cfg, pendingSnapshot);
-        if (flushRes.changed) {
-          const lock2 = LockService.getScriptLock();
-          if (lock2.tryLock(5000)) {
-            try {
-              const latest = readDriveState();
-              latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
-              // Update icloudStatus on newly placed items if confirmed
-              (result.placed || []).forEach(function (p) {
-                const pUid = p.icloudUid || p.id;
-                if (pUid && flushRes.doneUids && flushRes.doneUids[pUid]) {
-                  p.icloudOk = true;
-                  p.icloudStatus = 'in_calendar';
-                } else if (pUid && (p.kind === 'task' || p.kind === 'event') && p.startTime) {
-                  p.icloudOk = false;
-                  p.icloudStatus = 'pending_icloud';
-                }
-              });
-              writeDriveState(latest);
-              finalState = latest;
-            } finally {
-              lock2.releaseLock();
+        drainIcloudPendingWithLease(cfg, {
+          respectBackoff: true,
+          maxPasses: 1,
+          deferBackoffOnFirstFailure: true,
+        });
+        const latest = readDriveState();
+        const stillPending = {};
+        (latest.icloudPending || []).forEach(function (item) {
+          if (item && item.uid) stillPending[item.uid] = true;
+        });
+        const stillDead = {};
+        (latest.icloudDeadLetter || []).forEach(function (item) {
+          if (item && item.uid) stillDead[item.uid] = true;
+        });
+        (result.placed || []).forEach(function (p) {
+          const pUid = p.icloudUid || p.id;
+          if (pUid && (p.kind === 'task' || p.kind === 'event') && p.startTime) {
+            if (!stillPending[pUid] && !stillDead[pUid]) {
+              p.icloudOk = true;
+              p.icloudStatus = 'in_calendar';
+            } else {
+              p.icloudOk = false;
+              p.icloudStatus = 'pending_icloud';
             }
           }
-        }
+        });
+        finalState = latest;
       }
 
       return jsonResponse({
@@ -628,7 +646,10 @@ function doPost(e) {
           return jsonResponse({
             ok: true,
             deduped: true,
-            version: 13,
+            version: SERVER_API_VERSION,
+            buildId: SERVER_BUILD_ID,
+            schemaVersion: SERVER_SCHEMA_VERSION,
+            protocolVersion: SERVER_PROTOCOL_VERSION,
             revision: current.revision || 1,
             minSupportedRevision: Number(current.minSupportedRevision || 1),
             confirmedOpIds: incomingOpIds,
@@ -823,7 +844,8 @@ function doPost(e) {
       const finalHabits =
         Array.isArray(incoming.habits) || Array.isArray(current.habits) ? mergedHabits : [];
 
-      const mergedState = {
+      // B4: Preserve unknown server-side top-level fields (e.g. futureField) while updating known fields
+      const mergedState = Object.assign({}, current, {
         version: incoming.version || current.version || 2,
         revision: nextRevision,
         minSupportedRevision: nextMinSupported,
@@ -854,7 +876,7 @@ function doPost(e) {
         confirmedOpIds: nextConfirmedOps,
         processedTelegramUpdateIds: current.processedTelegramUpdateIds || [],
         agentLogs: mergedLogs,
-      };
+      });
 
       const icsInfo = getCombinedIcsLessons(mergedState, urlChanged);
       mergedState.lessonsCache = icsInfo.lessons;
@@ -871,7 +893,10 @@ function doPost(e) {
       delete responseState.agentLogs;
       return jsonResponse({
         ok: true,
-        version: 13,
+        version: SERVER_API_VERSION,
+        buildId: SERVER_BUILD_ID,
+        schemaVersion: SERVER_SCHEMA_VERSION,
+        protocolVersion: SERVER_PROTOCOL_VERSION,
         revision: mergedState.revision,
         minSupportedRevision: mergedState.minSupportedRevision,
         confirmedOpIds: incomingOpIds,
@@ -1184,7 +1209,8 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
   }
   const nowMs = (opts && opts.nowMs) || Date.now();
   const batchLimit = (opts && opts.batchLimit) || MAX_CALDAV_BATCH;
-  const respectBackoff = !(opts && opts.respectBackoff === false);
+  const respectBackoff = Boolean(opts && opts.respectBackoff);
+  const deferBackoffOnFirstFailure = Boolean(opts && opts.deferBackoffOnFirstFailure);
   const failedByUid = {};
   const doneUids = {};
   const deadLetterByUid = {};
@@ -1226,6 +1252,14 @@ function flushIcloudPendingQueue(cfg, queue, opts) {
           deadLetteredAt: new Date(nowMs).toISOString(),
         });
         giveUpTitles.push(item.title || item.uid);
+      } else if (deferBackoffOnFirstFailure && (item.attempts || 0) === 0) {
+        failedByUid[item.uid] = Object.assign({}, item, {
+          attempts: 0,
+          nextRetryAt: 0,
+          errorKind: errKind,
+          lastStatus: (res && res.status) || 0,
+          lastError: (res && res.error) || 'CalDAV error',
+        });
       } else {
         const defaultBackoff =
           errKind === 'rate_limit'
@@ -1426,6 +1460,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
       respectBackoff: false,
       nowMs: nowMs,
       batchLimit: claimed.length,
+      deferBackoffOnFirstFailure: Boolean(opts && opts.deferBackoffOnFirstFailure),
     });
 
     // Phase C: Commit results, release leases & reconcile expired-lease races under LockService
