@@ -290,7 +290,10 @@ function doPost(e) {
     });
     return jsonResponse({
       ok: true,
-      version: 12,
+      version: SERVER_API_VERSION,
+      buildId: SERVER_BUILD_ID,
+      schemaVersion: SERVER_SCHEMA_VERSION,
+      protocolVersion: SERVER_PROTOCOL_VERSION,
       reminderLeadMins: 60,
       reminderWindowMins: [35, 68],
       serverTime: fmtISO(new Date()) + ' ' + fmtHHMM(new Date()),
@@ -377,32 +380,55 @@ function doPost(e) {
     const current = readDriveState();
 
     if (body.action === 'icloud.retryFailed') {
-      const pending = Array.isArray(current.icloudPending) ? current.icloudPending.slice() : [];
-      pending.forEach(function (item) {
-        if (item && item.failedPermanently) {
+      const dl = Array.isArray(current.icloudDeadLetter) ? current.icloudDeadLetter : [];
+      const filterUids = Array.isArray(body.uids) ? body.uids.map(String) : null;
+      const toRetry = [];
+      const remainingDl = [];
+      dl.forEach(function (item) {
+        if (!item || !item.uid) return;
+        if (!filterUids || filterUids.indexOf(item.uid) !== -1) {
+          toRetry.push(
+            Object.assign({}, item, {
+              opId: uid('calop-retry'),
+              attempts: 0,
+              nextRetryAt: 0,
+              failedPermanently: false,
+              needsIntervention: false,
+              lastError: '',
+            })
+          );
+        } else {
+          remainingDl.push(item);
+        }
+      });
+      let pendingReset = 0;
+      (current.icloudPending || []).forEach(function (item) {
+        if (item && (item.failedPermanently || Number(item.nextRetryAt || 0) > Date.now())) {
           item.failedPermanently = false;
           item.attempts = 0;
           item.nextRetryAt = 0;
+          pendingReset++;
         }
       });
-      current.icloudPending = pending;
-      writeDriveState(current);
+      if (toRetry.length > 0 || pendingReset > 0) {
+        current.icloudPending = mergeIcloudPending(current.icloudPending || [], toRetry);
+        current.icloudDeadLetter = remainingDl;
+        current.updatedAt = new Date().toISOString();
+        writeDriveState(current);
+      }
       lock.releaseLock();
       locked = false;
-      const flushRes = pending.length > 0 ? flushIcloudPendingQueue(cfg, pending) : { changed: false };
-      if (flushRes.changed) {
-        const lockR = LockService.getScriptLock();
-        if (lockR.tryLock(5000)) {
-          try {
-            const latestR = readDriveState();
-            latestR.icloudPending = applyFlushResultToPending(latestR.icloudPending, flushRes);
-            writeDriveState(latestR);
-          } finally {
-            lockR.releaseLock();
-          }
-        }
+      if (toRetry.length > 0 || pendingReset > 0) {
+        drainIcloudPendingWithLease(cfg, { respectBackoff: false });
       }
-      return jsonResponse({ ok: true, retried: pending.length });
+      const after = readDriveState();
+      return jsonResponse({
+        ok: true,
+        retried: toRetry.length + pendingReset,
+        retriedCount: toRetry.length + pendingReset,
+        pendingCount: (after.icloudPending || []).length,
+        deadLetterCount: (after.icloudDeadLetter || []).length,
+      });
     }
 
     // Мгновенный умный разбор (из PWA или Apple Shortcuts) + очередь CalDAV iCloud

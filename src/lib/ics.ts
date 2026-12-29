@@ -182,13 +182,6 @@ function minsToHHMM(mins: number): string {
   return `${hh}:${mm}`;
 }
 
-function formatUtcDateISO(d: Date): string {
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 function parseDateOnlyUtc(iso: string): Date {
   const [y, m, d] = iso.split('-').map(Number);
   return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
