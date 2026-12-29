@@ -2755,11 +2755,15 @@ function findFreeSlotCloud(state, lessonsList, dayIso, durationMins, excludeTask
     if (curM > earliest) earliest = Math.ceil(curM / 15) * 15;
   }
 
+  const latestEnd = 22 * 60 + 30;
   const merged = getAllBlockedBlocksForDay(state, lessonsList, dayIso, excludeTaskId);
   let cand = earliest;
   for (let i = 0; i < merged.length; i++) {
     const bStart = merged[i][0];
     const bEnd = merged[i][1];
+    if (cand + dur > latestEnd) {
+      return null;
+    }
     if (cand + dur <= bStart) {
       return { startTime: fromMins(cand), endTime: fromMins(cand + dur) };
     }
@@ -2767,7 +2771,7 @@ function findFreeSlotCloud(state, lessonsList, dayIso, durationMins, excludeTask
       cand = Math.ceil(bEnd / 15) * 15;
     }
   }
-  if (cand + dur <= 22 * 60 + 30) {
+  if (cand + dur <= latestEnd) {
     return { startTime: fromMins(cand), endTime: fromMins(cand + dur) };
   }
   return null;

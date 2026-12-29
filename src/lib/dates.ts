@@ -307,6 +307,9 @@ export function findSmartSlotForDay(
 
   let candidate = earliest;
   for (const [bStart, bEnd] of merged) {
+    if (candidate + durationMins > latestEnd) {
+      return null;
+    }
     if (candidate + durationMins <= bStart) {
       return {
         startTime: minutesToTime(candidate),

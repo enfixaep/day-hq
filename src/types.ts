@@ -123,6 +123,8 @@ export interface LessonBlock {
   source?: CalendarSource;
   gcalEventId?: string;
   icloudUid?: string;
+  sourceUid?: string;
+  isContinuation?: boolean;
   updatedAt?: string;
 }
 
@@ -167,6 +169,15 @@ export interface HQState {
   isDemo?: boolean;
   /** Server-managed CalDAV pending queue */
   icloudPending?: Array<Record<string, unknown>>;
+  /** Server-managed CalDAV dead-letter queue for manual retry */
+  icloudDeadLetter?: Array<{
+    uid: string;
+    title?: string;
+    lastError?: string;
+    errorKind?: string;
+    needsIntervention?: boolean;
+    attempts?: number;
+  }>;
   lessonsUpdatedAt?: string;
   agentLogs: AgentLogEntry[];
 }

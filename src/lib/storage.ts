@@ -280,6 +280,31 @@ export async function checkCloudRevision(
   return data;
 }
 
+export async function retryCloudIcloudFailed(
+  settings: CloudSettings,
+  uids?: string[]
+): Promise<{ ok: boolean; retriedCount?: number; pendingCount?: number; deadLetterCount?: number; error?: string }> {
+  const res = await fetch(settings.endpointUrl.trim(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      action: 'icloud.retryFailed',
+      key: settings.secretKey.trim(),
+      uids,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    retriedCount?: number;
+    pendingCount?: number;
+    deadLetterCount?: number;
+    error?: string;
+  };
+}
+
 export async function pullCloudState(settings: CloudSettings): Promise<RemoteSyncResponse> {
   const res = await fetch(settings.endpointUrl.trim(), {
     method: 'POST',
