@@ -23,6 +23,12 @@ export type OpActionType =
   | 'calendar_urls'
   | 'state_snapshot';
 
+export interface RestoredOpIntent {
+  opId: string;
+  entityId: string;
+  deletedEpoch?: number;
+}
+
 export interface OpEntry {
   opId: string;
   seq: number;
@@ -35,6 +41,8 @@ export interface OpEntry {
   fields?: Record<string, unknown>;
   /** Explicit restored IDs for delete-override semantics */
   restoredIds?: string[];
+  /** Structured restore intents bound to opId + deletion epoch (F3) */
+  restoredOps?: RestoredOpIntent[];
   createdAt: string;
 }
 
@@ -85,6 +93,8 @@ export interface LocalDatabaseRecord {
   pendingOps: OpEntry[];
   conflicts: SyncConflict[];
   restoredIds: string[];
+  restoredOps?: RestoredOpIntent[];
+  ackedOpIds?: string[];
   lastSyncedAt: string | null;
   migration?: MigrationMetadata;
 }

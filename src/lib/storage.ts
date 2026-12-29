@@ -1,5 +1,5 @@
 import { createInitialState } from '../defaults';
-import { IDB_SCHEMA_VERSION } from '../core/contracts';
+import { IDB_SCHEMA_VERSION, RestoredOpIntent } from '../core/contracts';
 import { normalizeStatePure } from '../core/merge';
 import { CloudHealthReport, CloudSettings, HQState, LessonBlock } from '../types';
 
@@ -324,19 +324,23 @@ export async function pushCloudState(
   settings: CloudSettings,
   state: HQState,
   restoredIds: string[] = [],
-  opts?: { baseRevision?: number; opIds?: string[] }
+  opts?: { baseRevision?: number; opIds?: string[]; restoredOps?: RestoredOpIntent[] }
 ): Promise<RemoteSyncResponse> {
+  const payload: Record<string, unknown> = {
+    action: 'push',
+    key: settings.secretKey.trim(),
+    state,
+    restoredIds,
+    baseRevision: opts?.baseRevision,
+    opIds: opts?.opIds,
+  };
+  if (opts?.restoredOps && opts.restoredOps.length > 0) {
+    payload.restoredOps = opts.restoredOps;
+  }
   const res = await fetch(settings.endpointUrl.trim(), {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      action: 'push',
-      key: settings.secretKey.trim(),
-      state,
-      restoredIds,
-      baseRevision: opts?.baseRevision,
-      opIds: opts?.opIds,
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);

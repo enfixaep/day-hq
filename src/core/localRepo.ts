@@ -9,6 +9,7 @@ import {
   LocalDatabaseRecord,
   MigrationMetadata,
   OpEntry,
+  RestoredOpIntent,
   STATE_SCHEMA_VERSION,
   SyncConflict,
 } from './contracts';
@@ -35,11 +36,19 @@ export interface LocalMeta {
   serverRevision: number;
   localSeq: number;
   lastSyncedAt: string | null;
+  ackedOpIds?: string[];
   migration?: MigrationMetadata;
+}
+
+export interface AckCommitOptions {
+  ackedOpIds?: string[];
+  ackedRestoredIds?: string[];
+  connectionId?: string;
 }
 
 export interface AtomicCommitResult {
   ok: boolean;
+  committed?: LocalDatabaseRecord;
   error?: string;
 }
 
@@ -157,19 +166,95 @@ export function mergeLocalStates(a: HQState, b: HQState, restoredIds: string[] =
   return normalizeStatePure(merged as Partial<HQState> & Record<string, unknown>);
 }
 
+const MAX_ACKED_OP_IDS = 500;
+
+function mergeAckedIds(
+  connectionId: string,
+  a?: string[],
+  b?: string[],
+  ackOpts?: AckCommitOptions
+): string[] {
+  const extra =
+    ackOpts && (!ackOpts.connectionId || ackOpts.connectionId === connectionId)
+      ? ackOpts.ackedOpIds || []
+      : [];
+  const merged = Array.from(new Set([...(a || []), ...(b || []), ...extra].filter(Boolean)));
+  return merged.slice(-MAX_ACKED_OP_IDS);
+}
+
 export function mergeLocalRecords(
   tabRec: LocalDatabaseRecord,
-  liveRec: LocalDatabaseRecord
+  liveRec: LocalDatabaseRecord,
+  ackOpts?: AckCommitOptions
 ): LocalDatabaseRecord {
+  const connId = tabRec.connectionId;
+  const sameConn = liveRec.connectionId === connId;
+  const mergedAcked = mergeAckedIds(
+    connId,
+    sameConn ? liveRec.ackedOpIds : [],
+    tabRec.ackedOpIds,
+    ackOpts
+  );
+  const ackedSet = new Set(mergedAcked);
+
   const opMap = new Map<string, OpEntry>();
-  for (const op of liveRec.pendingOps) opMap.set(op.opId, op);
-  for (const op of tabRec.pendingOps) opMap.set(op.opId, op);
+  for (const op of liveRec.pendingOps) {
+    if (op.connectionId === connId && ackedSet.has(op.opId)) continue;
+    opMap.set(op.opId, op);
+  }
+  for (const op of tabRec.pendingOps) {
+    if (op.connectionId === connId && ackedSet.has(op.opId)) continue;
+    opMap.set(op.opId, op);
+  }
   const mergedOps = Array.from(opMap.values()).sort((x, y) => {
     if (x.seq !== y.seq) return x.seq - y.seq;
     return (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0);
   });
 
-  const mergedRestored = Array.from(new Set([...liveRec.restoredIds, ...tabRec.restoredIds]));
+  const restoredOpsMap = new Map<string, RestoredOpIntent>();
+  for (const ro of [...(liveRec.restoredOps || []), ...(tabRec.restoredOps || [])]) {
+    if (!ro || !ro.opId || !ro.entityId) continue;
+    if (ackedSet.has(ro.opId)) continue;
+    restoredOpsMap.set(`${ro.opId}|${ro.entityId}`, ro);
+  }
+  const mergedRestoredOps = Array.from(restoredOpsMap.values());
+
+  const activeRestoredFromOps = new Set<string>();
+  for (const op of mergedOps) {
+    if (op.connectionId !== connId) continue;
+    for (const rid of op.restoredIds || []) activeRestoredFromOps.add(rid);
+    for (const ro of op.restoredOps || []) {
+      if (ro && ro.entityId && !ackedSet.has(ro.opId)) activeRestoredFromOps.add(ro.entityId);
+    }
+  }
+  for (const ro of mergedRestoredOps) activeRestoredFromOps.add(ro.entityId);
+
+  const ackedRestoredSet = new Set(
+    ackOpts && (!ackOpts.connectionId || ackOpts.connectionId === connId)
+      ? ackOpts.ackedRestoredIds || []
+      : []
+  );
+
+  // Exclude acked restoredIds unless kept alive by a surviving unacked op
+  const liveRestoredFiltered = liveRec.restoredIds.filter(
+    (id) => !ackedRestoredSet.has(id) || activeRestoredFromOps.has(id)
+  );
+  const tabRestoredFiltered = tabRec.restoredIds.filter(
+    (id) => !ackedRestoredSet.has(id) || activeRestoredFromOps.has(id)
+  );
+  // If liveRec is newer (acked) and has zero pending ops for connId, don't let stale tab resurrect restoredIds
+  const liveHasNewerAck =
+    sameConn &&
+    liveRec.localSeq >= tabRec.localSeq &&
+    (liveRec.ackedOpIds?.length || 0) > (tabRec.ackedOpIds?.length || 0);
+  const mergedRestored = Array.from(
+    new Set(
+      liveHasNewerAck && activeRestoredFromOps.size === 0
+        ? liveRestoredFiltered
+        : [...liveRestoredFiltered, ...tabRestoredFiltered]
+    )
+  );
+
   const confMap = new Map<string, SyncConflict>();
   for (const c of liveRec.conflicts) confMap.set(c.id, c);
   for (const c of tabRec.conflicts) confMap.set(c.id, c);
@@ -177,7 +262,7 @@ export function mergeLocalRecords(
   const mergedState = mergeLocalStates(liveRec.state, tabRec.state, mergedRestored);
   return {
     schemaVersion: Math.max(tabRec.schemaVersion, liveRec.schemaVersion),
-    connectionId: tabRec.connectionId,
+    connectionId: connId,
     isDemo: tabRec.isDemo && liveRec.isDemo,
     serverRevision: Math.max(tabRec.serverRevision, liveRec.serverRevision),
     localSeq: Math.max(tabRec.localSeq, liveRec.localSeq),
@@ -185,6 +270,8 @@ export function mergeLocalRecords(
     pendingOps: mergedOps,
     conflicts: Array.from(confMap.values()),
     restoredIds: mergedRestored,
+    restoredOps: mergedRestoredOps,
+    ackedOpIds: mergedAcked,
     lastSyncedAt:
       (Date.parse(tabRec.lastSyncedAt || '') || 0) >= (Date.parse(liveRec.lastSyncedAt || '') || 0)
         ? tabRec.lastSyncedAt
@@ -201,6 +288,11 @@ export function readLatestLocalRecordSync(settings: CloudSettings): LocalDatabas
     const connectionId = computeConnectionId(settings.endpointUrl);
     const meta = loadMetaSync(connectionId);
     const state = normalizeStatePure(parsed as Partial<HQState> & Record<string, unknown>);
+    const ackedOpIds = (meta.ackedOpIds || []).slice(-MAX_ACKED_OP_IDS);
+    const ackedSet = new Set(ackedOpIds);
+    const pendingOps = loadPendingOpsSync().filter(
+      (op) => !(op.connectionId === (meta.connectionId || connectionId) && ackedSet.has(op.opId))
+    );
     return {
       schemaVersion: meta.schemaVersion || STATE_SCHEMA_VERSION,
       connectionId: meta.connectionId || connectionId,
@@ -208,9 +300,10 @@ export function readLatestLocalRecordSync(settings: CloudSettings): LocalDatabas
       serverRevision: meta.serverRevision || state.revision || 1,
       localSeq: meta.localSeq || 0,
       state,
-      pendingOps: loadPendingOpsSync(),
+      pendingOps,
       conflicts: loadConflictsSync(),
       restoredIds: loadRestoredIdsSync(),
+      ackedOpIds,
       lastSyncedAt: meta.lastSyncedAt,
       migration: meta.migration,
     };
@@ -219,10 +312,25 @@ export function readLatestLocalRecordSync(settings: CloudSettings): LocalDatabas
   }
 }
 
-export async function commitRecordToIDB(record: LocalDatabaseRecord): Promise<AtomicCommitResult> {
+export async function commitRecordToIDB(
+  record: LocalDatabaseRecord,
+  ackOpts?: AckCommitOptions
+): Promise<AtomicCommitResult> {
+  const connId = record.connectionId;
+  const baseAcked = mergeAckedIds(connId, record.ackedOpIds, [], ackOpts);
+  const baseAckedSet = new Set(baseAcked);
+  const baseCleaned: LocalDatabaseRecord = {
+    ...record,
+    pendingOps: record.pendingOps.filter(
+      (op) => !(op.connectionId === connId && baseAckedSet.has(op.opId))
+    ),
+    restoredOps: (record.restoredOps || []).filter((ro) => !baseAckedSet.has(ro.opId)),
+    ackedOpIds: baseAcked,
+  };
   const db = await openIDB();
-  if (!db) return { ok: true };
+  if (!db) return { ok: true, committed: baseCleaned };
   return new Promise((resolve) => {
+    let committedRecord: LocalDatabaseRecord = baseCleaned;
     try {
       const tx = db.transaction([IDB_V2_STORE, IDB_LEGACY_STORE], 'readwrite');
       const v2Store = tx.objectStore(IDB_V2_STORE);
@@ -230,22 +338,43 @@ export async function commitRecordToIDB(record: LocalDatabaseRecord): Promise<At
       const getReq = v2Store.get('active');
       getReq.onsuccess = () => {
         const existing = getReq.result as LocalDatabaseRecord | undefined;
-        let toWrite = record;
-        if (existing && existing.connectionId === record.connectionId) {
-          const recOpIds = new Set(record.pendingOps.map((o) => o.opId));
-          const hasExtraIdbOps = existing.pendingOps.some((o) => !recOpIds.has(o.opId));
-          if (existing.localSeq > record.localSeq || hasExtraIdbOps) {
-            toWrite = mergeLocalRecords(record, existing);
+        let toWrite = baseCleaned;
+        if (existing && existing.connectionId === connId) {
+          const allAcked = mergeAckedIds(connId, existing.ackedOpIds, baseCleaned.ackedOpIds, ackOpts);
+          const allAckedSet = new Set(allAcked);
+          const unackedExistingOps = (existing.pendingOps || []).filter(
+            (o) => !(o.connectionId === connId && allAckedSet.has(o.opId))
+          );
+          const recOpIds = new Set(baseCleaned.pendingOps.map((o) => o.opId));
+          const hasExtraIdbOps = unackedExistingOps.some((o) => !recOpIds.has(o.opId));
+          const ackedRestoredSet = new Set(
+            ackOpts && (!ackOpts.connectionId || ackOpts.connectionId === connId)
+              ? ackOpts.ackedRestoredIds || []
+              : []
+          );
+          const recRestoredSet = new Set(baseCleaned.restoredIds);
+          const hasExtraRestored = (existing.restoredIds || []).some(
+            (id) => !ackedRestoredSet.has(id) && !recRestoredSet.has(id)
+          );
+          if (existing.localSeq > baseCleaned.localSeq || hasExtraIdbOps || hasExtraRestored) {
+            toWrite = mergeLocalRecords(baseCleaned, existing, ackOpts);
+          } else {
+            toWrite = {
+              ...baseCleaned,
+              ackedOpIds: allAcked,
+            };
           }
         }
+        committedRecord = toWrite;
         v2Store.put(toWrite, 'active');
         legacyStore.put(toWrite.state, LEGACY_STATE_KEY);
       };
       getReq.onerror = () => {
-        v2Store.put(record, 'active');
-        legacyStore.put(record.state, LEGACY_STATE_KEY);
+        committedRecord = baseCleaned;
+        v2Store.put(baseCleaned, 'active');
+        legacyStore.put(baseCleaned.state, LEGACY_STATE_KEY);
       };
-      tx.oncomplete = () => resolve({ ok: true });
+      tx.oncomplete = () => resolve({ ok: true, committed: committedRecord });
       tx.onerror = () =>
         resolve({ ok: false, error: tx.error?.message || 'IndexedDB transaction failed' });
       tx.onabort = () =>
@@ -337,6 +466,9 @@ export function loadMetaSync(connectionId: string): LocalMeta {
         serverRevision: typeof parsed.serverRevision === 'number' ? parsed.serverRevision : 1,
         localSeq: typeof parsed.localSeq === 'number' ? parsed.localSeq : 0,
         lastSyncedAt: parsed.lastSyncedAt ?? null,
+        ackedOpIds: Array.isArray(parsed.ackedOpIds)
+          ? parsed.ackedOpIds.filter((x): x is string => typeof x === 'string').slice(-MAX_ACKED_OP_IDS)
+          : [],
         migration: parsed.migration,
       };
     } catch {
@@ -387,10 +519,14 @@ export function migrateLegacyLocalStorageSync(settings: CloudSettings): LocalDat
 
   const existingOps = loadPendingOpsSync();
   const existingMeta = loadMetaSync(connectionId);
+  const ackedOpIds = (existingMeta.ackedOpIds || []).slice(-MAX_ACKED_OP_IDS);
+  const ackedSet = new Set(ackedOpIds);
   const restoredIds = loadRestoredIdsSync();
   const conflicts = loadConflictsSync();
 
-  let pendingOps = existingOps.slice();
+  let pendingOps = existingOps.filter(
+    (op) => !(op.connectionId === connectionId && ackedSet.has(op.opId))
+  );
   let localSeq = existingMeta.localSeq;
 
   // P1 #1: If legacy dirty flag is set and no v2 op exists yet for this connection,
@@ -430,6 +566,7 @@ export function migrateLegacyLocalStorageSync(settings: CloudSettings): LocalDat
     pendingOps,
     conflicts,
     restoredIds,
+    ackedOpIds,
     lastSyncedAt: existingMeta.lastSyncedAt,
     migration,
   };
@@ -441,18 +578,14 @@ export function migrateLegacyLocalStorageSync(settings: CloudSettings): LocalDat
     serverRevision: record.serverRevision,
     localSeq: record.localSeq,
     lastSyncedAt: record.lastSyncedAt,
+    ackedOpIds: record.ackedOpIds,
     migration: record.migration,
   });
 
   return record;
 }
 
-/**
- * Atomically persists state + pendingOps + restoredIds + meta to localStorage and IndexedDB.
- */
-export async function persistLocalTransaction(
-  record: LocalDatabaseRecord
-): Promise<AtomicCommitResult> {
+function mirrorRecordToLocalStorage(record: LocalDatabaseRecord): boolean {
   const s1 = safeLocalSet(LEGACY_STATE_KEY, JSON.stringify(record.state));
   const hasPendingForConn = record.pendingOps.some((op) => op.connectionId === record.connectionId);
   const s2 = safeLocalSet(LEGACY_DIRTY_KEY, hasPendingForConn || record.restoredIds.length > 0 ? '1' : '0');
@@ -466,14 +599,95 @@ export async function persistLocalTransaction(
     serverRevision: record.serverRevision,
     localSeq: record.localSeq,
     lastSyncedAt: record.lastSyncedAt,
+    ackedOpIds: (record.ackedOpIds || []).slice(-MAX_ACKED_OP_IDS),
     migration: record.migration,
   });
+  return s1 && s2 && s3 && s4 && s5 && s6;
+}
 
-  const idbRes = await commitRecordToIDB(record);
-  if (!s1 || !s2 || !s3 || !s4 || !s5 || !s6) {
-    return { ok: false, error: 'Недостаточно прав или места в локальном хранилище браузера' };
+function readLiveRecordForConn(connectionId: string): LocalDatabaseRecord | null {
+  const rawState = safeLocalGet(LEGACY_STATE_KEY);
+  if (!rawState) return null;
+  try {
+    const parsed = JSON.parse(rawState) as Partial<HQState>;
+    const meta = loadMetaSync(connectionId);
+    if (meta.connectionId !== connectionId) return null;
+    const state = normalizeStatePure(parsed as Partial<HQState> & Record<string, unknown>);
+    return {
+      schemaVersion: meta.schemaVersion || STATE_SCHEMA_VERSION,
+      connectionId: meta.connectionId,
+      isDemo: Boolean(meta.isDemo) && Boolean(parsed.isDemo),
+      serverRevision: meta.serverRevision || state.revision || 1,
+      localSeq: meta.localSeq || 0,
+      state,
+      pendingOps: loadPendingOpsSync(),
+      conflicts: loadConflictsSync(),
+      restoredIds: loadRestoredIdsSync(),
+      ackedOpIds: (meta.ackedOpIds || []).slice(-MAX_ACKED_OP_IDS),
+      lastSyncedAt: meta.lastSyncedAt,
+      migration: meta.migration,
+    };
+  } catch {
+    return null;
   }
-  return idbRes;
+}
+
+/**
+ * Atomically persists state + pendingOps + restoredIds + meta to localStorage and IndexedDB,
+ * excluding connection-scoped confirmed ops so neither IDB nor stale tabs can resurrect them.
+ */
+export async function persistLocalTransaction(
+  record: LocalDatabaseRecord,
+  ackOpts?: AckCommitOptions
+): Promise<AtomicCommitResult> {
+  const connId = record.connectionId;
+  const liveBefore = readLiveRecordForConn(connId);
+  let preMerged: LocalDatabaseRecord = {
+    ...record,
+    ackedOpIds: mergeAckedIds(connId, record.ackedOpIds, [], ackOpts),
+  };
+  if (liveBefore && liveBefore.connectionId === connId) {
+    const allAcked = mergeAckedIds(connId, liveBefore.ackedOpIds, preMerged.ackedOpIds, ackOpts);
+    const allAckedSet = new Set(allAcked);
+    const preIds = new Set(preMerged.pendingOps.map((o) => o.opId));
+    const hasExtraLiveOps = liveBefore.pendingOps.some(
+      (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !preIds.has(o.opId)
+    );
+    if (liveBefore.localSeq > preMerged.localSeq || hasExtraLiveOps) {
+      preMerged = mergeLocalRecords(preMerged, liveBefore, ackOpts);
+    } else {
+      preMerged = {
+        ...preMerged,
+        pendingOps: preMerged.pendingOps.filter(
+          (o) => !(o.connectionId === connId && allAckedSet.has(o.opId))
+        ),
+        ackedOpIds: allAcked,
+      };
+    }
+  }
+
+  const sBefore = mirrorRecordToLocalStorage(preMerged);
+  const idbRes = await commitRecordToIDB(preMerged, ackOpts);
+
+  let finalRecord = idbRes.committed || preMerged;
+  const liveAfter = readLiveRecordForConn(connId);
+  if (liveAfter && liveAfter.connectionId === connId) {
+    const allAcked = mergeAckedIds(connId, liveAfter.ackedOpIds, finalRecord.ackedOpIds, ackOpts);
+    const allAckedSet = new Set(allAcked);
+    const finIds = new Set(finalRecord.pendingOps.map((o) => o.opId));
+    const hasConcurrentLiveOps = liveAfter.pendingOps.some(
+      (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !finIds.has(o.opId)
+    );
+    if (liveAfter.localSeq > finalRecord.localSeq || hasConcurrentLiveOps) {
+      finalRecord = mergeLocalRecords(finalRecord, liveAfter, ackOpts);
+    }
+  }
+  const sAfter = mirrorRecordToLocalStorage(finalRecord);
+
+  if (!sBefore || !sAfter) {
+    return { ok: false, committed: finalRecord, error: 'Недостаточно прав или места в локальном хранилище браузера' };
+  }
+  return { ...idbRes, committed: finalRecord };
 }
 
 export function createBackupBeforeSwitch(state: HQState, pendingOps: OpEntry[]): string {
