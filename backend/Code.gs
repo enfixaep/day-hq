@@ -739,6 +739,9 @@ function doPost(e) {
         gcalEventsCache: mergedGcal,
         gcalUpdatedAt: current.gcalUpdatedAt,
         icloudPending: pendingIcloud,
+        icloudInFlight: current.icloudInFlight || {},
+        icloudLastSyncedVersion: current.icloudLastSyncedVersion || {},
+        icloudDeadLetter: current.icloudDeadLetter || [],
         confirmedRequestIds: current.confirmedRequestIds || [],
         confirmedOpIds: nextConfirmedOps,
         agentLogs: mergedLogs,
@@ -752,19 +755,7 @@ function doPost(e) {
       lock.releaseLock();
       locked = false;
       if (pendingIcloud.length > 0) {
-        const flushRes = flushIcloudPendingQueue(cfg, pendingIcloud);
-        if (flushRes.changed) {
-          const lock2 = LockService.getScriptLock();
-          if (lock2.tryLock(5000)) {
-            try {
-              const latest = readDriveState();
-              latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
-              writeDriveState(latest);
-            } finally {
-              lock2.releaseLock();
-            }
-          }
-        }
+        drainIcloudPendingWithLease(cfg, { respectBackoff: true });
       }
       const responseState = Object.assign({}, mergedState);
       delete responseState.lessonsCache;
@@ -1010,6 +1001,7 @@ function computeIcloudDiffOps(prevState, nextState) {
 }
 
 const MAX_CALDAV_BATCH = 20;
+const ICLOUD_LEASE_TTL_MS = 45000;
 
 function mergeIcloudPending(existing, incoming) {
   const byUid = {};
@@ -1159,32 +1151,200 @@ function applyFlushResultToPending(currentQueue, flushRes) {
   return out;
 }
 
+function buildDesiredCaldavOpForUid(state, targetUid) {
+  const tasks = state.tasks || [];
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    if (t && (t.icloudUid === targetUid || t.id === targetUid)) {
+      if (t.startTime && t.endTime) {
+        return {
+          op: 'put',
+          opId: uid('calop-rec'),
+          uid: targetUid,
+          title: '▫️ ' + t.title,
+          date: t.date,
+          startTime: t.startTime,
+          endTime: t.endTime,
+          description: 'Слот задачи (' + (t.tag || 'Учёба') + ') · Штаб дня',
+          skipAlarms: Boolean(t.done),
+        };
+      }
+      return { op: 'delete', opId: uid('calop-rec'), uid: targetUid };
+    }
+  }
+  const evs = state.customEvents || [];
+  for (let i = 0; i < evs.length; i++) {
+    const e = evs[i];
+    if (e && (e.icloudUid === targetUid || e.id === targetUid)) {
+      if (e.startTime && e.endTime) {
+        return {
+          op: 'put',
+          opId: uid('calop-rec'),
+          uid: targetUid,
+          title: e.title,
+          date: e.date,
+          startTime: e.startTime,
+          endTime: e.endTime,
+          location: e.location || '',
+          description: 'Событие · Штаб дня',
+        };
+      }
+      return { op: 'delete', opId: uid('calop-rec'), uid: targetUid };
+    }
+  }
+  return { op: 'delete', opId: uid('calop-rec'), uid: targetUid };
+}
+
+function drainIcloudPendingWithLease(cfg, opts) {
+  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
+    return { ok: false, skipped: true, doneCount: 0, changed: false };
+  }
+  const respectBackoff = !(opts && opts.respectBackoff === false);
+  const leaseTtlMs = (opts && opts.leaseTtlMs) || ICLOUD_LEASE_TTL_MS;
+  const maxPasses = (opts && opts.maxPasses) || 3;
+  let totalDone = 0;
+  let anyChanged = false;
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const nowMs = (opts && opts.nowMs) || Date.now();
+    const claimed = [];
+    const claimedLeases = {};
+
+    // Phase A: Claim per-UID leases atomically under LockService
+    const lockA = LockService.getScriptLock();
+    if (!lockA.tryLock(10000)) {
+      return { ok: false, busy: true, doneCount: totalDone, changed: anyChanged };
+    }
+    try {
+      const state = readDriveState();
+      const pending = Array.isArray(state.icloudPending) ? state.icloudPending : [];
+      if (pending.length === 0) break;
+
+      const inFlight =
+        state.icloudInFlight && typeof state.icloudInFlight === 'object'
+          ? Object.assign({}, state.icloudInFlight)
+          : {};
+      let leaseChanged = false;
+
+      // Clean expired leases
+      Object.keys(inFlight).forEach(function (u) {
+        if (!inFlight[u] || Number(inFlight[u].leaseUntilMs || 0) <= nowMs) {
+          delete inFlight[u];
+          leaseChanged = true;
+        }
+      });
+
+      for (let i = 0; i < pending.length && claimed.length < MAX_CALDAV_BATCH; i++) {
+        const item = pending[i];
+        if (!item || !item.uid || item.failedPermanently) continue;
+        if (respectBackoff && item.nextRetryAt && Number(item.nextRetryAt) > nowMs) continue;
+        if (inFlight[item.uid] && Number(inFlight[item.uid].leaseUntilMs || 0) > nowMs) {
+          // Another active sender owns this UID right now — do not overlap!
+          continue;
+        }
+        const leaseId = uid('lease');
+        inFlight[item.uid] = {
+          opId: item.opId || '',
+          leaseId: leaseId,
+          version: Number(item.version) || 1,
+          startedAtMs: nowMs,
+          leaseUntilMs: nowMs + leaseTtlMs,
+        };
+        claimed.push(item);
+        claimedLeases[item.uid] = leaseId;
+        leaseChanged = true;
+      }
+
+      if (leaseChanged) {
+        state.icloudInFlight = inFlight;
+        writeDriveState(state);
+      }
+    } finally {
+      lockA.releaseLock();
+    }
+
+    if (claimed.length === 0) break;
+
+    // Phase B: Execute external CalDAV HTTP calls OUTSIDE LockService
+    const flushRes = flushIcloudPendingQueue(cfg, claimed, {
+      respectBackoff: false,
+      nowMs: nowMs,
+      batchLimit: claimed.length,
+    });
+
+    // Phase C: Commit results, release leases & reconcile expired-lease races under LockService
+    let hasFollowUpForClaimedUid = false;
+    const lockC = LockService.getScriptLock();
+    if (lockC.tryLock(10000)) {
+      try {
+        const latest = readDriveState();
+        const inFlight =
+          latest.icloudInFlight && typeof latest.icloudInFlight === 'object'
+            ? Object.assign({}, latest.icloudInFlight)
+            : {};
+        const lastSyncedVer =
+          latest.icloudLastSyncedVersion && typeof latest.icloudLastSyncedVersion === 'object'
+            ? Object.assign({}, latest.icloudLastSyncedVersion)
+            : {};
+        const reconcileOps = [];
+
+        Object.keys(claimedLeases).forEach(function (u) {
+          const ourLeaseId = claimedLeases[u];
+          const curLease = inFlight[u];
+          if (curLease && curLease.leaseId === ourLeaseId) {
+            delete inFlight[u];
+            if (flushRes.doneUids && flushRes.doneUids[u]) {
+              const sentItem = flushRes.sentByUid && flushRes.sentByUid[u];
+              lastSyncedVer[u] = Math.max(Number(lastSyncedVer[u] || 0), Number((sentItem && sentItem.version) || 1));
+            }
+          } else {
+            // Lease expired/stolen while our HTTP call was in flight: reconcile remote to match latest state
+            reconcileOps.push(buildDesiredCaldavOpForUid(latest, u));
+          }
+        });
+
+        latest.icloudInFlight = inFlight;
+        latest.icloudLastSyncedVersion = lastSyncedVer;
+        latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
+        if (reconcileOps.length > 0) {
+          latest.icloudPending = mergeIcloudPending(latest.icloudPending, reconcileOps);
+        }
+
+        // Check if a newer op arrived for any UID we just released (e.g. overlap-put / overlap-delete)
+        const nowCheck = Date.now();
+        (latest.icloudPending || []).forEach(function (p) {
+          if (
+            p &&
+            p.uid &&
+            claimedLeases[p.uid] &&
+            !p.failedPermanently &&
+            (!respectBackoff || !p.nextRetryAt || Number(p.nextRetryAt) <= nowCheck) &&
+            (!flushRes.sentByUid || !flushRes.sentByUid[p.uid] || !isSamePendingOp(p, flushRes.sentByUid[p.uid]))
+          ) {
+            hasFollowUpForClaimedUid = true;
+          }
+        });
+
+        writeDriveState(latest);
+      } finally {
+        lockC.releaseLock();
+      }
+    }
+
+    totalDone += Object.keys(flushRes.doneUids || {}).length;
+    if (flushRes.changed) anyChanged = true;
+    if (!hasFollowUpForClaimedUid) break;
+  }
+
+  return { ok: true, changed: anyChanged, doneCount: totalDone };
+}
+
 /**
  * Independent CalDAV queue processor — runs regardless of Telegram configuration (P2 #13).
  */
 function flushIcloudPendingStandalone(cfgOverride) {
   const cfg = cfgOverride || getServerConfig(false);
-  if (!cfg || !cfg.icloudEmail || !cfg.icloudAppPassword || !cfg.icloudCalendarUrl) {
-    return { ok: false, skipped: true };
-  }
-  const state = readDriveState();
-  const pending = Array.isArray(state.icloudPending) ? state.icloudPending : [];
-  if (pending.length === 0) return { ok: true, processed: 0 };
-
-  const flushRes = flushIcloudPendingQueue(cfg, pending);
-  if (flushRes.changed) {
-    const lock = LockService.getScriptLock();
-    if (lock.tryLock(5000)) {
-      try {
-        const latest = readDriveState();
-        latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
-        writeDriveState(latest);
-      } finally {
-        lock.releaseLock();
-      }
-    }
-  }
-  return { ok: true, changed: flushRes.changed, doneCount: Object.keys(flushRes.doneUids || {}).length };
+  return drainIcloudPendingWithLease(cfg, { respectBackoff: true, maxPasses: 1 });
 }
 
 // ============================================================================
@@ -3785,22 +3945,7 @@ function checkUpcomingSlotsTrigger() {
     }
   });
 
-  // Дожимаем отложенные операции iCloud CalDAV, если раньше был сетевой сбой
-  if (Array.isArray(state.icloudPending) && state.icloudPending.length > 0) {
-    const flushRes = flushIcloudPendingQueue(cfg, state.icloudPending);
-    if (flushRes.changed) {
-      const lock = LockService.getScriptLock();
-      if (lock.tryLock(5000)) {
-        try {
-          const latest = readDriveState();
-          latest.icloudPending = applyFlushResultToPending(latest.icloudPending, flushRes);
-          writeDriveState(latest);
-        } finally {
-          lock.releaseLock();
-        }
-      }
-    }
-  }
+  // CalDAV queue already drained via flushIcloudPendingStandalone(cfg) at top of trigger
 }
 
 function eveningHabitsReminderTrigger() {
