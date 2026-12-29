@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { BottomSheet } from '../BottomSheet';
 import { ScheduleView } from '../ScheduleView';
 import { DeadlinesView } from '../DeadlinesView';
+import { SettingsSheet } from '../SettingsSheet';
 import { SwipeableTaskRow } from '../SwipeableTaskRow';
 import { todayISO } from '../../lib/dates';
 import type { DeadlineItem, ScheduledTask } from '../../types';
@@ -52,6 +53,34 @@ describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
     );
     expect(html).toContain('Отметить выполненной задачу «Сдать лабораторную №4»');
     expect(html).toContain('aria-pressed="false"');
+  });
+
+  it('F4: SettingsSheet cloud tab renders accessible manual iCloud retry button', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(SettingsSheet, {
+        open: true,
+        initialTab: 'cloud',
+        onClose: vi.fn(),
+        habits: [],
+        routines: [],
+        icsUrl: '',
+        extraIcsUrl: '',
+        settings: { endpointUrl: 'https://example.invalid/exec', secretKey: 'fake', theme: 'system' },
+        onSaveHabit: vi.fn(),
+        onToggleHabitHidden: vi.fn(),
+        onDeleteHabit: vi.fn(),
+        onSaveRoutine: vi.fn(),
+        onToggleRoutineEnabled: vi.fn(),
+        onDeleteRoutine: vi.fn(),
+        onSaveCalendarUrls: vi.fn(),
+        onImportIcsFile: vi.fn(() => 0),
+        onUpdateCloudSettings: vi.fn(),
+        onSetTheme: vi.fn(),
+        onTestReminder: vi.fn(async () => true),
+        onRetryIcloudFailed: vi.fn(async () => ({ ok: true, retriedCount: 1 })),
+      })
+    );
+    expect(html).toContain('Повторить отправку в iCloud');
   });
 
   it('P2 #10: DeadlinesView completion button has accessible name and aria-pressed', () => {
