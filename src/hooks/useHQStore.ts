@@ -392,13 +392,20 @@ export function useHQStore() {
           throw new Error(resp.error || 'Ошибка синхронизации');
         }
 
-        const confirmedSet = new Set<string>(
-          Array.isArray(resp.confirmedOpIds) && resp.confirmedOpIds.length > 0
-            ? resp.confirmedOpIds
-            : batchOpIds
-        );
+        const hasExplicitConfirmed = Array.isArray(resp.confirmedOpIds);
+        const sentSet = new Set(batchOpIds);
+        let confirmedSet: Set<string>;
+        if (hasExplicitConfirmed) {
+          confirmedSet = new Set(
+            (resp.confirmedOpIds as string[]).filter((id) => typeof id === 'string' && sentSet.has(id))
+          );
+        } else {
+          const isLegacyServer = resp.version === undefined || resp.version < 13;
+          confirmedSet = new Set(isLegacyServer ? batchOpIds : []);
+        }
         const remainingOps = pendingOpsRef.current.filter((op) => !confirmedSet.has(op.opId));
-        const confirmedRestoredSet = new Set(restoredBatch);
+        const allBatchConfirmed = batchOpIds.length === 0 || confirmedSet.size === batchOpIds.length;
+        const confirmedRestoredSet = new Set(allBatchConfirmed ? restoredBatch : []);
         const remainingRestored = restoredIdsRef.current.filter((id) => !confirmedRestoredSet.has(id));
 
         pendingOpsRef.current = remainingOps;
@@ -438,16 +445,34 @@ export function useHQStore() {
         isDemoRef.current = false;
         stateRef.current = nextState;
         conflictsRef.current = nextConflicts;
-        lastSyncedAtRef.current = syncedNow;
+        if (allBatchConfirmed) {
+          lastSyncedAtRef.current = syncedNow;
+          setLastSyncedAt(syncedNow);
+          setSyncStatus('synced');
+          backoffStepRef.current = 0;
+          nextPollAllowedAtRef.current = 0;
+        } else {
+          backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
+          nextPollAllowedAtRef.current = Date.now() + 15000 * Math.pow(2, backoffStepRef.current);
+          setSyncStatus('error');
+          setSyncError('Сервер не подтвердил все операции, изменения сохранены локально');
+        }
         setState(nextState);
         setConflicts(nextConflicts);
-        setLastSyncedAt(syncedNow);
-        setSyncStatus('synced');
-        backoffStepRef.current = 0;
-        nextPollAllowedAtRef.current = 0;
-        await persistCurrent(nextState, remainingOps, remainingRestored, nextConflicts, syncedNow, activeConnId);
-        recordDiagnostic(batchOpIds[0] || 'push', 'PUSH_OK', Date.now() - startedAt);
-        return true;
+        await persistCurrent(
+          nextState,
+          remainingOps,
+          remainingRestored,
+          nextConflicts,
+          allBatchConfirmed ? syncedNow : lastSyncedAtRef.current,
+          activeConnId
+        );
+        recordDiagnostic(
+          batchOpIds[0] || 'push',
+          allBatchConfirmed ? 'PUSH_OK' : 'PUSH_UNCONFIRMED',
+          Date.now() - startedAt
+        );
+        return allBatchConfirmed;
       } catch (err) {
         backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
         nextPollAllowedAtRef.current = Date.now() + 15000 * Math.pow(2, backoffStepRef.current);
