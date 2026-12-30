@@ -163,6 +163,7 @@ export interface HQState {
   routines?: RoutineRule[];
   /** Rolling tombstone IDs (last 300) preventing stale-device resurrections */
   deletedIds?: string[];
+  deletedEpochs?: Record<string, number>;
   /** Minimum server revision still covered by tombstones */
   minSupportedRevision?: number;
   /** True only for untouched starter/demo state */

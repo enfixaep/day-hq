@@ -176,6 +176,17 @@ export function applyPendingOpsToSnapshot(
   for (const op of ordered) {
     if (op.action === 'state_snapshot' && op.fields && op.fields.snapshot) {
       // Legacy dirty snapshot fallback: merge tasks/events/deadlines/inbox/habits/routines/memory
+      const opRestoredSet = new Set<string>([
+        ...(op.restoredIds || []),
+        ...((op.restoredOps || []).map((ro) => ro.entityId)),
+      ]);
+      if (opRestoredSet.size > 0) {
+        for (const rid of opRestoredSet) deletedSet.delete(rid);
+        state = {
+          ...state,
+          deletedIds: (state.deletedIds || []).filter((id) => !opRestoredSet.has(id)),
+        };
+      }
       const snap = normalizeStatePure(op.fields.snapshot as Partial<HQState>);
       const collections: EntityCollectionName[] = [
         'tasks',

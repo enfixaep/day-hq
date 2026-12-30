@@ -581,7 +581,7 @@ function doPost(e) {
       const curPending = Array.isArray(current.icloudPending) ? current.icloudPending : [];
       let scoped = false;
       let filterSet = null;
-      if (body.uids !== undefined && body.uids !== null) {
+      if (Object.prototype.hasOwnProperty.call(body, 'uids') && body.uids !== undefined) {
         if (!Array.isArray(body.uids)) {
           return jsonResponse({
             ok: false,
@@ -968,20 +968,35 @@ function doPost(e) {
       const ignoredRestoredIds = [];
       const appliedRestoreBindings = {};
 
+      const batchNewOpLookup = {};
+      newOpIds.forEach(function (oid) {
+        batchNewOpLookup[oid] = true;
+      });
+      const currentServerRev = Number(current.revision || 1);
+
       if (Array.isArray(body.restoredOps) && body.restoredOps.length > 0) {
-        // Structured restore intents bound to (opId, entityId, deletedEpoch)
+        // Structured restore intents bound to (opId, entityId, deletedEpoch) (D11)
         body.restoredOps.forEach(function (intent) {
           if (!intent || typeof intent !== 'object') return;
           const rOpId = intent.opId ? String(intent.opId).trim() : '';
           const rEntityId = intent.entityId ? String(intent.entityId).trim() : '';
           if (!rOpId || !rEntityId) return;
-          if (confirmedLookup[rOpId]) {
+          if (confirmedLookup[rOpId] || !batchNewOpLookup[rOpId]) {
             ignoredRestoredIds.push(rEntityId);
             return;
           }
           const curDelEpoch = prevDeletedEpochs[rEntityId];
           const hasIntentEpoch =
-            typeof intent.deletedEpoch === 'number' && !isNaN(intent.deletedEpoch);
+            typeof intent.deletedEpoch === 'number' && isFinite(intent.deletedEpoch);
+          if (hasIntentEpoch) {
+            if (
+              intent.deletedEpoch > currentServerRev ||
+              (hasExplicitBase && intent.deletedEpoch > clientBaseRev)
+            ) {
+              ignoredRestoredIds.push(rEntityId);
+              return;
+            }
+          }
           if (typeof curDelEpoch === 'number') {
             if (hasIntentEpoch && intent.deletedEpoch < curDelEpoch) {
               ignoredRestoredIds.push(rEntityId);
@@ -1156,13 +1171,19 @@ function doPost(e) {
         nextMinSupported = Math.max(nextMinSupported, nextRevision);
       }
 
+      const prevDeletedLookup = {};
+      (current.deletedIds || []).forEach(function (d) {
+        if (d) prevDeletedLookup[String(d)] = true;
+      });
       const nextDeletedEpochs = Object.assign({}, prevDeletedEpochs);
       Object.keys(restoredMap).forEach(function (rid) {
         delete nextDeletedEpochs[rid];
       });
       (incoming.deletedIds || []).concat(body.dismissedInboxIds || []).forEach(function (did) {
-        if (did && !restoredMap[did]) {
-          nextDeletedEpochs[did] = nextRevision;
+        if (!did || restoredMap[did]) return;
+        const cleanDid = String(did);
+        if (!prevDeletedLookup[cleanDid]) {
+          nextDeletedEpochs[cleanDid] = nextRevision;
         }
       });
       const epochKeys = Object.keys(nextDeletedEpochs);
@@ -5008,33 +5029,113 @@ function checkUpcomingSlotsTrigger() {
   const lessons = getCombinedIcsLessons(state, false).lessons;
   const props = PropertiesService.getScriptProperties();
 
-  // 1. Проверяем отложенные напоминания (+15 мин Snooze)
-  const allProps = props.getProperties();
-  const nowMs = Date.now();
-  Object.keys(allProps).forEach(function (k) {
-    if (k.indexOf('snz_') !== 0) return;
+  // 1. Проверяем отложенные напоминания (+15 мин Snooze) с защитой от дублей и устаревших задач (D08/D09)
+  const SNZ_CLAIM_LEASE_MS = 60000;
+  const dueSnoozes = [];
+  const snzLock = LockService.getScriptLock();
+  if (snzLock.tryLock(5000)) {
     try {
-      const snz = JSON.parse(allProps[k] || '{}');
-      if (snz.dueMs && nowMs >= snz.dueMs) {
-        const timeRange = snz.startTime
-          ? ' (' + snz.startTime + (snz.endTime ? '–' + snz.endTime : '') + ')'
-          : '';
-        const resSnz = tgSend(
-          cfg.telegramBotToken,
-          cfg.telegramChatId,
-          '⏰ *Повторное напоминание' +
-            timeRange +
-            '*\n' +
-            (snz.title || 'Задача') +
-            '\n_' +
-            (snz.label || 'Штаб дня') +
-            '_',
-          buildReminderKeyboard(snz.kind, snz.id)
-        );
-        if (resSnz && resSnz.ok) props.deleteProperty(k);
-      }
-    } catch (_) {
-      props.deleteProperty(k);
+      const freshState = readDriveState();
+      const liveTasksById = {};
+      (freshState.tasks || []).forEach(function (t) {
+        if (t && t.id) liveTasksById[String(t.id)] = t;
+      });
+      const liveEventsById = {};
+      (freshState.customEvents || []).forEach(function (e) {
+        if (e && e.id) liveEventsById[String(e.id)] = e;
+      });
+      const deletedLookup = {};
+      (freshState.deletedIds || []).forEach(function (did) {
+        if (did) deletedLookup[String(did)] = true;
+      });
+      const allProps = props.getProperties();
+      const nowMs = Date.now();
+      Object.keys(allProps).forEach(function (k) {
+        if (k.indexOf('snz_') !== 0) return;
+        try {
+          const snz = JSON.parse(allProps[k] || '{}');
+          if (!snz.dueMs || nowMs < snz.dueMs) return;
+          if (snz.claimToken && Number(snz.claimExpiresAt || 0) > nowMs) return;
+
+          const entityId = snz.id ? String(snz.id) : '';
+          const kind = snz.kind || 'tk';
+          let effectiveTitle = snz.title || 'Задача';
+          let effectiveStart = snz.startTime || '';
+          let effectiveEnd = snz.endTime || '';
+          let effectiveLabel = snz.label || 'Штаб дня';
+
+          if (kind === 'tk' && entityId) {
+            const liveTask = liveTasksById[entityId];
+            if (!liveTask || deletedLookup[entityId] || liveTask.done === true) {
+              props.deleteProperty(k);
+              return;
+            }
+            if (liveTask.title) effectiveTitle = liveTask.title;
+            if (liveTask.startTime) effectiveStart = liveTask.startTime;
+            if (liveTask.endTime !== undefined) effectiveEnd = liveTask.endTime || '';
+            if (liveTask.tag) effectiveLabel = 'Слот · ' + liveTask.tag;
+          } else if (kind === 'ev' && entityId) {
+            const liveEv = liveEventsById[entityId];
+            if (!liveEv || deletedLookup[entityId]) {
+              props.deleteProperty(k);
+              return;
+            }
+            if (liveEv.title) effectiveTitle = liveEv.title;
+            if (liveEv.startTime) effectiveStart = liveEv.startTime;
+            if (liveEv.endTime !== undefined) effectiveEnd = liveEv.endTime || '';
+          }
+
+          const claimToken = 'cl_' + nowMs + '_' + Math.random().toString(36).slice(2, 8);
+          const claimedRecord = Object.assign({}, snz, {
+            title: effectiveTitle,
+            startTime: effectiveStart,
+            endTime: effectiveEnd,
+            label: effectiveLabel,
+            claimToken: claimToken,
+            claimExpiresAt: nowMs + SNZ_CLAIM_LEASE_MS,
+          });
+          props.setProperty(k, JSON.stringify(claimedRecord));
+          dueSnoozes.push({ key: k, snz: claimedRecord, claimToken: claimToken });
+        } catch (_) {
+          props.deleteProperty(k);
+        }
+      });
+    } finally {
+      snzLock.releaseLock();
+    }
+  }
+
+  dueSnoozes.forEach(function (item) {
+    const snz = item.snz;
+    const timeRange = snz.startTime
+      ? ' (' + snz.startTime + (snz.endTime ? '–' + snz.endTime : '') + ')'
+      : '';
+    const resSnz = tgSend(
+      cfg.telegramBotToken,
+      cfg.telegramChatId,
+      '⏰ *Повторное напоминание' +
+        timeRange +
+        '*\n' +
+        (snz.title || 'Задача') +
+        '\n_' +
+        (snz.label || 'Штаб дня') +
+        '_',
+      buildReminderKeyboard(snz.kind, snz.id)
+    );
+    if (resSnz && resSnz.ok) {
+      props.deleteProperty(item.key);
+    } else {
+      try {
+        const rawCur = props.getProperty(item.key);
+        if (rawCur) {
+          const curObj = JSON.parse(rawCur);
+          if (curObj.claimToken === item.claimToken) {
+            delete curObj.claimToken;
+            delete curObj.claimExpiresAt;
+            props.setProperty(item.key, JSON.stringify(curObj));
+          }
+        }
+      } catch (_) {}
     }
   });
 
@@ -5685,8 +5786,10 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
       : [];
     const originMonMs = originDay.getTime() - ((originDay.getUTCDay() + 6) % 7) * 86400000;
 
+    const durLookbackDays = Math.min(366, Math.max(1, Math.ceil(Math.max(0, durMs) / 86400000) + 1));
+    const winStartLookback = new Date(winStartMinus1.getTime() - (durLookbackDays - 1) * 86400000);
     const cursor = new Date(
-      maxCount === Infinity && winStartMinus1 > originDay ? winStartMinus1.getTime() : originDay.getTime()
+      maxCount === Infinity && winStartLookback > originDay ? winStartLookback.getTime() : originDay.getTime()
     );
     let count = 0;
     while (cursor <= maxScan) {

@@ -515,6 +515,9 @@ export function useHQStore() {
       const batchOpIds = batchOps.map((op) => op.opId);
       const restoredBatch = restoredIdsRef.current.slice();
       const restoredOpsBatch = restoredOpsRef.current.slice();
+      const batchDeletedSet = new Set<string>(
+        (latestState.deletedIds || []).filter((id) => !restoredBatch.includes(id))
+      );
       setSyncStatus('syncing');
       setSyncError(null);
       try {
@@ -578,13 +581,56 @@ export function useHQStore() {
           const isLegacyServer = resp.version === undefined || resp.version < 13;
           confirmedSet = new Set(isLegacyServer ? batchOpIds : []);
         }
-        const remainingOps = pendingOpsRef.current.filter((op) => !confirmedSet.has(op.opId));
+        let remainingOps = pendingOpsRef.current.filter((op) => !confirmedSet.has(op.opId));
         const allBatchConfirmed = batchOpIds.length === 0 || confirmedSet.size === batchOpIds.length;
         const confirmedRestoredSet = new Set(allBatchConfirmed ? restoredBatch : []);
         const remainingRestored = restoredIdsRef.current.filter((id) => !confirmedRestoredSet.has(id));
-        const remainingRestoredOps = restoredOpsRef.current.filter(
-          (ro) => !confirmedSet.has(ro.opId) && !confirmedRestoredSet.has(ro.entityId)
+        let remainingRestoredOps = restoredOpsRef.current.filter(
+          (ro) => !confirmedSet.has(ro.opId)
         );
+
+        // D02: If an Undo was queued while THIS delete push was in-flight,
+        // update its deletedEpoch to the actual revision where THIS delete landed.
+        if (remainingRestoredOps.length > 0 && batchDeletedSet.size > 0) {
+          const remoteEpochs = resp.state?.deletedEpochs || {};
+          const landedRev =
+            typeof resp.revision === 'number'
+              ? resp.revision
+              : typeof resp.state?.revision === 'number'
+              ? resp.state.revision
+              : undefined;
+          let epochUpdated = false;
+          remainingRestoredOps = remainingRestoredOps.map((ro) => {
+            if (!batchDeletedSet.has(ro.entityId)) return ro;
+            const actualEpoch =
+              typeof remoteEpochs[ro.entityId] === 'number'
+                ? remoteEpochs[ro.entityId]
+                : landedRev;
+            if (typeof actualEpoch === 'number' && actualEpoch > (ro.deletedEpoch ?? 0)) {
+              epochUpdated = true;
+              return { ...ro, deletedEpoch: actualEpoch };
+            }
+            return ro;
+          });
+          if (epochUpdated) {
+            const byOpId = new Map<string, RestoredOpIntent[]>();
+            for (const ro of remainingRestoredOps) {
+              const list = byOpId.get(ro.opId) || [];
+              list.push(ro);
+              byOpId.set(ro.opId, list);
+            }
+            remainingOps = remainingOps.map((op) => {
+              if (!op.restoredOps || op.restoredOps.length === 0) return op;
+              const updatedList = op.restoredOps.map((ro) => {
+                const match = remainingRestoredOps.find(
+                  (r) => r.opId === ro.opId && r.entityId === ro.entityId
+                );
+                return match || ro;
+              });
+              return { ...op, restoredOps: updatedList };
+            });
+          }
+        }
 
         if (confirmedSet.size > 0) {
           ackedOpIdsRef.current = Array.from(
@@ -602,6 +648,30 @@ export function useHQStore() {
 
         let nextState = stateRef.current;
         let nextConflicts = conflictsRef.current;
+        const sentRestoredIds = new Set<string>([
+          ...restoredBatch,
+          ...restoredOpsBatch.map((ro) => ro.entityId),
+        ]);
+        const rejectedRestoredIds = Array.isArray(resp.ignoredRestoredIds)
+          ? resp.ignoredRestoredIds.filter(
+              (id) => typeof id === 'string' && sentRestoredIds.has(id)
+            )
+          : [];
+        if (rejectedRestoredIds.length > 0) {
+          const conflictNow = new Date().toISOString();
+          const newRestoreConflicts: SyncConflict[] = rejectedRestoredIds.map((rid) => ({
+            id: uid('cfl'),
+            entityType: 'tasks',
+            entityId: rid,
+            field: 'restore',
+            localValue: 'restore',
+            remoteValue: 'deleted',
+            localUpdatedAt: conflictNow,
+            remoteUpdatedAt: resp.state?.updatedAt || conflictNow,
+            detectedAt: conflictNow,
+          }));
+          nextConflicts = [...nextConflicts, ...newRestoreConflicts];
+        }
         if (resp.state) {
           const remote = normalizeState({
             ...resp.state,
@@ -644,7 +714,12 @@ export function useHQStore() {
         if (allBatchConfirmed) {
           lastSyncedAtRef.current = syncedNow;
           setLastSyncedAt(syncedNow);
-          setSyncStatus(markSynced ? 'synced' : 'syncing');
+          if (rejectedRestoredIds.length > 0) {
+            setSyncStatus('error');
+            setSyncError('Конфликт восстановления: запись удалена в более новой ревизии на сервере');
+          } else {
+            setSyncStatus(markSynced ? 'synced' : 'syncing');
+          }
           backoffStepRef.current = 0;
           staleStreakRef.current = 0;
           autoRetryPausedRef.current = false;

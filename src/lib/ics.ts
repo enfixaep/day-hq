@@ -469,8 +469,10 @@ export function parseICSLessons(
     const originWeekMonday = new Date(originDateOnly.getTime() - originMondayOffset * 86400000);
 
     let count = 0;
+    const durLookbackDays = Math.min(366, Math.max(1, Math.ceil(Math.max(0, durationMs) / 86400000) + 1));
+    const winStartLookback = new Date(winStartMinus1.getTime() - (durLookbackDays - 1) * 86400000);
     const scanStart =
-      originDateOnly < winStartMinus1 && maxCount === Infinity ? winStartMinus1 : originDateOnly;
+      originDateOnly < winStartLookback && maxCount === Infinity ? winStartLookback : originDateOnly;
     const cursor = new Date(scanStart.getTime());
 
     while (cursor <= maxScan) {

@@ -25,6 +25,8 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
   const titleId = `${sheetId}-title`;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +53,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
 
@@ -96,7 +98,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
         prev.focus();
       }
     };
-  }, [open, onClose, sheetId]);
+  }, [open, sheetId]);
 
   if (!open) return null;
 

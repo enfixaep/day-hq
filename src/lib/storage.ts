@@ -270,6 +270,7 @@ export interface RemoteSyncResponse {
   version?: number;
   revision?: number;
   confirmedOpIds?: string[];
+  ignoredRestoredIds?: string[];
   pendingIcloudCount?: number;
   deadLetterIcloudCount?: number;
   usedAi?: boolean;
