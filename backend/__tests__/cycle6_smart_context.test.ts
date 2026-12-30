@@ -226,8 +226,8 @@ describe('Cycle 6 — Smart Contextual Time Understanding & Smarter Telegram Bot
       const health = JSON.parse(
         env.ctx.doPost({ postData: { contents: JSON.stringify({ action: 'health', key: env.cfg.secretKey }) } }).getContent()
       );
-      expect(health.version).toBe(18);
-      expect(health.buildId).toBe('dayhq-gas-v18-smart-ctx');
+      expect(health.version).toBe(19);
+      expect(health.buildId).toBe('dayhq-gas-v19-quota-opt');
       expect(health.integrations.geminiDiag.code).toBe(402);
 
       // Second message within 6h should NOT repeat the 402 notice spam
@@ -262,6 +262,120 @@ describe('Cycle 6 — Smart Contextual Time Understanding & Smarter Telegram Bot
       const tomItem = { op: 'create', kind: 'event', title: 'Завтра', date: '2026-12-30', startTime: '10:00', endTime: '12:00' };
       env.ctx.normalizeContextualItemTime(tomItem, 'завтра с 10 до 12', NIGHT_NOW);
       expect(tomItem.startTime).toBe('10:00');
+    });
+
+    it('v19: uses 2 default models with per-model thinkingLevel (minimal/low), maxOutputTokens=1024, and stops on 200 OK', () => {
+      const calls: Array<{ url: string; genCfg: Record<string, unknown> }> = [];
+      const env = createGasEnv({
+        now: NIGHT_NOW.getTime(),
+        onFetch: (url, opts) => {
+          if (url.includes('generativelanguage.googleapis.com')) {
+            const body = JSON.parse(opts.payload || '{}');
+            calls.push({ url, genCfg: body.generationConfig });
+            if (calls.length === 1) {
+              return { code: 429, body: JSON.stringify({ error: { code: 429, message: 'Quota' } }) };
+            }
+            return {
+              code: 200,
+              body: JSON.stringify({
+                candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [], reply: 'Ок!' }) }] } }],
+              }),
+            };
+          }
+          return null;
+        },
+      });
+
+      const res = env.ctx.classifyWithGemini(env.cfg, 'привет', null, null, NIGHT_NOW, '', '', '', '', '', '');
+      expect(res.reply).toBe('Ок!');
+      expect(calls).toHaveLength(2);
+      expect(calls[0].url).toContain('gemini-3.5-flash-lite');
+      expect(calls[0].genCfg.maxOutputTokens).toBe(1024);
+      expect((calls[0].genCfg.thinkingConfig as Record<string, unknown>)?.thinkingLevel).toBe('minimal');
+      expect(calls[0].genCfg.temperature).toBeUndefined();
+      expect(calls[1].url).toContain('gemini-3.8-flash');
+      expect((calls[1].genCfg.thinkingConfig as Record<string, unknown>)?.thinkingLevel).toBe('low');
+
+      // On HTTP 200 with empty items & null reply, MUST stop after 1 call (no fallback spam)
+      let emptyCalls = 0;
+      const env2 = createGasEnv({
+        now: NIGHT_NOW.getTime(),
+        onFetch: (url) => {
+          if (url.includes('generativelanguage.googleapis.com')) {
+            emptyCalls++;
+            return {
+              code: 200,
+              body: JSON.stringify({
+                candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [], reply: null }) }] } }],
+              }),
+            };
+          }
+          return null;
+        },
+      });
+      const res2 = env2.ctx.classifyWithGemini(env2.cfg, '...', null, null, NIGHT_NOW, '', '', '', '', '', '');
+      expect(res2).toBeNull();
+      expect(emptyCalls).toBe(1);
+    });
+
+    it('v19: buildMemoryContext caps at 40 facts and prioritizes query-matching facts', () => {
+      const env = createGasEnv({ now: NIGHT_NOW.getTime() });
+      const memory = Array.from({ length: 65 }, (_, i) => ({
+        id: 'm' + i,
+        category: 'people',
+        key: i === 2 ? 'Влад' : 'Факт' + i,
+        fact: i === 2 ? 'Друг по пабгу' : 'Обычный факт номер ' + i,
+      }));
+      const out = env.ctx.buildMemoryContext({ memory }, 'играю в пабг с владом');
+      const lines = out.split('\n').filter(Boolean);
+      expect(lines).toHaveLength(40);
+      expect(lines[0]).toContain('Влад');
+    });
+
+    it('v19: processIncomingInstant works without preClassified (audioBase64 fix)', () => {
+      const env = createGasEnv({
+        now: NIGHT_NOW.getTime(),
+        onFetch: (url) => {
+          if (url.includes('generativelanguage.googleapis.com')) {
+            return {
+              code: 200,
+              body: JSON.stringify({
+                candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [], reply: 'Принято' }) }] } }],
+              }),
+            };
+          }
+          return null;
+        },
+      });
+      const res = env.ctx.processIncomingInstant(env.getState(), env.cfg, 'привет', null, null, 'TG', '', null, true);
+      expect(res.usedAi).toBe(true);
+      expect(res.reply).toBe('Принято');
+    });
+
+    it('v19: doPost config.setGeminiKey validates auth, updates config, clears diag, and never echoes key', () => {
+      const env = createGasEnv({ now: NIGHT_NOW.getTime() });
+      const bad = JSON.parse(
+        env.ctx.doPost({ postData: { contents: JSON.stringify({ action: 'config.setGeminiKey', key: 'wrong', geminiApiKey: 'AQ.ValidTestKey1234567890' }) } }).getContent()
+      );
+      expect(bad.ok).toBe(false);
+
+      const newKey = 'AQ.ValidNewFreeTierKey1234567890';
+      const ok = JSON.parse(
+        env.ctx.doPost({
+          postData: {
+            contents: JSON.stringify({
+              action: 'config.setGeminiKey',
+              key: env.cfg.secretKey,
+              geminiApiKey: newKey,
+              geminiModels: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+            }),
+          },
+        }).getContent()
+      );
+      expect(ok.ok).toBe(true);
+      expect(ok.updated).toBe(true);
+      expect(JSON.stringify(ok)).not.toContain(newKey);
+      expect(env.cfg.geminiApiKey).toBe(newKey);
     });
   });
 });

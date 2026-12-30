@@ -20,8 +20,8 @@ const STATE_CACHE_KEY = 'hq_state_v1';
 const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
-const SERVER_API_VERSION = 18;
-const SERVER_BUILD_ID = 'dayhq-gas-v18-smart-ctx';
+const SERVER_API_VERSION = 19;
+const SERVER_BUILD_ID = 'dayhq-gas-v19-quota-opt';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -508,6 +508,40 @@ function doPost(e) {
       lessons: icsInfo.lessons,
       lessonsUpdatedAt: icsInfo.updatedAt,
     });
+  }
+
+  if (body.action === 'config.setGeminiKey') {
+    const newKey = typeof body.geminiApiKey === 'string' ? body.geminiApiKey.trim() : '';
+    if (newKey.length < 20 || /\s/.test(newKey)) {
+      return jsonResponse({ ok: false, error: 'Некорректный формат geminiApiKey' });
+    }
+    const cfgLock = LockService.getScriptLock();
+    if (!cfgLock.tryLock(20000)) {
+      return jsonResponse({ ok: false, error: 'Сервер занят, повторите', retry: true });
+    }
+    try {
+      const cfgFile = DriveApp.getFileById(CONFIG_FILE_ID);
+      const freshCfg = JSON.parse(cfgFile.getBlob().getDataAsString('UTF-8'));
+      freshCfg.geminiApiKey = newKey;
+      if (Array.isArray(body.geminiModels) && body.geminiModels.length) {
+        freshCfg.geminiModels = body.geminiModels
+          .map(function (m) { return String(m || '').trim(); })
+          .filter(Boolean);
+      }
+      cfgFile.setContent(JSON.stringify(freshCfg, null, 2));
+      const cfgCache = CacheService.getScriptCache();
+      cfgCache.put('hq_srv_cfg_v2', JSON.stringify(freshCfg), 3600);
+      cfgCache.remove('last_gemini_diag_v1');
+      cfgCache.remove('tg_gemini_402_warn_v1');
+      return jsonResponse({
+        ok: true,
+        updated: true,
+        hasGeminiKey: true,
+        models: freshCfg.geminiModels || ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+      });
+    } finally {
+      cfgLock.releaseLock();
+    }
   }
 
   // Мгновенный ИИ-разбор: читаем снимок и вызываем Gemini ДО захвата блокировки (8.3)
@@ -2021,7 +2055,7 @@ function buildExistingItemsContext(state, todayIso) {
     return String(a[0]).localeCompare(String(b[0]));
   });
   return rows
-    .slice(0, 80)
+    .slice(0, 30)
     .map(function (r) {
       return r[1];
     })
@@ -2029,12 +2063,36 @@ function buildExistingItemsContext(state, todayIso) {
 }
 
 const MAX_MEMORY_FACTS = 250;
+const MAX_PROMPT_MEMORY_FACTS = 40;
 
-function buildMemoryContext(state) {
+function buildMemoryContext(state, queryText) {
   const mem = Array.isArray(state.memory) ? state.memory : [];
   if (!mem.length) return '';
-  return mem
-    .slice(-MAX_MEMORY_FACTS)
+  let selected = mem;
+  if (mem.length > MAX_PROMPT_MEMORY_FACTS) {
+    const qWords = String(queryText || '')
+      .toLowerCase()
+      .split(/[^a-zа-яё0-9]+/i)
+      .filter(function (w) { return w.length >= 3; });
+    if (qWords.length) {
+      const scored = mem.map(function (m, idx) {
+        const hay = (String(m.key || '') + ' ' + String(m.fact || '')).toLowerCase();
+        let score = 0;
+        for (let wi = 0; wi < qWords.length; wi++) {
+          if (hay.indexOf(qWords[wi]) !== -1) score += 1;
+        }
+        return { m: m, score: score, idx: idx };
+      });
+      scored.sort(function (a, b) {
+        if (b.score !== a.score) return b.score - a.score;
+        return b.idx - a.idx;
+      });
+      selected = scored.slice(0, MAX_PROMPT_MEMORY_FACTS).map(function (x) { return x.m; });
+    } else {
+      selected = mem.slice(-MAX_PROMPT_MEMORY_FACTS);
+    }
+  }
+  return selected
     .map(function (m) {
       return '[' + (m.category || 'general') + '] ' + m.key + ': ' + m.fact;
     })
@@ -2145,7 +2203,10 @@ function appendTgDialogHistory(role, content) {
 function formatTgDialogHistoryText() {
   const arr = readTgDialogHistory();
   if (!arr.length) return '';
-  return arr.map(function (m) { return m.role + ': ' + m.text; }).join('\n');
+  return arr
+    .slice(-4)
+    .map(function (m) { return m.role + ': ' + String(m.text || '').slice(0, 140); })
+    .join('\n');
 }
 
 function getTimeOfDayLabelRu(hour) {
@@ -2200,6 +2261,22 @@ function normalizeContextualItemTime(it, rawText, nowDate) {
   return it;
 }
 
+function buildGeminiGenerationConfig(modelName) {
+  const genCfg = {
+    responseMimeType: 'application/json',
+    maxOutputTokens: 1024,
+  };
+  const m = String(modelName || '').toLowerCase();
+  if (/^gemini-2\.5-/.test(m)) {
+    genCfg.thinkingConfig = { thinkingBudget: 0 };
+  } else if (/^gemini-3\.(5-flash-lite|6-flash|1-flash-lite)|^gemini-3-flash/.test(m)) {
+    genCfg.thinkingConfig = { thinkingLevel: 'minimal' };
+  } else if (/^gemini-3\.8-flash|^gemini-4-|^gemini-3\.1-pro/.test(m)) {
+    genCfg.thinkingConfig = { thinkingLevel: 'low' };
+  }
+  return genCfg;
+}
+
 function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySummary, existingContext, lastItemText, replyText, memoryContext, dialogHistoryText) {
   if (!cfg || !cfg.geminiApiKey) return null;
 
@@ -2211,57 +2288,21 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
   const dowRu = dowNames[nowDate.getDay()];
 
   const sysPrompt =
-    'Ты — умный личный ИИ-ассистент планировщика «Штаб дня» студента-архитектора (Караганда, UTC+5).\n' +
-    'Сейчас: ' + todayIso + ' (' + dowRu + '), время ' + nowHHMM + ' (' + todLabel + ').\n' +
-    (memoryContext ? 'ДОЛГОСРОЧНАЯ ПАМЯТЬ О ПОЛЬЗОВАТЕЛЕ (люди, сленг, учёба, привычки — ОБЯЗАТЕЛЬНО учитывай при разборе!):\n' + memoryContext + '\n' : '') +
-    (busySummary ? 'Ближайшие пары и занятые часы:\n' + busySummary + '\n' : '') +
-    (existingContext ? 'УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ ПОЛЬЗОВАТЕЛЯ (используй их id для правок и удаления!):\n' + existingContext + '\n' : '') +
-    (dialogHistoryText ? 'НЕДАВНИЙ ДИАЛОГ С ПОЛЬЗОВАТЕЛЕМ (учитывай контекст переписки и уточнения вдогонку!):\n' + dialogHistoryText + '\n' : '') +
-    (lastItemText ? 'ТОЛЬКО ЧТО ДОБАВЛЕНО/ИЗМЕНЕНО (если пользователь говорит "ой, не до 20 а до 21", "поменяй", "исправь", "перенеси", "отмени" — это про эту запись!):\n' + lastItemText + '\n' : '') +
-    (replyText ? 'Пользователь ОТВЕТИЛ (reply) на сообщение бота:\n' + replyText + '\n' : '') +
-    'Разбери входящее сообщение (текст или голосовое) и верни СТРОГО JSON:\n' +
-    '{\n' +
-    '  "transcript": "точный расшифрованный текст (если было голосовое, иначе исходный текст)",\n' +
-    '  "reply": "прямой короткий дружелюбный ответ на русском, ЕСЛИ пользователь задаёт вопрос о расписании/свободных окнах/памяти или болтает без добавления задач (иначе null)",\n' +
-    '  "items": [\n' +
-    '    {\n' +
-    '      "op": "create" | "update" | "delete",\n' +
-    '      "targetId": "точный id из списка УЖЕ СУЩЕСТВУЮЩИХ ЗАПИСЕЙ для update/delete, иначе null",\n' +
-    '      "kind": "event" | "task" | "deadline" | "inbox",\n' +
-    '      "title": "Чистое короткое название на русском с заглавной буквы (исправь опечатки, убери маркеры даты/времени и слова-паразиты вроде сейчас/наверное)",\n' +
-    '      "tag": "Учёба" | "Быт" | "Зал" | "Личное",\n' +
-    '      "date": "YYYY-MM-DD" или null,\n' +
-    '      "startTime": "HH:MM" (строго 24-часовой формат!) или null,\n' +
-    '      "endTime": "HH:MM" (строго 24-часовой формат!) или null,\n' +
-    '      "durationMins": 60,\n' +
-    '      "size": "S" | "M" | "L",\n' +
-    '      "location": "место или null",\n' +
-    '      "subtasks": ["подзадача 1", "подзадача 2"]\n' +
-    '    }\n' +
-    '  ],\n' +
-    '  "memoryUpserts": [\n' +
-    '    {\n' +
-    '      "category": "people" | "slang" | "study" | "places" | "habits" | "preferences",\n' +
-    '      "key": "Короткий ключ (имя человека, термин сленга, место или тема)",\n' +
-    '      "fact": "Ёмкий устойчивый факт, который стоит помнить о пользователе"\n' +
-    '    }\n' +
-    '  ],\n' +
-    '  "memoryDeletes": ["ключ или слово, которое пользователь попросил забыть"]\n' +
-    '}\n' +
-    'КРИТИЧЕСКИЕ ПРАВИЛА:\n' +
-    '1. ПОНИМАНИЕ 12-ЧАСОВОГО ВРЕМЕНИ И ТЕКУЩЕГО ЧАСА (ОЧЕНЬ ВАЖНО!): В русском разговоре числа 1–12 без "утра" и без ведущего нуля понимаются ПО ТЕКУЩЕМУ ВРЕМЕНИ (' + nowHHMM + ', ' + todLabel + ')!\n' +
-    '   • Если сейчас 22:32 (' + todLabel + ') и пользователь пишет "сейчас играю с 10 до 12" — это СТРОГО 22:00–23:59 (НИКОГДА не 10:00–12:00 утра!).\n' +
-    '   • Если сейчас 15:00 и говорят "в 7 зал" — это 19:00–20:00. Если сейчас 10:00 и говорят "встреча с 2 до 4" — это 14:00–16:00.\n' +
-    '   • Если явно сказано "завтра с 10 до 12" или "утром в 9" или "в 09:00" — оставляй утреннее время 10:00 / 09:00.\n' +
-    '   • Относительное время считай от ' + nowHHMM + ': "через полчаса", "через 30 минут", "через час", "сейчас ... на 2 часа".\n' +
-    '   • Всегда убирай из title слова "сейчас", "с 10 до 12", "наверное", "примерно" (например: "Пабг с Владом").\n' +
-    '2. ВОПРОСЫ И СВОБОДНЫЙ РАЗГОВОР: Если пользователь спрашивает ("когда я завтра свободен?", "что у меня на неделе?", "кто такой Влад?"), верни items:[] и полезный ответ в reply.\n' +
-    '3. ДОЛГОСРОЧНАЯ ПАМЯТЬ: Сохраняй устойчивые факты (люди, сленг, учёба, привычные длительности) в memoryUpserts. Разовые мелочи не сохраняй.\n' +
-    '4. ЗАБЫВАНИЕ: В memoryDeletes передавай ТОЧНЫЙ ключ из списка ДОЛГОСРОЧНОЙ ПАМЯТИ в именительном падеже.\n' +
-    '5. КОРРЕКТИРОВКА БЕЗ ДУБЛЕЙ: При уточнении времени/даты/названия существующей записи ставь op="update" и точный targetId.\n' +
-    '6. УДАЛЕНИЕ: При "удали", "отмени", "убери" ставь op="delete" и targetId.\n' +
-    '7. kind="event": встречи, прогулки, игры с друзьями, стрижка, врач, поездки с временем. kind="deadline": сдачи, рубежки, курсовые, проекты. kind="task": гибкие дела. kind="inbox": только явные идеи на потом.\n' +
-    '8. При op="update" сохраняй нетронутые поля существующей записи.';
+    'ИИ-ассистент «Штаб дня» (Караганда, UTC+5). Сейчас: ' + todayIso + ' (' + dowRu + '), ' + nowHHMM + ' (' + todLabel + ').\n' +
+    (memoryContext ? 'Память:\n' + memoryContext + '\n' : '') +
+    (busySummary ? 'Занятость:\n' + busySummary + '\n' : '') +
+    (existingContext ? 'Записи (id для update/delete):\n' + existingContext + '\n' : '') +
+    (dialogHistoryText ? 'Диалог:\n' + dialogHistoryText + '\n' : '') +
+    (lastItemText ? 'Последняя запись (для правок вдогонку):\n' + lastItemText + '\n' : '') +
+    (replyText ? 'Ответ (reply) на:\n' + replyText + '\n' : '') +
+    'Верни СТРОГО JSON:\n' +
+    '{"transcript":"текст/расшифровка","reply":"краткий ответ на русском если вопрос/болтовня, иначе null","items":[{"op":"create|update|delete","targetId":"id или null","kind":"event|task|deadline|inbox","title":"Чистое короткое название с заглавной буквы без маркеров времени и слов сейчас/наверное","tag":"Учёба|Быт|Зал|Личное","date":"YYYY-MM-DD|null","startTime":"HH:MM|null","endTime":"HH:MM|null","durationMins":60,"size":"S|M|L","location":"место|null","subtasks":[]}],"memoryUpserts":[{"category":"people|slang|study|places|habits|preferences","key":"ключ","fact":"устойчивый факт"}],"memoryDeletes":["точный ключ"]}\n' +
+    'Правила:\n' +
+    '1. Время строго 24ч! Числа 1–12 без "утра" и ведущего нуля понимай по текущему часу (' + nowHHMM + ', ' + todLabel + '): вечером в 22:32 "с 10 до 12" -> 22:00–23:59; в 15:00 "в 7" -> 19:00; "завтра с 10"/"утром в 9"/"в 09:00" оставляй утром. Относительное ("через 30 минут", "сейчас на 2 часа") считай от ' + nowHHMM + '.\n' +
+    '2. Вопросы/разговор -> items:[] + ответ в reply.\n' +
+    '3. memoryUpserts — только устойчивые факты; memoryDeletes — точный ключ из Памяти.\n' +
+    '4. Правка/отмена существующей записи -> op="update"/"delete" + targetId (при update сохраняй нетронутые поля).\n' +
+    '5. kind: event (встречи/игры/поездки с временем), deadline (сдачи/рубежки/проекты), task (гибкие дела), inbox (явные идеи на потом).';
 
   const parts = [{ text: sysPrompt }];
   if (audioBase64 && audioMime) {
@@ -2274,28 +2315,21 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
     if (String(audioMime).indexOf('image/') === 0) {
       parts.push({
         text:
-          'Проанализируй изображение (фото объявления, расписания, правок преподавателя или списка дел)' +
-          (text ? ' и подпись пользователя: ' + String(text) : '') +
-          '. Извлеки все задачи, события или дедлайны и верни JSON по схеме выше.',
+          'Разбери фото' +
+          (text ? ' и подпись: ' + String(text) : '') +
+          '. Извлеки задачи/события/дедлайны в JSON.',
       });
     } else {
-      parts.push({ text: 'Расшифруй голосовое сообщение на русском и верни JSON по схеме выше.' });
+      parts.push({ text: 'Расшифруй голосовое на русском и верни JSON.' });
     }
   } else {
-    parts.push({ text: 'Сообщение пользователя: ' + String(text || '') });
+    parts.push({ text: 'Сообщение: ' + String(text || '') });
   }
 
   const models =
     Array.isArray(cfg.geminiModels) && cfg.geminiModels.length
       ? cfg.geminiModels
-      : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-lite-latest', 'gemini-flash-latest'];
-
-  const bodyObj = {
-    contents: [{ role: 'user', parts: parts }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-    },
-  };
+      : ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
 
   let lastErr = null;
   for (let i = 0; i < models.length; i++) {
@@ -2305,6 +2339,10 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
       encodeURIComponent(modelName) +
       ':generateContent?key=' +
       encodeURIComponent(cfg.geminiApiKey);
+    const bodyObj = {
+      contents: [{ role: 'user', parts: parts }],
+      generationConfig: buildGeminiGenerationConfig(modelName),
+    };
     try {
       const resp = UrlFetchApp.fetch(ep, {
         method: 'post',
@@ -2338,6 +2376,7 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
       if (!rawOut) continue;
       const cleaned = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
       const parsed = JSON.parse(cleaned);
+      writeGeminiDiag({ ok: true, code: 200, model: modelName, at: new Date().toISOString() });
       const hasReply = parsed && typeof parsed.reply === 'string' && parsed.reply.trim().length > 0;
       if (
         parsed &&
@@ -2346,9 +2385,10 @@ function classifyWithGemini(cfg, text, audioBase64, audioMime, nowDate, busySumm
           (Array.isArray(parsed.memoryDeletes) && parsed.memoryDeletes.length > 0) ||
           hasReply)
       ) {
-        writeGeminiDiag({ ok: true, code: 200, model: modelName, at: new Date().toISOString() });
         return parsed;
       }
+      // Valid 200 OK JSON with no actionable items/reply: stop immediately without burning fallback models
+      return null;
     } catch (e) {
       lastErr = { ok: false, code: 0, reason: String(e).slice(0, 140), model: modelName, at: new Date().toISOString() };
       Logger.log('Gemini model ' + modelName + ' failed: ' + e);
@@ -2392,7 +2432,7 @@ function prepareIncomingClassification(stateSnap, cfg, text, audioBase64, audioM
   const lastItemRaw = cache.get('last_hq_item_v1') || '';
   const busySummary = buildCompactBusySummary(stateSnap, lessons, now);
   const existingContext = buildExistingItemsContext(stateSnap, todayIso);
-  const memoryContext = buildMemoryContext(stateSnap);
+  const memoryContext = buildMemoryContext(stateSnap, text);
   const dialogHistoryText = formatTgDialogHistoryText();
   const aiRes = classifyWithGemini(
     cfg,
@@ -2430,12 +2470,12 @@ function processIncomingInstant(state, cfg, text, audioBase64, audioMime, source
     const lastItemRaw = cache.get('last_hq_item_v1') || '';
     const busySummary = buildCompactBusySummary(state, lessons, now);
     const existingContext = buildExistingItemsContext(state, todayIso);
-    const memoryContext = buildMemoryContext(state);
+    const memoryContext = buildMemoryContext(state, text);
     const dialogHistoryText = formatTgDialogHistoryText();
     aiRes = classifyWithGemini(
       cfg,
       text,
-      audioB64,
+      audioBase64,
       audioMime,
       now,
       busySummary,

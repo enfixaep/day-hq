@@ -195,7 +195,12 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     DriveApp: {
       getFileById: (id: string) => {
         if (String(id).includes('CONFIG')) {
-          return { getBlob: () => ({ getDataAsString: () => JSON.stringify(cfg) }) };
+          return {
+            getBlob: () => ({ getDataAsString: () => JSON.stringify(cfg) }),
+            setContent: (txt: string) => {
+              Object.assign(cfg, JSON.parse(txt));
+            },
+          };
         }
         return {
           getBlob: () => ({
