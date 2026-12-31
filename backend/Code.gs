@@ -21,7 +21,7 @@ const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-verified';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-rc1';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -89,7 +89,14 @@ function getActiveCacheScopeKey() {
       return 'v3:' + String(head.generationId || '') + ':' + String(head.manifestSha256 || '');
     }
     if (head && head.mode === 'shadow') {
-      return 'sh:' + String(head.generationId || '') + ':' + String(head.revision || '');
+      const lag = readShadowLag();
+      return (
+        'sh:' +
+        String(head.generationId || '') +
+        ':' +
+        String(head.revision || '') +
+        (lag ? ':lag:' + String(lag.revision || '') : '')
+      );
     }
   } catch (_) {
     return 'invalid:' + Date.now();
@@ -199,6 +206,7 @@ function fetchAllCompat(requests) {
 
 const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
 const V3_CUTOVER_MARKER_KEY = 'hq_v3_cutover_v1';
+const V3_SHADOW_LAG_KEY = 'hq_v3_shadow_lag_v1';
 const V3_INFLIGHT_CANDIDATES_KEY = 'hq_v3_inflight_v1';
 const V3_INFLIGHT_CHUNK_PREFIX = 'hq_v3_inflight_p';
 const V3_OWNED_FILES_KEY = 'hq_v3_owned_files_v1';
@@ -402,7 +410,50 @@ function setV3CutoverMarker(markerObj) {
   PropertiesService.getScriptProperties().setProperty(V3_CUTOVER_MARKER_KEY, JSON.stringify(markerObj));
 }
 
-function readInflightCandidates() {
+function readShadowLag() {
+  if (typeof PropertiesService === 'undefined') return null;
+  const raw = PropertiesService.getScriptProperties().getProperty(V3_SHADOW_LAG_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) {
+    return { revision: 0, corrupt: true };
+  }
+}
+
+function setShadowLag(revision, reason) {
+  if (typeof PropertiesService === 'undefined') return;
+  PropertiesService.getScriptProperties().setProperty(
+    V3_SHADOW_LAG_KEY,
+    JSON.stringify({ revision: Number(revision || 0), reason: String(reason || 'pending'), at: new Date().toISOString() })
+  );
+}
+
+function clearShadowLag() {
+  if (typeof PropertiesService === 'undefined') return;
+  try {
+    PropertiesService.getScriptProperties().deleteProperty(V3_SHADOW_LAG_KEY);
+  } catch (_) {}
+}
+
+function repairShadowMirrorIfLagged(state) {
+  if (!state) return false;
+  const head = readV3HeadPointer();
+  if (!head || head.mode !== 'shadow') return false;
+  const lag = readShadowLag();
+  const stateRev = typeof state.revision === 'number' ? state.revision : 0;
+  const headRev = typeof head.revision === 'number' ? head.revision : 0;
+  if (!lag && stateRev <= headRev) return false;
+  const candidate = prepareGeneration(state, head);
+  verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, state);
+  commitGeneration(head, candidate, null, 'shadow');
+  clearShadowLag();
+  cacheStateSnapshot(state);
+  return true;
+}
+
+function readInflightCandidates(strict) {
   if (typeof PropertiesService === 'undefined') return [];
   const allProps = PropertiesService.getScriptProperties().getProperties();
   const keys = Object.keys(allProps);
@@ -411,16 +462,23 @@ function readInflightCandidates() {
   for (let ki = 0; ki < keys.length; ki++) {
     const k = keys[ki];
     if (k !== V3_INFLIGHT_CANDIDATES_KEY && k.indexOf(V3_INFLIGHT_CHUNK_PREFIX) !== 0) continue;
+    let arr;
     try {
-      const arr = JSON.parse(allProps[k] || '[]');
-      if (!Array.isArray(arr)) continue;
-      for (let i = 0; i < arr.length; i++) {
-        const c = arr[i];
-        if (c && c.generationId && c.manifestFileId && Number(c.createdAtMs || 0) >= cutoff) {
-          byGen[c.generationId] = c;
-        }
+      arr = JSON.parse(allProps[k] || '[]');
+    } catch (e) {
+      if (strict) throw new Error('CORRUPT_INFLIGHT_REGISTRY: ' + k + ' (' + e + ')');
+      continue;
+    }
+    if (!Array.isArray(arr)) {
+      if (strict) throw new Error('CORRUPT_INFLIGHT_REGISTRY: ' + k + ' (not array)');
+      continue;
+    }
+    for (let i = 0; i < arr.length; i++) {
+      const c = arr[i];
+      if (c && c.generationId && c.manifestFileId && Number(c.createdAtMs || 0) >= cutoff) {
+        byGen[c.generationId] = c;
       }
-    } catch (_) {}
+    }
   }
   return Object.keys(byGen).map(function (gid) { return byGen[gid]; });
 }
@@ -460,7 +518,7 @@ function writeInflightCandidatesSharded(list) {
 
 function registerInflightCandidate(candidate) {
   if (typeof PropertiesService === 'undefined' || !candidate || !candidate.manifestFileId) return;
-  const list = readInflightCandidates().filter(function (c) {
+  const list = readInflightCandidates(true).filter(function (c) {
     return c.generationId !== candidate.generationId;
   });
   list.push({
@@ -907,6 +965,9 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
     readOnlyLocked: false,
   };
   if (mode === 'v3') {
+    if (curHead && curHead.mode === 'shadow' && readShadowLag()) {
+      throw new Error('SHADOW_MIRROR_LAGGED: cannot cut over to v3 while shadow mirror is behind');
+    }
     setV3CutoverMarker({
       active: true,
       generationId: nextHead.generationId,
@@ -933,6 +994,18 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
     }
   }
   const committed = setV3HeadPointer(nextHead);
+  if (mode === 'v3') {
+    const postHeadMarker = readV3CutoverMarker();
+    if (
+      postHeadMarker &&
+      typeof postHeadMarker.modeEpoch === 'number' &&
+      postHeadMarker.modeEpoch > nextHead.modeEpoch &&
+      postHeadMarker.rolledBackHead
+    ) {
+      setV3HeadPointer(postHeadMarker.rolledBackHead);
+      throw new Error('STALE_MODE_EPOCH_DURING_HEAD_WRITE');
+    }
+  }
   unregisterInflightCandidate(candidate.generationId);
   return committed;
 }
@@ -1072,15 +1145,22 @@ function rollbackV3ToLegacy(opId) {
       throw new Error('ROLLBACK_CONCURRENT_WRITE_DETECTED');
     }
 
-    setV3CutoverMarker({ active: false, rolledBackAt: new Date().toISOString(), revision: latestState.revision });
+    const nextEpoch = (typeof head.modeEpoch === 'number' ? head.modeEpoch : 1) + 1;
     const nextHead = Object.assign({}, head, {
       mode: 'legacy',
-      modeEpoch: (typeof head.modeEpoch === 'number' ? head.modeEpoch : 1) + 1,
+      modeEpoch: nextEpoch,
       generationId: 'legacy-rb-' + Date.now().toString(36),
       lastPayloadSha256: computeSha256Hex(canonicalJsonStringify(latestState)),
       updatedAt: new Date().toISOString(),
       lastOpId: opId || head.lastOpId || null,
       readOnlyLocked: false,
+    });
+    setV3CutoverMarker({
+      active: false,
+      rolledBackAt: new Date().toISOString(),
+      revision: latestState.revision,
+      modeEpoch: nextEpoch,
+      rolledBackHead: nextHead,
     });
     setV3HeadPointer(nextHead);
     clearAllInflightCandidates();
@@ -1109,7 +1189,6 @@ function gcUnreferencedV3Files(opts) {
       return;
     }
     if (referenced[manifestId]) return;
-    referenced[manifestId] = true;
     let raw;
     try {
       raw = DriveApp.getFileById(manifestId).getBlob().getDataAsString('UTF-8');
@@ -1126,6 +1205,7 @@ function gcUnreferencedV3Files(opts) {
       if (required) throw new Error('GC_ABORTED_INVALID_MANIFEST: ' + manifestId);
       return;
     }
+    referenced[manifestId] = true;
     const keys = Object.keys(m.parts);
     for (let i = 0; i < keys.length; i++) {
       const partMeta = m.parts[keys[i]];
@@ -1152,9 +1232,9 @@ function gcUnreferencedV3Files(opts) {
   } else if (head.previousHead !== null && head.previousHead !== undefined) {
     collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
   }
-  const inflight = readInflightCandidates();
+  const inflight = readInflightCandidates(true);
   for (let ii = 0; ii < inflight.length; ii++) {
-    collectManifestStrict(inflight[ii].manifestFileId, inflight[ii].manifestSha256, false);
+    collectManifestStrict(inflight[ii].manifestFileId, inflight[ii].manifestSha256, true);
   }
   const ownedIds = readOwnedV3FileIds();
   const candidates = [];
@@ -1181,9 +1261,9 @@ function gcUnreferencedV3Files(opts) {
     ) {
       throw new Error('GC_ABORTED_HEAD_CHANGED');
     }
-    const freshInflight = readInflightCandidates();
+    const freshInflight = readInflightCandidates(true);
     for (let fi = 0; fi < freshInflight.length; fi++) {
-      collectManifestStrict(freshInflight[fi].manifestFileId, freshInflight[fi].manifestSha256, false);
+      collectManifestStrict(freshInflight[fi].manifestFileId, freshInflight[fi].manifestSha256, true);
     }
     for (let ci = 0; ci < candidates.length; ci++) {
       const cand = candidates[ci];
@@ -1308,9 +1388,12 @@ function writeDriveState(state, opts) {
   const file = DriveApp.getFileById(STATE_FILE_ID);
   file.setContent(JSON.stringify(state, null, 2));
   if (head && head.mode === 'shadow') {
+    setShadowLag(state.revision || 1, 'pending');
+    cacheStateSnapshot(state);
     const candidate = prepareGeneration(state, head);
     verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, state);
     commitGeneration(head, candidate, options.opId || null, 'shadow');
+    clearShadowLag();
   }
   cacheStateSnapshot(state);
 }
@@ -1602,14 +1685,14 @@ function doPost(e) {
         gemini: Boolean(cfg.geminiApiKey),
         geminiDiag: readGeminiDiag(),
       },
+      storage: getStorageHealthSummary(),
     });
   }
 
   if (body.action === 'revision') {
     let meta = readCachedRevisionMeta();
     if (!meta) {
-      const state = readDriveState();
-      cacheStateSnapshot(state);
+      const state = readStateHot();
       meta = buildRevisionMeta(state);
     }
     return jsonResponse({
@@ -1631,8 +1714,7 @@ function doPost(e) {
     if (!forceIcs && typeof body.sinceRevision === 'number' && body.sinceRevision > 0) {
       let meta = readCachedRevisionMeta();
       if (!meta) {
-        const fresh = readDriveState();
-        cacheStateSnapshot(fresh);
+        const fresh = readStateHot();
         meta = buildRevisionMeta(fresh);
       }
       if (meta.revision === body.sinceRevision && meta.minSupportedRevision <= body.sinceRevision) {
@@ -2077,6 +2159,7 @@ function doPost(e) {
       });
 
       if (incomingOpIds.length > 0 && newOpIds.length === 0) {
+        repairShadowMirrorIfLagged(current);
         const dedupState = Object.assign({}, current);
         delete dedupState.lessonsCache;
         delete dedupState.agentLogs;
