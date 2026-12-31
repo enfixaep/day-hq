@@ -21,7 +21,7 @@ const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-hardened';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-ready';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -185,6 +185,8 @@ const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
 const V3_CUTOVER_MARKER_KEY = 'hq_v3_cutover_v1';
 const V3_INFLIGHT_CANDIDATES_KEY = 'hq_v3_inflight_v1';
 const V3_OWNED_FILES_KEY = 'hq_v3_owned_files_v1';
+const V3_OWNED_CHUNK_PREFIX = 'hq_v3_owned_p';
+const V3_OWNED_CHUNK_MAX_BYTES = 6500;
 const V3_INFLIGHT_TTL_MS = 15 * 60 * 1000;
 const V3_VALID_MODES = ['legacy', 'shadow', 'v3'];
 const V3_GENERATIONS_FOLDER_NAME = 'DayHQ_V3_Generations';
@@ -410,7 +412,8 @@ function registerInflightCandidate(candidate) {
     manifestSha256: candidate.manifestSha256 || null,
     createdAtMs: Date.now(),
   });
-  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(list));
+  const bounded = list.slice(-20);
+  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(bounded));
 }
 
 function unregisterInflightCandidate(generationId) {
@@ -423,38 +426,105 @@ function unregisterInflightCandidate(generationId) {
 
 function readOwnedV3FileIds() {
   if (typeof PropertiesService === 'undefined') return {};
-  const raw = PropertiesService.getScriptProperties().getProperty(V3_OWNED_FILES_KEY);
-  if (!raw) return {};
-  try {
-    const arr = JSON.parse(raw);
-    const map = {};
-    if (Array.isArray(arr)) {
-      for (let i = 0; i < arr.length; i++) {
-        if (arr[i]) map[String(arr[i])] = true;
+  const allProps = PropertiesService.getScriptProperties().getProperties();
+  const keys = Object.keys(allProps);
+  const map = {};
+  for (let ki = 0; ki < keys.length; ki++) {
+    const k = keys[ki];
+    if (k !== V3_OWNED_FILES_KEY && k.indexOf(V3_OWNED_CHUNK_PREFIX) !== 0) continue;
+    try {
+      const arr = JSON.parse(allProps[k] || '[]');
+      if (Array.isArray(arr)) {
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i]) map[String(arr[i])] = true;
+        }
       }
-    }
-    return map;
-  } catch (_) {
-    return {};
+    } catch (_) {}
   }
+  return map;
 }
 
 function registerOwnedV3FileIds(ids) {
   if (typeof PropertiesService === 'undefined' || !Array.isArray(ids) || !ids.length) return;
-  const map = readOwnedV3FileIds();
-  for (let i = 0; i < ids.length; i++) {
-    if (ids[i]) map[String(ids[i])] = true;
+  const props = PropertiesService.getScriptProperties();
+  const allProps = props.getProperties();
+  const existingMap = {};
+  let maxShard = -1;
+  const shardKeys = [];
+  const pKeys = Object.keys(allProps);
+  for (let ki = 0; ki < pKeys.length; ki++) {
+    const k = pKeys[ki];
+    if (k === V3_OWNED_FILES_KEY || k.indexOf(V3_OWNED_CHUNK_PREFIX) === 0) {
+      if (k.indexOf(V3_OWNED_CHUNK_PREFIX) === 0) {
+        const idx = Number(k.slice(V3_OWNED_CHUNK_PREFIX.length));
+        if (!isNaN(idx) && idx > maxShard) maxShard = idx;
+        shardKeys.push(k);
+      }
+      try {
+        const arr = JSON.parse(allProps[k] || '[]');
+        if (Array.isArray(arr)) {
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i]) existingMap[String(arr[i])] = true;
+          }
+        }
+      } catch (_) {}
+    }
   }
-  PropertiesService.getScriptProperties().setProperty(V3_OWNED_FILES_KEY, JSON.stringify(Object.keys(map)));
+  const toAdd = [];
+  for (let i = 0; i < ids.length; i++) {
+    const sid = ids[i] ? String(ids[i]) : '';
+    if (sid && !existingMap[sid]) {
+      existingMap[sid] = true;
+      toAdd.push(sid);
+    }
+  }
+  if (!toAdd.length) return;
+
+  let curIdx = maxShard >= 0 ? maxShard : 0;
+  let curKey = V3_OWNED_CHUNK_PREFIX + curIdx;
+  let curArr = [];
+  if (allProps[curKey]) {
+    try {
+      const parsed = JSON.parse(allProps[curKey]);
+      if (Array.isArray(parsed)) curArr = parsed;
+    } catch (_) {}
+  }
+
+  for (let i = 0; i < toAdd.length; i++) {
+    curArr.push(toAdd[i]);
+    if (utf8ByteLength(JSON.stringify(curArr)) > V3_OWNED_CHUNK_MAX_BYTES) {
+      const overflow = curArr.pop();
+      props.setProperty(curKey, JSON.stringify(curArr));
+      curIdx++;
+      curKey = V3_OWNED_CHUNK_PREFIX + curIdx;
+      curArr = [overflow];
+    }
+  }
+  props.setProperty(curKey, JSON.stringify(curArr));
 }
 
 function unregisterOwnedV3FileIds(ids) {
   if (typeof PropertiesService === 'undefined' || !Array.isArray(ids) || !ids.length) return;
-  const map = readOwnedV3FileIds();
+  const rmSet = {};
   for (let i = 0; i < ids.length; i++) {
-    if (ids[i]) delete map[String(ids[i])];
+    if (ids[i]) rmSet[String(ids[i])] = true;
   }
-  PropertiesService.getScriptProperties().setProperty(V3_OWNED_FILES_KEY, JSON.stringify(Object.keys(map)));
+  const props = PropertiesService.getScriptProperties();
+  const allProps = props.getProperties();
+  const pKeys = Object.keys(allProps);
+  for (let ki = 0; ki < pKeys.length; ki++) {
+    const k = pKeys[ki];
+    if (k !== V3_OWNED_FILES_KEY && k.indexOf(V3_OWNED_CHUNK_PREFIX) !== 0) continue;
+    try {
+      const arr = JSON.parse(allProps[k] || '[]');
+      if (!Array.isArray(arr)) continue;
+      const filtered = arr.filter(function (id) { return !rmSet[String(id)]; });
+      if (filtered.length !== arr.length) {
+        if (filtered.length === 0) props.deleteProperty(k);
+        else props.setProperty(k, JSON.stringify(filtered));
+      }
+    } catch (_) {}
+  }
 }
 
 function getExpectedV3GenId() {
@@ -729,6 +799,9 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
   if (V3_VALID_MODES.indexOf(mode) === -1) {
     throw new Error('INVALID_V3_MODE: ' + mode);
   }
+  // Verify candidate manifest & parts BEFORE final head/mode/epoch check so concurrent rollback/edits are detected
+  verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, null);
+
   const curHead = readV3HeadPointer();
   if (curHead && curHead.readOnlyLocked) {
     throw new Error('V3_STORAGE_LOCKED: ' + (curHead.lockReason || 'integrity failure'));
@@ -751,8 +824,6 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
   if (expectedHead && curHead && expectedHead.mode && curHead.mode && expectedHead.mode !== curHead.mode && mode === expectedHead.mode) {
     throw new Error('STALE_STORAGE_MODE: expected=' + expectedHead.mode + ' actual=' + curHead.mode);
   }
-  // Verify candidate manifest & parts are still intact before switching pointer
-  verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, null);
   const nextEpoch = (curHead && curHead.mode && curHead.mode !== mode) ? curEpoch + 1 : curEpoch;
   const nextHead = {
     mode: mode,
@@ -999,7 +1070,7 @@ function gcUnreferencedV3Files(opts) {
     }
   }
   collectManifestStrict(head.manifestFileId, head.manifestSha256, true);
-  if (head.previousHead && head.previousHead.manifestFileId) {
+  if (head.previousHead !== null && head.previousHead !== undefined) {
     collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
   }
   const inflight = readInflightCandidates();
@@ -5998,17 +6069,40 @@ function handleTelegramUpdate(upd, cfg) {
  * Широкое окно 35..68 мин гарантирует 100% доставку даже при джиттере триггеров Google Apps Script,
  * а PropertiesService исключает повторную отправку.
  */
-function retryUncertainSnooze(key) {
-  if (!key || typeof PropertiesService === 'undefined') return { ok: false };
-  const props = PropertiesService.getScriptProperties();
-  const raw = props.getProperty(String(key));
-  if (!raw) return { ok: false, error: 'not_found' };
-  const obj = JSON.parse(raw);
-  delete obj.claimToken;
-  delete obj.claimExpiresAt;
-  obj.deliveryState = 'retry';
-  props.setProperty(String(key), JSON.stringify(obj));
-  return { ok: true };
+function retryUncertainSnooze(key, expectedClaimToken) {
+  const k = String(key || '');
+  if (k.indexOf('snz_') !== 0 || typeof PropertiesService === 'undefined') {
+    return { ok: false, error: 'invalid_key' };
+  }
+  if (ACTIVE_SNZ_SEND_KEYS[k]) {
+    return { ok: false, error: 'active_in_flight' };
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    return { ok: false, error: 'lock_busy' };
+  }
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const raw = props.getProperty(k);
+    if (!raw) return { ok: false, error: 'not_found' };
+    const obj = JSON.parse(raw);
+    if (!obj || obj.deliveryState !== 'uncertain') {
+      return { ok: false, error: 'not_uncertain' };
+    }
+    if (obj.claimExpiresAt && Number(obj.claimExpiresAt) > Date.now()) {
+      return { ok: false, error: 'lease_active' };
+    }
+    if (expectedClaimToken && obj.claimToken !== expectedClaimToken) {
+      return { ok: false, error: 'claim_token_mismatch' };
+    }
+    delete obj.claimToken;
+    delete obj.claimExpiresAt;
+    obj.deliveryState = 'retry';
+    props.setProperty(k, JSON.stringify(obj));
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 const ACTIVE_SNZ_SEND_KEYS = {};
@@ -6134,7 +6228,7 @@ function checkUpcomingSlotsTrigger() {
           label: effectiveLabel,
           claimToken: claimToken,
           claimExpiresAt: nowMs + SNZ_CLAIM_LEASE_MS,
-          deliveryState: 'in_flight',
+          deliveryState: 'claimed',
           claimedAt: nowMs,
         });
         try {
@@ -6150,7 +6244,7 @@ function checkUpcomingSlotsTrigger() {
   }
 
   dueSnoozes.forEach(function (item) {
-    // Verify we still hold a valid lease before initiating external HTTP send
+    // Verify we still hold a valid lease and transition ONLY this item to 'in_flight' right before HTTP send
     try {
       const preRaw = props.getProperty(item.key);
       if (!preRaw) return;
@@ -6158,6 +6252,8 @@ function checkUpcomingSlotsTrigger() {
       if (preObj.claimToken !== item.claimToken || Number(preObj.claimExpiresAt || 0) <= Date.now()) {
         return;
       }
+      preObj.deliveryState = 'in_flight';
+      props.setProperty(item.key, JSON.stringify(preObj));
     } catch (_) {
       return;
     }

@@ -227,7 +227,7 @@ describe('Cycle 6 — Smart Contextual Time Understanding & Smarter Telegram Bot
         env.ctx.doPost({ postData: { contents: JSON.stringify({ action: 'health', key: env.cfg.secretKey }) } }).getContent()
       );
       expect(health.version).toBe(19);
-      expect(health.buildId).toBe('dayhq-gas-v19-v3-hardened');
+      expect(health.buildId).toBe('dayhq-gas-v19-v3-ready');
       expect(health.integrations.geminiDiag.code).toBe(402);
 
       // Second message within 6h should NOT repeat the 402 notice spam
