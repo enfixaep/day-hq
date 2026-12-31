@@ -183,6 +183,8 @@ function fetchAllCompat(requests) {
 
 const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
 const V3_CUTOVER_MARKER_KEY = 'hq_v3_cutover_v1';
+const V3_INFLIGHT_CANDIDATES_KEY = 'hq_v3_inflight_v1';
+const V3_INFLIGHT_TTL_MS = 15 * 60 * 1000;
 const V3_VALID_MODES = ['legacy', 'shadow', 'v3'];
 const V3_GENERATIONS_FOLDER_NAME = 'DayHQ_V3_Generations';
 const V3_STORAGE_SCHEMA_VERSION = 3;
@@ -380,6 +382,53 @@ function setV3CutoverMarker(markerObj) {
   PropertiesService.getScriptProperties().setProperty(V3_CUTOVER_MARKER_KEY, JSON.stringify(markerObj));
 }
 
+function readInflightCandidates() {
+  if (typeof PropertiesService === 'undefined') return [];
+  const raw = PropertiesService.getScriptProperties().getProperty(V3_INFLIGHT_CANDIDATES_KEY);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    const cutoff = Date.now() - V3_INFLIGHT_TTL_MS;
+    return arr.filter(function (c) {
+      return c && c.manifestFileId && Number(c.createdAtMs || 0) >= cutoff;
+    });
+  } catch (_) {
+    return [];
+  }
+}
+
+function registerInflightCandidate(candidate) {
+  if (typeof PropertiesService === 'undefined' || !candidate || !candidate.manifestFileId) return;
+  const list = readInflightCandidates().filter(function (c) {
+    return c.generationId !== candidate.generationId;
+  });
+  list.push({
+    generationId: candidate.generationId,
+    manifestFileId: candidate.manifestFileId,
+    manifestSha256: candidate.manifestSha256 || null,
+    createdAtMs: Date.now(),
+  });
+  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(list));
+}
+
+function unregisterInflightCandidate(generationId) {
+  if (typeof PropertiesService === 'undefined' || !generationId) return;
+  const list = readInflightCandidates().filter(function (c) {
+    return c.generationId !== generationId;
+  });
+  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(list));
+}
+
+function getExpectedV3GenId() {
+  try {
+    const h = readV3HeadPointer();
+    return h && h.generationId ? h.generationId : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function readV3HeadPointer() {
   if (typeof PropertiesService === 'undefined') return null;
   const raw = PropertiesService.getScriptProperties().getProperty(V3_HEAD_PROP_KEY);
@@ -549,7 +598,7 @@ function prepareGeneration(state, parentHead) {
   const manifestFile = folder.createFile(genId + '.manifest.json', manifestJson, MimeType.PLAIN_TEXT);
   const manifestFileId = manifestFile.getId();
 
-  return {
+  const candidateObj = {
     generationId: genId,
     parentGenerationId: manifest.parentGenerationId,
     manifestFileId: manifestFileId,
@@ -559,6 +608,8 @@ function prepareGeneration(state, parentHead) {
     manifest: manifest,
     writtenFileIds: writtenFileIds,
   };
+  registerInflightCandidate(candidateObj);
+  return candidateObj;
 }
 
 function verifyGeneration(manifestFileId, expectedSha256, expectedState) {
@@ -655,6 +706,8 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
   if (expectedGen !== actualGen) {
     throw new Error('STALE_GENERATION_PARENT: expected=' + expectedGen + ' actual=' + actualGen);
   }
+  // Verify candidate manifest & parts are still intact before switching pointer
+  verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, null);
   const nextHead = {
     mode: mode,
     generationId: candidate.generationId,
@@ -685,7 +738,9 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
       at: nextHead.updatedAt,
     });
   }
-  return setV3HeadPointer(nextHead);
+  const committed = setV3HeadPointer(nextHead);
+  unregisterInflightCandidate(candidate.generationId);
+  return committed;
 }
 
 function exportBackupBundleReadOnly() {
@@ -764,18 +819,22 @@ function verifyBackupRestoreBundle(bundle, candidateRawState) {
 }
 
 function rollbackV3ToLegacy(opId) {
-  const head = readV3HeadPointer();
-  if (!head || !head.manifestFileId) {
-    throw new Error('NO_V3_HEAD_TO_ROLLBACK');
+  const rbLock = LockService.getScriptLock();
+  if (!rbLock.tryLock(20000)) {
+    throw new Error('ROLLBACK_LOCK_BUSY');
   }
-  if (head.mode !== 'v3') {
-    throw new Error('ROLLBACK_ONLY_ALLOWED_FROM_V3: current mode=' + head.mode);
-  }
-  const latestState = readGeneration(head);
-  const stateFile = DriveApp.getFileById(STATE_FILE_ID);
-  let oldRaw = '';
   try {
-    oldRaw = stateFile.getBlob().getDataAsString('UTF-8');
+    const head = readV3HeadPointer();
+    if (!head || !head.manifestFileId) {
+      throw new Error('NO_V3_HEAD_TO_ROLLBACK');
+    }
+    if (head.mode !== 'v3') {
+      throw new Error('ROLLBACK_ONLY_ALLOWED_FROM_V3: current mode=' + head.mode);
+    }
+    const latestState = readGeneration(head);
+    const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+    // Do NOT suppress read errors on STATE_FILE_ID
+    const oldRaw = stateFile.getBlob().getDataAsString('UTF-8');
     if (oldRaw && oldRaw.trim()) {
       const oldParsed = JSON.parse(oldRaw);
       if (
@@ -789,45 +848,62 @@ function rollbackV3ToLegacy(opId) {
         );
       }
     }
-  } catch (e) {
-    if (String(e).indexOf('ROLLBACK_WOULD_OVERWRITE_NEWER_LEGACY') !== -1) throw e;
-  }
 
-  // Preserve previous legacy snapshot as an immutable backup file before overwriting STATE_FILE_ID
-  if (oldRaw) {
-    try {
+    // Mandatory verified backup copy BEFORE modifying STATE_FILE_ID
+    if (oldRaw) {
       const rootFolder = getStorageRootFolder();
-      rootFolder.createFile(
+      const backupExpectedSha = computeSha256Hex(oldRaw);
+      const backupFile = rootFolder.createFile(
         'hq-state-pre-rollback-' + Date.now() + '.json',
         oldRaw,
         MimeType.PLAIN_TEXT
       );
-    } catch (_) {}
-  }
+      const backupReadBack = DriveApp.getFileById(backupFile.getId()).getBlob().getDataAsString('UTF-8');
+      if (computeSha256Hex(backupReadBack) !== backupExpectedSha) {
+        throw new Error('ROLLBACK_BACKUP_VERIFY_FAILED');
+      }
+    }
 
-  const legacyJson = JSON.stringify(latestState, null, 2);
-  const expectedSha = computeSha256Hex(legacyJson);
-  stateFile.setContent(legacyJson);
-  const readBack = stateFile.getBlob().getDataAsString('UTF-8');
-  if (computeSha256Hex(readBack) !== expectedSha) {
-    throw new Error('ROLLBACK_VERIFY_SHA_MISMATCH');
+    const legacyJson = JSON.stringify(latestState, null, 2);
+    const expectedSha = computeSha256Hex(legacyJson);
+    stateFile.setContent(legacyJson);
+    const readBack = stateFile.getBlob().getDataAsString('UTF-8');
+    if (computeSha256Hex(readBack) !== expectedSha) {
+      throw new Error('ROLLBACK_VERIFY_SHA_MISMATCH');
+    }
+
+    // Re-check V3 head before switching mode to detect any interleaved newer V3 write
+    const liveHead = readV3HeadPointer();
+    if (!liveHead || liveHead.generationId !== head.generationId || liveHead.revision !== head.revision) {
+      throw new Error('ROLLBACK_CONCURRENT_WRITE_DETECTED');
+    }
+
+    setV3CutoverMarker({ active: false, rolledBackAt: new Date().toISOString(), revision: latestState.revision });
+    const nextHead = Object.assign({}, head, {
+      mode: 'legacy',
+      lastPayloadSha256: computeSha256Hex(canonicalJsonStringify(latestState)),
+      updatedAt: new Date().toISOString(),
+      lastOpId: opId || head.lastOpId || null,
+      readOnlyLocked: false,
+    });
+    setV3HeadPointer(nextHead);
+    cacheStateSnapshot(latestState);
+    return { ok: true, mode: 'legacy', revision: latestState.revision, sha256: expectedSha };
+  } finally {
+    rbLock.releaseLock();
   }
-  setV3CutoverMarker({ active: false, rolledBackAt: new Date().toISOString(), revision: latestState.revision });
-  const nextHead = Object.assign({}, head, {
-    mode: 'legacy',
-    lastPayloadSha256: computeSha256Hex(canonicalJsonStringify(latestState)),
-    updatedAt: new Date().toISOString(),
-    lastOpId: opId || head.lastOpId || null,
-    readOnlyLocked: false,
-  });
-  setV3HeadPointer(nextHead);
-  cacheStateSnapshot(latestState);
-  return { ok: true, mode: 'legacy', revision: latestState.revision, sha256: expectedSha };
 }
 
 function gcUnreferencedV3Files(opts) {
   const execute = Boolean(opts && opts.apply === true);
   const head = readV3HeadPointer();
+  if (!head) {
+    const marker = readV3CutoverMarker();
+    if (marker && marker.active) {
+      throw new Error('GC_ABORTED_MISSING_HEAD_AFTER_CUTOVER');
+    }
+    return { ok: true, dryRun: !execute, candidates: [], trashed: 0, kept: 0 };
+  }
   const folder = getV3StorageFolder();
   const referenced = {};
   function collectManifestStrict(manifestId, expectedSha, required) {
@@ -866,11 +942,13 @@ function gcUnreferencedV3Files(opts) {
       }
     }
   }
-  if (head) {
-    collectManifestStrict(head.manifestFileId, head.manifestSha256, true);
-    if (head.previousHead && head.previousHead.manifestFileId) {
-      collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
-    }
+  collectManifestStrict(head.manifestFileId, head.manifestSha256, true);
+  if (head.previousHead && head.previousHead.manifestFileId) {
+    collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
+  }
+  const inflight = readInflightCandidates();
+  for (let ii = 0; ii < inflight.length; ii++) {
+    collectManifestStrict(inflight[ii].manifestFileId, inflight[ii].manifestSha256, false);
   }
   const candidates = [];
   let trashed = 0;
@@ -1516,7 +1594,7 @@ function doPost(e) {
         current.icloudPending = mergeIcloudPending(nextPending, toRetry);
         current.icloudDeadLetter = remainingDl;
         current.updatedAt = new Date().toISOString();
-        writeDriveState(current);
+        writeDriveState(current, { allowSameRevision: true, expectedGenerationId: getExpectedV3GenId() });
       }
       lock.releaseLock();
       locked = false;
@@ -2746,7 +2824,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
 
       if (leaseChanged) {
         state.icloudInFlight = inFlight;
-        writeDriveState(state);
+        writeDriveState(state, { allowSameRevision: true, expectedGenerationId: getExpectedV3GenId() });
       }
     } finally {
       lockA.releaseLock();
@@ -2833,7 +2911,7 @@ function drainIcloudPendingWithLease(cfg, opts) {
           }
         });
 
-        writeDriveState(latest);
+        writeDriveState(latest, { allowSameRevision: true, expectedGenerationId: getExpectedV3GenId() });
       } finally {
         lockC.releaseLock();
       }
@@ -5898,11 +5976,24 @@ function checkUpcomingSlotsTrigger() {
         }
 
         if (!snz.dueMs || nowMs < snz.dueMs) continue;
-        // Skip if actively sending in this execution or explicitly quarantined uncertain
+        // Skip if actively sending in this execution or another worker is still in_flight / uncertain
         if (ACTIVE_SNZ_SEND_KEYS[k]) continue;
         // Active valid claim owned by another worker
         if (snz.claimToken && Number(snz.claimExpiresAt || 0) > nowMs) continue;
-        if (snz.deliveryState === 'uncertain') {
+        if (snz.deliveryState === 'in_flight' || snz.deliveryState === 'uncertain') {
+          if (snz.deliveryState !== 'uncertain') {
+            try {
+              props.setProperty(
+                k,
+                JSON.stringify(
+                  Object.assign({}, snz, {
+                    deliveryState: 'uncertain',
+                    uncertainSince: snz.uncertainSince || nowMs,
+                  })
+                )
+              );
+            } catch (_) {}
+          }
           continue;
         }
 
@@ -5993,6 +6084,19 @@ function checkUpcomingSlotsTrigger() {
           '_',
         buildReminderKeyboard(snz.kind, snz.id)
       );
+    } catch (sendErr) {
+      // Mark confirmed local abort before re-throwing so a future tick after lease expiry can recover
+      try {
+        const rawAb = props.getProperty(item.key);
+        if (rawAb) {
+          const abObj = JSON.parse(rawAb);
+          if (abObj.claimToken === item.claimToken) {
+            abObj.deliveryState = 'aborted';
+            props.setProperty(item.key, JSON.stringify(abObj));
+          }
+        }
+      } catch (_) {}
+      throw sendErr;
     } finally {
       if (ACTIVE_SNZ_SEND_KEYS[item.key] === item.claimToken) {
         delete ACTIVE_SNZ_SEND_KEYS[item.key];
