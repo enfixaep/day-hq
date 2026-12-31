@@ -184,6 +184,7 @@ function fetchAllCompat(requests) {
 const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
 const V3_CUTOVER_MARKER_KEY = 'hq_v3_cutover_v1';
 const V3_INFLIGHT_CANDIDATES_KEY = 'hq_v3_inflight_v1';
+const V3_OWNED_FILES_KEY = 'hq_v3_owned_files_v1';
 const V3_INFLIGHT_TTL_MS = 15 * 60 * 1000;
 const V3_VALID_MODES = ['legacy', 'shadow', 'v3'];
 const V3_GENERATIONS_FOLDER_NAME = 'DayHQ_V3_Generations';
@@ -420,6 +421,42 @@ function unregisterInflightCandidate(generationId) {
   PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(list));
 }
 
+function readOwnedV3FileIds() {
+  if (typeof PropertiesService === 'undefined') return {};
+  const raw = PropertiesService.getScriptProperties().getProperty(V3_OWNED_FILES_KEY);
+  if (!raw) return {};
+  try {
+    const arr = JSON.parse(raw);
+    const map = {};
+    if (Array.isArray(arr)) {
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i]) map[String(arr[i])] = true;
+      }
+    }
+    return map;
+  } catch (_) {
+    return {};
+  }
+}
+
+function registerOwnedV3FileIds(ids) {
+  if (typeof PropertiesService === 'undefined' || !Array.isArray(ids) || !ids.length) return;
+  const map = readOwnedV3FileIds();
+  for (let i = 0; i < ids.length; i++) {
+    if (ids[i]) map[String(ids[i])] = true;
+  }
+  PropertiesService.getScriptProperties().setProperty(V3_OWNED_FILES_KEY, JSON.stringify(Object.keys(map)));
+}
+
+function unregisterOwnedV3FileIds(ids) {
+  if (typeof PropertiesService === 'undefined' || !Array.isArray(ids) || !ids.length) return;
+  const map = readOwnedV3FileIds();
+  for (let i = 0; i < ids.length; i++) {
+    if (ids[i]) delete map[String(ids[i])];
+  }
+  PropertiesService.getScriptProperties().setProperty(V3_OWNED_FILES_KEY, JSON.stringify(Object.keys(map)));
+}
+
 function getExpectedV3GenId() {
   try {
     const h = readV3HeadPointer();
@@ -608,6 +645,7 @@ function prepareGeneration(state, parentHead) {
     manifest: manifest,
     writtenFileIds: writtenFileIds,
   };
+  registerOwnedV3FileIds(writtenFileIds.concat([manifestFileId]));
   registerInflightCandidate(candidateObj);
   return candidateObj;
 }
@@ -706,10 +744,19 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
   if (expectedGen !== actualGen) {
     throw new Error('STALE_GENERATION_PARENT: expected=' + expectedGen + ' actual=' + actualGen);
   }
+  const curEpoch = (curHead && typeof curHead.modeEpoch === 'number') ? curHead.modeEpoch : 1;
+  if (expectedHead && typeof expectedHead.modeEpoch === 'number' && expectedHead.modeEpoch !== curEpoch) {
+    throw new Error('STALE_MODE_EPOCH: expected=' + expectedHead.modeEpoch + ' actual=' + curEpoch);
+  }
+  if (expectedHead && curHead && expectedHead.mode && curHead.mode && expectedHead.mode !== curHead.mode && mode === expectedHead.mode) {
+    throw new Error('STALE_STORAGE_MODE: expected=' + expectedHead.mode + ' actual=' + curHead.mode);
+  }
   // Verify candidate manifest & parts are still intact before switching pointer
   verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, null);
+  const nextEpoch = (curHead && curHead.mode && curHead.mode !== mode) ? curEpoch + 1 : curEpoch;
   const nextHead = {
     mode: mode,
+    modeEpoch: nextEpoch,
     generationId: candidate.generationId,
     parentGenerationId: actualGen,
     manifestFileId: candidate.manifestFileId,
@@ -881,12 +928,17 @@ function rollbackV3ToLegacy(opId) {
     setV3CutoverMarker({ active: false, rolledBackAt: new Date().toISOString(), revision: latestState.revision });
     const nextHead = Object.assign({}, head, {
       mode: 'legacy',
+      modeEpoch: (typeof head.modeEpoch === 'number' ? head.modeEpoch : 1) + 1,
+      generationId: 'legacy-rb-' + Date.now().toString(36),
       lastPayloadSha256: computeSha256Hex(canonicalJsonStringify(latestState)),
       updatedAt: new Date().toISOString(),
       lastOpId: opId || head.lastOpId || null,
       readOnlyLocked: false,
     });
     setV3HeadPointer(nextHead);
+    if (typeof PropertiesService !== 'undefined') {
+      PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, '[]');
+    }
     cacheStateSnapshot(latestState);
     return { ok: true, mode: 'legacy', revision: latestState.revision, sha256: expectedSha };
   } finally {
@@ -907,7 +959,11 @@ function gcUnreferencedV3Files(opts) {
   const folder = getV3StorageFolder();
   const referenced = {};
   function collectManifestStrict(manifestId, expectedSha, required) {
-    if (!manifestId || referenced[manifestId]) return;
+    if (!manifestId || !expectedSha) {
+      if (required) throw new Error('GC_ABORTED_INCOMPLETE_HEAD: missing manifestFileId or manifestSha256');
+      return;
+    }
+    if (referenced[manifestId]) return;
     referenced[manifestId] = true;
     let raw;
     try {
@@ -950,23 +1006,51 @@ function gcUnreferencedV3Files(opts) {
   for (let ii = 0; ii < inflight.length; ii++) {
     collectManifestStrict(inflight[ii].manifestFileId, inflight[ii].manifestSha256, false);
   }
+  const ownedIds = readOwnedV3FileIds();
   const candidates = [];
   let trashed = 0;
+  const trashedIds = [];
   const it = folder.getFiles();
   while (it.hasNext()) {
     const f = it.next();
     const fid = f.getId();
     const fname = typeof f.getName === 'function' ? String(f.getName() || '') : '';
-    if (!V3_OWNED_FILE_RE.test(fname)) continue;
+    if (!V3_OWNED_FILE_RE.test(fname) || !ownedIds[fid]) continue;
     if (!referenced[fid]) {
-      candidates.push({ id: fid, name: fname });
-      if (execute) {
-        f.setTrashed(true);
-        trashed++;
-      }
+      candidates.push({ id: fid, name: fname, file: f });
     }
   }
-  return { ok: true, dryRun: !execute, candidates: candidates, trashed: trashed, kept: Object.keys(referenced).length };
+  if (execute && candidates.length > 0) {
+    // Re-verify active head & inflight candidates immediately before trashing any file
+    const liveHead = readV3HeadPointer();
+    if (
+      !liveHead ||
+      liveHead.generationId !== head.generationId ||
+      liveHead.manifestFileId !== head.manifestFileId ||
+      liveHead.manifestSha256 !== head.manifestSha256
+    ) {
+      throw new Error('GC_ABORTED_HEAD_CHANGED');
+    }
+    const freshInflight = readInflightCandidates();
+    for (let fi = 0; fi < freshInflight.length; fi++) {
+      collectManifestStrict(freshInflight[fi].manifestFileId, freshInflight[fi].manifestSha256, false);
+    }
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const cand = candidates[ci];
+      if (referenced[cand.id]) continue;
+      cand.file.setTrashed(true);
+      trashed++;
+      trashedIds.push(cand.id);
+    }
+    unregisterOwnedV3FileIds(trashedIds);
+  }
+  return {
+    ok: true,
+    dryRun: !execute,
+    candidates: candidates.map(function (c) { return { id: c.id, name: c.name }; }),
+    trashed: trashed,
+    kept: Object.keys(referenced).length,
+  };
 }
 
 function readDriveState() {
@@ -5914,6 +5998,19 @@ function handleTelegramUpdate(upd, cfg) {
  * Широкое окно 35..68 мин гарантирует 100% доставку даже при джиттере триггеров Google Apps Script,
  * а PropertiesService исключает повторную отправку.
  */
+function retryUncertainSnooze(key) {
+  if (!key || typeof PropertiesService === 'undefined') return { ok: false };
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty(String(key));
+  if (!raw) return { ok: false, error: 'not_found' };
+  const obj = JSON.parse(raw);
+  delete obj.claimToken;
+  delete obj.claimExpiresAt;
+  obj.deliveryState = 'retry';
+  props.setProperty(String(key), JSON.stringify(obj));
+  return { ok: true };
+}
+
 const ACTIVE_SNZ_SEND_KEYS = {};
 
 function checkUpcomingSlotsTrigger() {
@@ -6085,14 +6182,16 @@ function checkUpcomingSlotsTrigger() {
         buildReminderKeyboard(snz.kind, snz.id)
       );
     } catch (sendErr) {
-      // Mark confirmed local abort before re-throwing so a future tick after lease expiry can recover
+      // Transport exception after initiating HTTP send has uncertain delivery outcome (Telegram may have accepted it).
+      // Quarantine as 'uncertain' instead of auto-retrying blindly; manual retryUncertainSnooze() can reconcile.
       try {
-        const rawAb = props.getProperty(item.key);
-        if (rawAb) {
-          const abObj = JSON.parse(rawAb);
-          if (abObj.claimToken === item.claimToken) {
-            abObj.deliveryState = 'aborted';
-            props.setProperty(item.key, JSON.stringify(abObj));
+        const rawUnc = props.getProperty(item.key);
+        if (rawUnc) {
+          const uncObj = JSON.parse(rawUnc);
+          if (uncObj.claimToken === item.claimToken) {
+            uncObj.deliveryState = 'uncertain';
+            uncObj.uncertainSince = Date.now();
+            props.setProperty(item.key, JSON.stringify(uncObj));
           }
         }
       } catch (_) {}

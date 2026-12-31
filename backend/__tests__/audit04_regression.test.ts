@@ -180,9 +180,15 @@ describe('Audit 04 regression suite (D03, D08, D09, D10-GAS, D11, D12)', () => {
       e.ctx.checkUpcomingSlotsTrigger();
       expect(sent().length).toBe(0);
 
-      // Once lease expires, next tick reclaims and delivers exactly once
+      // Once lease expires after an uncertain HTTP throw, auto-tick must NOT blindly duplicate;
+      // explicit manual reconciliation via retryUncertainSnooze delivers once and clears the property.
       const raw = JSON.parse(props.getProperty(key)!);
+      expect(raw.deliveryState).toBe('uncertain');
       props.setProperty(key, JSON.stringify({ ...raw, claimExpiresAt: Date.now() - 1000 }));
+      e.ctx.checkUpcomingSlotsTrigger();
+      expect(sent().length).toBe(0);
+
+      expect(e.ctx.retryUncertainSnooze(key).ok).toBe(true);
       e.ctx.checkUpcomingSlotsTrigger();
       expect(sent().length).toBe(1);
       expect(props.getProperty(key)).toBeNull();
