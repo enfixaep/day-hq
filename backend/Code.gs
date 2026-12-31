@@ -21,7 +21,7 @@ const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-ready';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-verified';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -97,17 +97,30 @@ function getActiveCacheScopeKey() {
   return 'legacy';
 }
 
-function cacheStateSnapshot(state) {
+function cacheStateSnapshot(state, expectedScope) {
   if (!state || typeof CacheService === 'undefined') return;
   try {
+    const liveScope = getActiveCacheScopeKey();
+    if (expectedScope && expectedScope !== liveScope) return;
+    try {
+      const liveHead = readV3HeadPointer();
+      if (
+        liveHead &&
+        liveHead.mode === 'v3' &&
+        typeof liveHead.revision === 'number' &&
+        typeof state.revision === 'number' &&
+        state.revision < liveHead.revision
+      ) {
+        return;
+      }
+    } catch (_) {}
     const cache = CacheService.getScriptCache();
-    const scope = getActiveCacheScopeKey();
     cache.put(
       REV_META_CACHE_KEY,
-      JSON.stringify({ scope: scope, data: buildRevisionMeta(state) }),
+      JSON.stringify({ scope: liveScope, data: buildRevisionMeta(state) }),
       STATE_CACHE_TTL_SEC
     );
-    const wrapped = JSON.stringify({ scope: scope, data: state });
+    const wrapped = JSON.stringify({ scope: liveScope, data: state });
     if (wrapped.length * 2 < STATE_CACHE_MAX_BYTES || utf8ByteLength(wrapped) < STATE_CACHE_MAX_BYTES) {
       cache.put(STATE_CACHE_KEY, wrapped, STATE_CACHE_TTL_SEC);
     } else {
@@ -155,8 +168,11 @@ function readCachedState() {
 function readStateHot() {
   const cached = readCachedState();
   if (cached) return cached;
+  const scopeBefore = getActiveCacheScopeKey();
   const fresh = readDriveState();
-  cacheStateSnapshot(fresh);
+  if (getActiveCacheScopeKey() === scopeBefore) {
+    cacheStateSnapshot(fresh, scopeBefore);
+  }
   return fresh;
 }
 
@@ -184,6 +200,7 @@ function fetchAllCompat(requests) {
 const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
 const V3_CUTOVER_MARKER_KEY = 'hq_v3_cutover_v1';
 const V3_INFLIGHT_CANDIDATES_KEY = 'hq_v3_inflight_v1';
+const V3_INFLIGHT_CHUNK_PREFIX = 'hq_v3_inflight_p';
 const V3_OWNED_FILES_KEY = 'hq_v3_owned_files_v1';
 const V3_OWNED_CHUNK_PREFIX = 'hq_v3_owned_p';
 const V3_OWNED_CHUNK_MAX_BYTES = 6500;
@@ -387,17 +404,57 @@ function setV3CutoverMarker(markerObj) {
 
 function readInflightCandidates() {
   if (typeof PropertiesService === 'undefined') return [];
-  const raw = PropertiesService.getScriptProperties().getProperty(V3_INFLIGHT_CANDIDATES_KEY);
-  if (!raw) return [];
-  try {
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    const cutoff = Date.now() - V3_INFLIGHT_TTL_MS;
-    return arr.filter(function (c) {
-      return c && c.manifestFileId && Number(c.createdAtMs || 0) >= cutoff;
-    });
-  } catch (_) {
-    return [];
+  const allProps = PropertiesService.getScriptProperties().getProperties();
+  const keys = Object.keys(allProps);
+  const cutoff = Date.now() - V3_INFLIGHT_TTL_MS;
+  const byGen = {};
+  for (let ki = 0; ki < keys.length; ki++) {
+    const k = keys[ki];
+    if (k !== V3_INFLIGHT_CANDIDATES_KEY && k.indexOf(V3_INFLIGHT_CHUNK_PREFIX) !== 0) continue;
+    try {
+      const arr = JSON.parse(allProps[k] || '[]');
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const c = arr[i];
+        if (c && c.generationId && c.manifestFileId && Number(c.createdAtMs || 0) >= cutoff) {
+          byGen[c.generationId] = c;
+        }
+      }
+    } catch (_) {}
+  }
+  return Object.keys(byGen).map(function (gid) { return byGen[gid]; });
+}
+
+function writeInflightCandidatesSharded(list) {
+  if (typeof PropertiesService === 'undefined') return;
+  const props = PropertiesService.getScriptProperties();
+  const allProps = props.getProperties();
+  const oldKeys = Object.keys(allProps).filter(function (k) {
+    return k === V3_INFLIGHT_CANDIDATES_KEY || k.indexOf(V3_INFLIGHT_CHUNK_PREFIX) === 0;
+  });
+  const chunks = [];
+  let cur = [];
+  for (let i = 0; i < list.length; i++) {
+    cur.push(list[i]);
+    if (utf8ByteLength(JSON.stringify(cur)) > V3_OWNED_CHUNK_MAX_BYTES) {
+      const overflow = cur.pop();
+      if (cur.length) chunks.push(cur);
+      cur = [overflow];
+    }
+  }
+  if (cur.length) chunks.push(cur);
+  const writtenKeys = {};
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const ck = V3_INFLIGHT_CHUNK_PREFIX + ci;
+    props.setProperty(ck, JSON.stringify(chunks[ci]));
+    writtenKeys[ck] = true;
+  }
+  for (let oi = 0; oi < oldKeys.length; oi++) {
+    if (!writtenKeys[oldKeys[oi]]) {
+      try {
+        props.deleteProperty(oldKeys[oi]);
+      } catch (_) {}
+    }
   }
 }
 
@@ -412,8 +469,7 @@ function registerInflightCandidate(candidate) {
     manifestSha256: candidate.manifestSha256 || null,
     createdAtMs: Date.now(),
   });
-  const bounded = list.slice(-20);
-  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(bounded));
+  writeInflightCandidatesSharded(list);
 }
 
 function unregisterInflightCandidate(generationId) {
@@ -421,7 +477,11 @@ function unregisterInflightCandidate(generationId) {
   const list = readInflightCandidates().filter(function (c) {
     return c.generationId !== generationId;
   });
-  PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, JSON.stringify(list));
+  writeInflightCandidatesSharded(list);
+}
+
+function clearAllInflightCandidates() {
+  writeInflightCandidatesSharded([]);
 }
 
 function readOwnedV3FileIds() {
@@ -855,6 +915,22 @@ function commitGeneration(expectedHead, candidate, opId, targetMode) {
       revision: nextHead.revision,
       at: nextHead.updatedAt,
     });
+    // Re-check head immediately after writing cutover marker to catch interleaved rollback/mode change
+    const postMarkerHead = readV3HeadPointer();
+    const postGen = (postMarkerHead && postMarkerHead.generationId) || null;
+    const postEpoch = (postMarkerHead && typeof postMarkerHead.modeEpoch === 'number') ? postMarkerHead.modeEpoch : 1;
+    if (
+      postGen !== actualGen ||
+      postEpoch !== curEpoch ||
+      (curHead && postMarkerHead && postMarkerHead.mode !== curHead.mode)
+    ) {
+      setV3CutoverMarker({
+        active: Boolean(postMarkerHead && postMarkerHead.mode === 'v3'),
+        restoredAt: new Date().toISOString(),
+        revision: (postMarkerHead && postMarkerHead.revision) || null,
+      });
+      throw new Error('STALE_MODE_EPOCH_AFTER_MARKER');
+    }
   }
   const committed = setV3HeadPointer(nextHead);
   unregisterInflightCandidate(candidate.generationId);
@@ -1007,9 +1083,7 @@ function rollbackV3ToLegacy(opId) {
       readOnlyLocked: false,
     });
     setV3HeadPointer(nextHead);
-    if (typeof PropertiesService !== 'undefined') {
-      PropertiesService.getScriptProperties().setProperty(V3_INFLIGHT_CANDIDATES_KEY, '[]');
-    }
+    clearAllInflightCandidates();
     cacheStateSnapshot(latestState);
     return { ok: true, mode: 'legacy', revision: latestState.revision, sha256: expectedSha };
   } finally {
@@ -1070,7 +1144,12 @@ function gcUnreferencedV3Files(opts) {
     }
   }
   collectManifestStrict(head.manifestFileId, head.manifestSha256, true);
-  if (head.previousHead !== null && head.previousHead !== undefined) {
+  if (head.parentGenerationId) {
+    if (!head.previousHead || typeof head.previousHead !== 'object') {
+      throw new Error('GC_ABORTED_MISSING_PREVIOUS_HEAD: parent=' + head.parentGenerationId);
+    }
+    collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
+  } else if (head.previousHead !== null && head.previousHead !== undefined) {
     collectManifestStrict(head.previousHead.manifestFileId, head.previousHead.manifestSha256, true);
   }
   const inflight = readInflightCandidates();
@@ -1136,12 +1215,32 @@ function readDriveState() {
     try {
       return readGeneration(head);
     } catch (e) {
+      let liveHead = null;
       try {
-        setV3HeadPointer(
-          Object.assign({}, head, { readOnlyLocked: true, lockReason: String(e).slice(0, 140) })
-        );
+        liveHead = readV3HeadPointer();
       } catch (_) {}
-      throw e;
+      // If a newer generation or mode switch superseded our read, never clobber or lock the newer head
+      if (liveHead && (liveHead.generationId !== head.generationId || liveHead.mode !== head.mode)) {
+        if (liveHead.mode === 'v3') {
+          return readGeneration(liveHead);
+        }
+        // Switched to legacy/shadow: fall through to legacy read below
+      } else {
+        const msg = String(e || '');
+        const isConfirmedIntegrity =
+          /V3_MANIFEST_|V3_PART_SHA_MISMATCH|V3_JOIN_STATE_MISMATCH|Drive file not found|CORRUPT_V3_POINTER/.test(msg);
+        if (isConfirmedIntegrity) {
+          try {
+            const checkAgain = readV3HeadPointer();
+            if (checkAgain && checkAgain.generationId === head.generationId && checkAgain.mode === head.mode) {
+              setV3HeadPointer(
+                Object.assign({}, checkAgain, { readOnlyLocked: true, lockReason: msg.slice(0, 140) })
+              );
+            }
+          } catch (_) {}
+        }
+        throw e;
+      }
     }
   }
   const file = DriveApp.getFileById(STATE_FILE_ID);
