@@ -1,6 +1,27 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+
+export interface VirtualDriveFile {
+  id: string;
+  name: string;
+  content: string;
+  folderId: string;
+  trashed: boolean;
+}
+
+export interface VirtualDriveFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+export interface DriveFaultHooks {
+  onRead?: (id: string, name: string) => void;
+  onWrite?: (id: string, name: string, content: string) => void;
+  onCreateFile?: (name: string, content: string, folderId: string) => void;
+}
 
 export interface GasEnvOptions {
   initialState?: Record<string, unknown>;
@@ -49,6 +70,110 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
   let lockHeld = false;
   let caldavCallsWhileLocked = 0;
   let tgCallsWhileLocked = 0;
+  let nextVirtualId = 1;
+  let driveFaults: DriveFaultHooks = {};
+
+  const ROOT_FOLDER_ID = 'folder-root';
+  const STATE_ID = 'PASTE_YOUR_STATE_FILE_ID_HERE';
+  const virtualFolders = new Map<string, VirtualDriveFolder>([
+    [ROOT_FOLDER_ID, { id: ROOT_FOLDER_ID, name: 'Day HQ', parentId: null }],
+  ]);
+  const virtualFiles = new Map<string, VirtualDriveFile>();
+
+  function makeIterator<T>(items: T[]) {
+    let idx = 0;
+    return {
+      hasNext: () => idx < items.length,
+      next: () => items[idx++],
+    };
+  }
+
+  function wrapFile(fileRec: VirtualDriveFile) {
+    return {
+      getId: () => fileRec.id,
+      getName: () => fileRec.name,
+      isTrashed: () => fileRec.trashed,
+      setTrashed: (t: boolean) => {
+        fileRec.trashed = Boolean(t);
+      },
+      getParents: () => {
+        const folder = virtualFolders.get(fileRec.folderId);
+        return makeIterator(folder ? [wrapFolder(folder)] : []);
+      },
+      getBlob: () => ({
+        getDataAsString: () => {
+          if (driveFaults.onRead) driveFaults.onRead(fileRec.id, fileRec.name);
+          if (fileRec.trashed) throw new Error(`File trashed: ${fileRec.id}`);
+          driveReads++;
+          return fileRec.id === STATE_ID ? stored : fileRec.content;
+        },
+        setName: (n: string) => ({ name: n }),
+      }),
+      setContent: (txt: string) => {
+        if (driveFaults.onWrite) driveFaults.onWrite(fileRec.id, fileRec.name, txt);
+        driveWrites++;
+        if (fileRec.id === STATE_ID) {
+          stored = txt;
+        }
+        fileRec.content = txt;
+      },
+    };
+  }
+
+  function wrapFolder(folderRec: VirtualDriveFolder) {
+    return {
+      getId: () => folderRec.id,
+      getName: () => folderRec.name,
+      getFiles: () => {
+        const list = Array.from(virtualFiles.values())
+          .filter((f) => f.folderId === folderRec.id && !f.trashed)
+          .map(wrapFile);
+        return makeIterator(list);
+      },
+      getFilesByName: (name: string) => {
+        const list = Array.from(virtualFiles.values())
+          .filter((f) => f.folderId === folderRec.id && !f.trashed && f.name === name)
+          .map(wrapFile);
+        return makeIterator(list);
+      },
+      createFile: (nameOrBlob: string | { name?: string }, content?: string) => {
+        const name = typeof nameOrBlob === 'string' ? nameOrBlob : String(nameOrBlob?.name || 'blob');
+        const body = typeof content === 'string' ? content : '';
+        if (driveFaults.onCreateFile) driveFaults.onCreateFile(name, body, folderRec.id);
+        const id = 'vfile-' + nextVirtualId++;
+        const rec: VirtualDriveFile = {
+          id,
+          name,
+          content: body,
+          folderId: folderRec.id,
+          trashed: false,
+        };
+        virtualFiles.set(id, rec);
+        driveWrites++;
+        return wrapFile(rec);
+      },
+      getFoldersByName: (name: string) => {
+        const list = Array.from(virtualFolders.values())
+          .filter((f) => f.parentId === folderRec.id && f.name === name)
+          .map(wrapFolder);
+        return makeIterator(list);
+      },
+      createFolder: (name: string) => {
+        const id = 'vfolder-' + nextVirtualId++;
+        const rec: VirtualDriveFolder = { id, name, parentId: folderRec.id };
+        virtualFolders.set(id, rec);
+        return wrapFolder(rec);
+      },
+    };
+  }
+
+  virtualFiles.set(STATE_ID, {
+    id: STATE_ID,
+    name: 'hq-state.json',
+    content: stored,
+    folderId: ROOT_FOLDER_ID,
+    trashed: false,
+  });
 
   const cfg: Record<string, string> = {
     secretKey: 'test-secret-key',
@@ -180,6 +305,16 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
         return `${parts.year}-${parts.month}-${parts.day}T${hr}:${parts.minute}:${parts.second}`;
       },
       getUuid: () => 'uuid-' + Math.random().toString(36).slice(2, 10),
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
+      Charset: { UTF_8: 'UTF_8' },
+      computeDigest: (_alg: string, input: string) => {
+        const buf = crypto.createHash('sha256').update(String(input), 'utf8').digest();
+        return Array.from(buf, (b) => (b > 127 ? b - 256 : b));
+      },
+    },
+    MimeType: {
+      PLAIN_TEXT: 'text/plain',
+      JSON: 'application/json',
     },
     ScriptApp: {
       getProjectTriggers: () => [],
@@ -194,26 +329,27 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     },
     DriveApp: {
       getFileById: (id: string) => {
-        if (String(id).includes('CONFIG')) {
+        const sid = String(id);
+        if (sid.includes('CONFIG')) {
           return {
+            getId: () => sid,
+            getName: () => 'hq-server-config.json',
             getBlob: () => ({ getDataAsString: () => JSON.stringify(cfg) }),
             setContent: (txt: string) => {
               Object.assign(cfg, JSON.parse(txt));
             },
           };
         }
-        return {
-          getBlob: () => ({
-            getDataAsString: () => {
-              driveReads++;
-              return stored;
-            },
-          }),
-          setContent: (txt: string) => {
-            driveWrites++;
-            stored = txt;
-          },
-        };
+        const rec = virtualFiles.get(sid);
+        if (!rec) {
+          throw new Error(`Drive file not found: ${sid}`);
+        }
+        return wrapFile(rec);
+      },
+      getFolderById: (id: string) => {
+        const folder = virtualFolders.get(String(id));
+        if (!folder) throw new Error(`Drive folder not found: ${id}`);
+        return wrapFolder(folder);
       },
     },
     UrlFetchApp: {
@@ -347,10 +483,28 @@ export function createGasEnv(opts: GasEnvOptions = {}) {
     getState: () => JSON.parse(stored),
     setState: (s: Record<string, unknown>) => {
       stored = JSON.stringify(s);
+      const sf = virtualFiles.get(STATE_ID);
+      if (sf) sf.content = stored;
       cacheMap.delete('hq_state_v1');
       cacheMap.delete('hq_rev_meta_v1');
     },
     clearCache: () => cacheMap.clear(),
+    coldRestart: () => {
+      cacheMap.clear();
+    },
+    setDriveFaults: (hooks: DriveFaultHooks) => {
+      driveFaults = hooks || {};
+    },
+    corruptFile: (id: string, fn: (raw: string) => string) => {
+      const rec = virtualFiles.get(id);
+      if (!rec) throw new Error(`File not found: ${id}`);
+      rec.content = fn(rec.id === STATE_ID ? stored : rec.content);
+      if (rec.id === STATE_ID) stored = rec.content;
+    },
+    deleteFile: (id: string) => {
+      virtualFiles.delete(id);
+    },
+    listFiles: () => Array.from(virtualFiles.values()).map((f) => ({ ...f })),
     setFailIcloud: (v: boolean) => {
       failIcloudFlag = v;
     },

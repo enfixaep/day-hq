@@ -147,14 +147,533 @@ function fetchAllCompat(requests) {
   });
 }
 
-function readDriveState() {
-  const file = DriveApp.getFileById(STATE_FILE_ID);
-  return JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+const V3_HEAD_PROP_KEY = 'hq_v3_head_v1';
+const V3_GENERATIONS_FOLDER_NAME = 'DayHQ_V3_Generations';
+const V3_STORAGE_SCHEMA_VERSION = 3;
+const V3_MAX_PART_BYTES = 4500000;
+const V3_MODULE_NAMES = ['planning', 'habits', 'calendar', 'memory', 'sync', 'core'];
+const V3_MODULE_FIELDS = {
+  planning: ['tasks', 'deadlines', 'inbox', 'routines', 'customEvents'],
+  habits: ['habits', 'habitLogs', 'habitLogsUpdatedAt'],
+  calendar: ['lessonsCache', 'lessonsUpdatedAt', 'gcalEventsCache', 'calendarUrlsUpdatedAt', 'icsUrl', 'extraIcsUrl', 'icsUrls'],
+  memory: ['memory', 'agentLogs'],
+  sync: [
+    'deletedIds',
+    'deletedEpochs',
+    'minSupportedRevision',
+    'icloudPending',
+    'icloudDeadLetter',
+    'icloudInFlight',
+    'processedOpIds',
+    'processedTelegramUpdateIds',
+    'confirmedRequests',
+    'clientRevisions',
+    'lastSyncMeta',
+  ],
+};
+
+function computeSha256Hex(str) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(str),
+    Utilities.Charset.UTF_8
+  );
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) {
+    const b = digest[i] < 0 ? digest[i] + 256 : digest[i];
+    hex += (b < 16 ? '0' : '') + b.toString(16);
+  }
+  return hex;
 }
 
-function writeDriveState(state) {
+function canonicalJsonStringify(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return '[' + val.map(canonicalJsonStringify).join(',') + ']';
+  }
+  const keys = Object.keys(val).sort();
+  return (
+    '{' +
+    keys
+      .filter(function (k) { return val[k] !== undefined; })
+      .map(function (k) { return JSON.stringify(k) + ':' + canonicalJsonStringify(val[k]); })
+      .join(',') +
+    '}'
+  );
+}
+
+function deepCloneJson(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function splitStateV3(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    throw new Error('splitStateV3: state must be a non-null JSON object');
+  }
+  if (
+    typeof state.version === 'number' &&
+    state.version > SERVER_SCHEMA_VERSION
+  ) {
+    throw new Error('splitStateV3: unsupported state schema version ' + state.version);
+  }
+  const cloned = deepCloneJson(state);
+  const parts = {
+    planning: {},
+    habits: {},
+    calendar: {},
+    memory: {},
+    sync: {},
+    core: {},
+  };
+  const fieldToModule = {};
+  const modKeys = Object.keys(V3_MODULE_FIELDS);
+  for (let mi = 0; mi < modKeys.length; mi++) {
+    const mName = modKeys[mi];
+    const fields = V3_MODULE_FIELDS[mName];
+    for (let fi = 0; fi < fields.length; fi++) {
+      fieldToModule[fields[fi]] = mName;
+    }
+  }
+  const allKeys = Object.keys(cloned);
+  for (let ki = 0; ki < allKeys.length; ki++) {
+    const k = allKeys[ki];
+    const targetMod = fieldToModule[k] || 'core';
+    parts[targetMod][k] = cloned[k];
+  }
+  return parts;
+}
+
+function joinStateV3(parts) {
+  if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
+    throw new Error('joinStateV3: parts must be a non-null object');
+  }
+  for (let i = 0; i < V3_MODULE_NAMES.length; i++) {
+    const mName = V3_MODULE_NAMES[i];
+    if (
+      !Object.prototype.hasOwnProperty.call(parts, mName) ||
+      !parts[mName] ||
+      typeof parts[mName] !== 'object' ||
+      Array.isArray(parts[mName])
+    ) {
+      throw new Error('joinStateV3: missing or invalid module "' + mName + '"');
+    }
+  }
+  const out = {};
+  const owners = {};
+  for (let i = 0; i < V3_MODULE_NAMES.length; i++) {
+    const mName = V3_MODULE_NAMES[i];
+    const modObj = deepCloneJson(parts[mName]);
+    const keys = Object.keys(modObj);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const k = keys[ki];
+      if (Object.prototype.hasOwnProperty.call(owners, k)) {
+        throw new Error(
+          'joinStateV3: duplicate field owner for "' + k + '" (' + owners[k] + ' and ' + mName + ')'
+        );
+      }
+      owners[k] = mName;
+      out[k] = modObj[k];
+    }
+  }
+  if (typeof out.version === 'number' && out.version > SERVER_SCHEMA_VERSION) {
+    throw new Error('joinStateV3: unsupported state schema version ' + out.version);
+  }
+  return out;
+}
+
+function chunkArrayByUtf8Bytes(items, maxBytes) {
+  const limit = Math.max(1024, Number(maxBytes) || V3_MAX_PART_BYTES);
+  const arr = Array.isArray(items) ? items : [];
+  const chunks = [];
+  let cur = [];
+  let curBytes = 2;
+  for (let i = 0; i < arr.length; i++) {
+    const itemBytes = utf8ByteLength(JSON.stringify(arr[i])) + 1;
+    if (cur.length > 0 && curBytes + itemBytes > limit) {
+      chunks.push(cur);
+      cur = [arr[i]];
+      curBytes = 2 + itemBytes;
+    } else {
+      cur.push(arr[i]);
+      curBytes += itemBytes;
+    }
+  }
+  if (cur.length > 0 || chunks.length === 0) chunks.push(cur);
+  return chunks;
+}
+
+function unchunkArray(chunks) {
+  const out = [];
+  if (!Array.isArray(chunks)) return out;
+  for (let i = 0; i < chunks.length; i++) {
+    if (Array.isArray(chunks[i])) {
+      for (let j = 0; j < chunks[i].length; j++) out.push(chunks[i][j]);
+    }
+  }
+  return out;
+}
+
+function getStorageRootFolder() {
+  const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+  if (stateFile && typeof stateFile.getParents === 'function') {
+    const parents = stateFile.getParents();
+    if (parents && parents.hasNext()) return parents.next();
+  }
+  throw new Error('Storage root folder not found for STATE_FILE_ID');
+}
+
+function getV3StorageFolder() {
+  const root = getStorageRootFolder();
+  return getOrCreateSubfolder(root, V3_GENERATIONS_FOLDER_NAME);
+}
+
+function readV3HeadPointer() {
+  if (typeof PropertiesService === 'undefined') return null;
+  const raw = PropertiesService.getScriptProperties().getProperty(V3_HEAD_PROP_KEY);
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('CORRUPT_V3_POINTER: ' + e);
+  }
+  if (!parsed || typeof parsed !== 'object' || !parsed.mode) {
+    throw new Error('CORRUPT_V3_POINTER: missing mode');
+  }
+  return parsed;
+}
+
+function setV3HeadPointer(headObj) {
+  const props = PropertiesService.getScriptProperties();
+  const payload = JSON.stringify(headObj);
+  props.setProperty(V3_HEAD_PROP_KEY, payload);
+  const verifyRaw = props.getProperty(V3_HEAD_PROP_KEY);
+  if (verifyRaw !== payload) {
+    throw new Error('V3_POINTER_VERIFY_FAILED');
+  }
+  return headObj;
+}
+
+function prepareGeneration(state, parentHead) {
+  const parts = splitStateV3(state);
+  const folder = getV3StorageFolder();
+  const genId = 'gen-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+
+  let parentParts = {};
+  if (parentHead && parentHead.manifestFileId) {
+    try {
+      const pmRaw = DriveApp.getFileById(parentHead.manifestFileId).getBlob().getDataAsString('UTF-8');
+      const pm = JSON.parse(pmRaw);
+      if (pm && pm.parts && typeof pm.parts === 'object') parentParts = pm.parts;
+    } catch (_) {
+      parentParts = {};
+    }
+  }
+
+  const manifestParts = {};
+  const writtenFileIds = [];
+  for (let i = 0; i < V3_MODULE_NAMES.length; i++) {
+    const mName = V3_MODULE_NAMES[i];
+    const partJson = JSON.stringify(parts[mName]);
+    const byteLen = utf8ByteLength(partJson);
+    if (byteLen > V3_MAX_PART_BYTES) {
+      throw new Error('V3_PART_SIZE_LIMIT_EXCEEDED: ' + mName + ' (' + byteLen + ' bytes)');
+    }
+    const sha = computeSha256Hex(partJson);
+    const prev = parentParts[mName];
+    if (prev && prev.sha256 === sha && prev.fileId) {
+      manifestParts[mName] = {
+        fileId: prev.fileId,
+        sha256: sha,
+        bytes: byteLen,
+        reused: true,
+      };
+    } else {
+      const fileName = genId + '.' + mName + '.json';
+      const created = folder.createFile(fileName, partJson, MimeType.PLAIN_TEXT);
+      const fid = created.getId();
+      writtenFileIds.push(fid);
+      manifestParts[mName] = {
+        fileId: fid,
+        sha256: sha,
+        bytes: byteLen,
+        reused: false,
+      };
+    }
+  }
+
+  const manifest = {
+    storageSchemaVersion: V3_STORAGE_SCHEMA_VERSION,
+    generationId: genId,
+    parentGenerationId: (parentHead && parentHead.generationId) || null,
+    stateSchemaVersion: typeof state.version === 'number' ? state.version : SERVER_SCHEMA_VERSION,
+    revision: typeof state.revision === 'number' ? state.revision : 1,
+    createdAt: new Date().toISOString(),
+    parts: manifestParts,
+  };
+  const manifestJson = JSON.stringify(manifest, null, 2);
+  const manifestSha = computeSha256Hex(manifestJson);
+  const manifestFile = folder.createFile(genId + '.manifest.json', manifestJson, MimeType.PLAIN_TEXT);
+  const manifestFileId = manifestFile.getId();
+
+  return {
+    generationId: genId,
+    parentGenerationId: manifest.parentGenerationId,
+    manifestFileId: manifestFileId,
+    manifestSha256: manifestSha,
+    revision: manifest.revision,
+    manifest: manifest,
+    writtenFileIds: writtenFileIds,
+  };
+}
+
+function verifyGeneration(manifestFileId, expectedSha256, expectedState) {
+  const mRaw = DriveApp.getFileById(manifestFileId).getBlob().getDataAsString('UTF-8');
+  const actualManifestSha = computeSha256Hex(mRaw);
+  if (expectedSha256 && actualManifestSha !== expectedSha256) {
+    throw new Error('V3_MANIFEST_SHA_MISMATCH');
+  }
+  const manifest = JSON.parse(mRaw);
+  if (!manifest || !manifest.parts || typeof manifest.parts !== 'object') {
+    throw new Error('V3_MANIFEST_INVALID');
+  }
+  const parts = {};
+  for (let i = 0; i < V3_MODULE_NAMES.length; i++) {
+    const mName = V3_MODULE_NAMES[i];
+    const meta = manifest.parts[mName];
+    if (!meta || !meta.fileId || !meta.sha256) {
+      throw new Error('V3_MANIFEST_MISSING_PART: ' + mName);
+    }
+    const pRaw = DriveApp.getFileById(meta.fileId).getBlob().getDataAsString('UTF-8');
+    const pSha = computeSha256Hex(pRaw);
+    if (pSha !== meta.sha256) {
+      throw new Error('V3_PART_SHA_MISMATCH: ' + mName);
+    }
+    parts[mName] = JSON.parse(pRaw);
+  }
+  const joined = joinStateV3(parts);
+  if (expectedState !== undefined && expectedState !== null) {
+    if (canonicalJsonStringify(joined) !== canonicalJsonStringify(expectedState)) {
+      throw new Error('V3_JOIN_STATE_MISMATCH');
+    }
+  }
+  return { ok: true, manifest: manifest, state: joined, manifestSha256: actualManifestSha };
+}
+
+function readGeneration(head) {
+  if (!head || !head.manifestFileId) {
+    throw new Error('V3_HEAD_INVALID');
+  }
+  const verified = verifyGeneration(head.manifestFileId, head.manifestSha256, null);
+  return verified.state;
+}
+
+function commitGeneration(expectedHead, candidate, opId, targetMode) {
+  const mode = targetMode || 'v3';
+  const curHead = readV3HeadPointer();
+  if (curHead && curHead.readOnlyLocked) {
+    throw new Error('V3_STORAGE_LOCKED: ' + (curHead.lockReason || 'integrity failure'));
+  }
+  if (opId && curHead && curHead.lastOpId && curHead.lastOpId === opId) {
+    return curHead;
+  }
+  const expectedGen = (expectedHead && expectedHead.generationId) || null;
+  const actualGen = (curHead && curHead.generationId) || null;
+  if (expectedGen !== actualGen) {
+    throw new Error('STALE_GENERATION_PARENT: expected=' + expectedGen + ' actual=' + actualGen);
+  }
+  const nextHead = {
+    mode: mode,
+    generationId: candidate.generationId,
+    parentGenerationId: actualGen,
+    manifestFileId: candidate.manifestFileId,
+    manifestSha256: candidate.manifestSha256,
+    revision: candidate.revision,
+    updatedAt: new Date().toISOString(),
+    lastOpId: opId || null,
+    previousHead: curHead
+      ? {
+          generationId: curHead.generationId,
+          manifestFileId: curHead.manifestFileId,
+          manifestSha256: curHead.manifestSha256,
+          revision: curHead.revision,
+        }
+      : null,
+    readOnlyLocked: false,
+  };
+  return setV3HeadPointer(nextHead);
+}
+
+function exportBackupBundleReadOnly() {
+  const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+  const rawState = stateFile.getBlob().getDataAsString('UTF-8');
+  if (!rawState || !rawState.trim()) {
+    throw new Error('EMPTY_STATE_FILE');
+  }
+  const parsedState = JSON.parse(rawState);
+  if (!parsedState || typeof parsedState !== 'object' || Array.isArray(parsedState)) {
+    throw new Error('CORRUPT_STATE_JSON');
+  }
+  if (typeof parsedState.version === 'number' && parsedState.version > SERVER_SCHEMA_VERSION) {
+    throw new Error('UNSUPPORTED_SCHEMA_VERSION: ' + parsedState.version);
+  }
+  const propsOut = {};
+  if (typeof PropertiesService !== 'undefined') {
+    const allProps = PropertiesService.getScriptProperties().getProperties();
+    const pKeys = Object.keys(allProps);
+    for (let i = 0; i < pKeys.length; i++) {
+      const k = pKeys[i];
+      if (k.indexOf('snz_') === 0 || k === V3_HEAD_PROP_KEY) {
+        propsOut[k] = allProps[k];
+      }
+    }
+  }
+  return {
+    exportedAt: new Date().toISOString(),
+    rawState: rawState,
+    stateSha256: computeSha256Hex(rawState),
+    revision: parsedState.revision || 1,
+    schemaVersion: parsedState.version || SERVER_SCHEMA_VERSION,
+    scriptProperties: propsOut,
+    idSets: {
+      tasks: (parsedState.tasks || []).map(function (x) { return x && x.id; }),
+      customEvents: (parsedState.customEvents || []).map(function (x) { return x && x.id; }),
+      deadlines: (parsedState.deadlines || []).map(function (x) { return x && x.id; }),
+      habits: (parsedState.habits || []).map(function (x) { return x && x.id; }),
+      inbox: (parsedState.inbox || []).map(function (x) { return x && x.id; }),
+    },
+  };
+}
+
+function verifyBackupRestoreBundle(bundle, candidateRawState) {
+  if (!bundle || !bundle.rawState || !bundle.stateSha256) {
+    throw new Error('INVALID_BACKUP_BUNDLE');
+  }
+  const actualSha = computeSha256Hex(candidateRawState);
+  const bytesMatch = actualSha === bundle.stateSha256;
+  const origObj = JSON.parse(bundle.rawState);
+  const candObj = JSON.parse(candidateRawState);
+  const deepMatch = JSON.stringify(origObj) === JSON.stringify(candObj);
+  return {
+    ok: bytesMatch && deepMatch,
+    bytesMatch: bytesMatch,
+    deepMatch: deepMatch,
+    expectedSha256: bundle.stateSha256,
+    actualSha256: actualSha,
+  };
+}
+
+function rollbackV3ToLegacy(opId) {
+  const head = readV3HeadPointer();
+  if (!head || !head.manifestFileId) {
+    throw new Error('NO_V3_HEAD_TO_ROLLBACK');
+  }
+  const latestState = readGeneration(head);
+  const legacyJson = JSON.stringify(latestState, null, 2);
+  const expectedSha = computeSha256Hex(legacyJson);
+  const stateFile = DriveApp.getFileById(STATE_FILE_ID);
+  stateFile.setContent(legacyJson);
+  const readBack = stateFile.getBlob().getDataAsString('UTF-8');
+  if (computeSha256Hex(readBack) !== expectedSha) {
+    throw new Error('ROLLBACK_VERIFY_SHA_MISMATCH');
+  }
+  const nextHead = Object.assign({}, head, {
+    mode: 'legacy',
+    updatedAt: new Date().toISOString(),
+    lastOpId: opId || head.lastOpId || null,
+    readOnlyLocked: false,
+  });
+  setV3HeadPointer(nextHead);
+  cacheStateSnapshot(latestState);
+  return { ok: true, mode: 'legacy', revision: latestState.revision, sha256: expectedSha };
+}
+
+function gcUnreferencedV3Files() {
+  const head = readV3HeadPointer();
+  const folder = getV3StorageFolder();
+  const referenced = {};
+  function collectManifest(manifestId) {
+    if (!manifestId || referenced[manifestId]) return;
+    referenced[manifestId] = true;
+    try {
+      const m = JSON.parse(DriveApp.getFileById(manifestId).getBlob().getDataAsString('UTF-8'));
+      if (m && m.parts) {
+        const keys = Object.keys(m.parts);
+        for (let i = 0; i < keys.length; i++) {
+          if (m.parts[keys[i]] && m.parts[keys[i]].fileId) {
+            referenced[m.parts[keys[i]].fileId] = true;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  if (head) {
+    collectManifest(head.manifestFileId);
+    if (head.previousHead && head.previousHead.manifestFileId) {
+      collectManifest(head.previousHead.manifestFileId);
+    }
+  }
+  let trashed = 0;
+  const it = folder.getFiles();
+  while (it.hasNext()) {
+    const f = it.next();
+    if (!referenced[f.getId()]) {
+      f.setTrashed(true);
+      trashed++;
+    }
+  }
+  return { ok: true, trashed: trashed, kept: Object.keys(referenced).length };
+}
+
+function readDriveState() {
+  const head = readV3HeadPointer();
+  if (head && head.mode === 'v3') {
+    try {
+      return readGeneration(head);
+    } catch (e) {
+      try {
+        setV3HeadPointer(
+          Object.assign({}, head, { readOnlyLocked: true, lockReason: String(e).slice(0, 140) })
+        );
+      } catch (_) {}
+      throw e;
+    }
+  }
+  const file = DriveApp.getFileById(STATE_FILE_ID);
+  const raw = file.getBlob().getDataAsString('UTF-8');
+  if (!raw || !raw.trim()) {
+    throw new Error('EMPTY_STATE_FILE');
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('CORRUPT_STATE_JSON');
+  }
+  if (typeof parsed.version === 'number' && parsed.version > SERVER_SCHEMA_VERSION) {
+    throw new Error('UNSUPPORTED_SCHEMA_VERSION: ' + parsed.version);
+  }
+  return parsed;
+}
+
+function writeDriveState(state, opts) {
+  const options = opts || {};
+  const head = readV3HeadPointer();
+  if (head && head.readOnlyLocked) {
+    throw new Error('V3_STORAGE_LOCKED: ' + (head.lockReason || 'integrity failure'));
+  }
+  if (head && head.mode === 'v3') {
+    const candidate = prepareGeneration(state, head);
+    verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, state);
+    commitGeneration(head, candidate, options.opId || null, 'v3');
+    cacheStateSnapshot(state);
+    return;
+  }
   const file = DriveApp.getFileById(STATE_FILE_ID);
   file.setContent(JSON.stringify(state, null, 2));
+  if (head && head.mode === 'shadow') {
+    const candidate = prepareGeneration(state, head);
+    verifyGeneration(candidate.manifestFileId, candidate.manifestSha256, state);
+    commitGeneration(head, candidate, options.opId || null, 'shadow');
+  }
   cacheStateSnapshot(state);
 }
 
