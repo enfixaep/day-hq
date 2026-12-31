@@ -46,4 +46,22 @@ if (!src.includes("const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE
   throw new Error('CONFIG_FILE_ID placeholder was overwritten!');
 }
 
-console.log('GAS artifact verification PASSED (' + src.length + ' bytes, ' + requiredFns.length + ' entrypoints)');
+// 5. Verify unique SERVER_BUILD_ID format (and optional uniqueness against PREV_GAS_BUILD_ID)
+const buildIdMatch = src.match(/const\s+SERVER_BUILD_ID\s*=\s*'([^']+)'/);
+if (!buildIdMatch || !/^dayhq-gas-v\d+-[a-z0-9-]+$/.test(buildIdMatch[1])) {
+  throw new Error('Invalid or missing SERVER_BUILD_ID in backend/Code.gs');
+}
+const buildId = buildIdMatch[1];
+if (process.env.PREV_GAS_BUILD_ID && process.env.PREV_GAS_BUILD_ID === buildId) {
+  throw new Error(`SERVER_BUILD_ID must be updated before deploy (still ${buildId})`);
+}
+
+console.log(
+  'GAS artifact verification PASSED (' +
+    src.length +
+    ' bytes, ' +
+    requiredFns.length +
+    ' entrypoints, buildId=' +
+    buildId +
+    ')'
+);

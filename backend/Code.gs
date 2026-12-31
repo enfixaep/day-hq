@@ -21,7 +21,7 @@ const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-quota-opt';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-modular-v3';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -5029,8 +5029,9 @@ function checkUpcomingSlotsTrigger() {
   const lessons = getCombinedIcsLessons(state, false).lessons;
   const props = PropertiesService.getScriptProperties();
 
-  // 1. Проверяем отложенные напоминания (+15 мин Snooze) с защитой от дублей и устаревших задач (D08/D09)
+  // 1. Проверяем отложенные напоминания (+15 мин Snooze) с защитой от дублей, сбоев записи и устаревших задач (D08/D09/Audit05)
   const SNZ_CLAIM_LEASE_MS = 60000;
+  const MAX_SNZ_CLAIM_BATCH = 10;
   const dueSnoozes = [];
   const snzLock = LockService.getScriptLock();
   if (snzLock.tryLock(5000)) {
@@ -5050,62 +5051,104 @@ function checkUpcomingSlotsTrigger() {
       });
       const allProps = props.getProperties();
       const nowMs = Date.now();
-      Object.keys(allProps).forEach(function (k) {
-        if (k.indexOf('snz_') !== 0) return;
+      const propKeys = Object.keys(allProps);
+      for (let pi = 0; pi < propKeys.length; pi++) {
+        if (dueSnoozes.length >= MAX_SNZ_CLAIM_BATCH) break;
+        const k = propKeys[pi];
+        if (k.indexOf('snz_') !== 0) continue;
+
+        // Separate corrupt JSON payload (safe to delete) from transient storage errors (must preserve for retry)
+        let snz;
         try {
-          const snz = JSON.parse(allProps[k] || '{}');
-          if (!snz.dueMs || nowMs < snz.dueMs) return;
-          if (snz.claimToken && Number(snz.claimExpiresAt || 0) > nowMs) return;
+          snz = JSON.parse(allProps[k] || '{}');
+          if (!snz || typeof snz !== 'object') throw new Error('Invalid snooze payload');
+        } catch (_) {
+          try {
+            props.deleteProperty(k);
+          } catch (__) {}
+          continue;
+        }
 
-          const entityId = snz.id ? String(snz.id) : '';
-          const kind = snz.kind || 'tk';
-          let effectiveTitle = snz.title || 'Задача';
-          let effectiveStart = snz.startTime || '';
-          let effectiveEnd = snz.endTime || '';
-          let effectiveLabel = snz.label || 'Штаб дня';
+        if (!snz.dueMs || nowMs < snz.dueMs) continue;
+        // Active valid claim owned by another worker
+        if (snz.claimToken && Number(snz.claimExpiresAt || 0) > nowMs) continue;
+        // Guard against overlapping worker whose lease just expired (< 500ms) while still in-flight
+        // or explicitly quarantined uncertain record
+        if (
+          snz.deliveryState === 'uncertain' ||
+          (snz.deliveryState === 'in_flight' && nowMs - Number(snz.claimExpiresAt || 0) < 500)
+        ) {
+          continue;
+        }
 
-          if (kind === 'tk' && entityId) {
-            const liveTask = liveTasksById[entityId];
-            if (!liveTask || deletedLookup[entityId] || liveTask.done === true) {
+        const entityId = snz.id ? String(snz.id) : '';
+        const kind = snz.kind || 'tk';
+        let effectiveTitle = snz.title || 'Задача';
+        let effectiveStart = snz.startTime || '';
+        let effectiveEnd = snz.endTime || '';
+        let effectiveLabel = snz.label || 'Штаб дня';
+
+        if (kind === 'tk' && entityId) {
+          const liveTask = liveTasksById[entityId];
+          if (!liveTask || deletedLookup[entityId] || liveTask.done === true) {
+            try {
               props.deleteProperty(k);
-              return;
-            }
-            if (liveTask.title) effectiveTitle = liveTask.title;
-            if (liveTask.startTime) effectiveStart = liveTask.startTime;
-            if (liveTask.endTime !== undefined) effectiveEnd = liveTask.endTime || '';
-            if (liveTask.tag) effectiveLabel = 'Слот · ' + liveTask.tag;
-          } else if (kind === 'ev' && entityId) {
-            const liveEv = liveEventsById[entityId];
-            if (!liveEv || deletedLookup[entityId]) {
-              props.deleteProperty(k);
-              return;
-            }
-            if (liveEv.title) effectiveTitle = liveEv.title;
-            if (liveEv.startTime) effectiveStart = liveEv.startTime;
-            if (liveEv.endTime !== undefined) effectiveEnd = liveEv.endTime || '';
+            } catch (_) {}
+            continue;
           }
+          if (liveTask.title) effectiveTitle = liveTask.title;
+          if (liveTask.startTime) effectiveStart = liveTask.startTime;
+          if (liveTask.endTime !== undefined) effectiveEnd = liveTask.endTime || '';
+          if (liveTask.tag) effectiveLabel = 'Слот · ' + liveTask.tag;
+        } else if (kind === 'ev' && entityId) {
+          const liveEv = liveEventsById[entityId];
+          if (!liveEv || deletedLookup[entityId]) {
+            try {
+              props.deleteProperty(k);
+            } catch (_) {}
+            continue;
+          }
+          if (liveEv.title) effectiveTitle = liveEv.title;
+          if (liveEv.startTime) effectiveStart = liveEv.startTime;
+          if (liveEv.endTime !== undefined) effectiveEnd = liveEv.endTime || '';
+        }
 
-          const claimToken = 'cl_' + nowMs + '_' + Math.random().toString(36).slice(2, 8);
-          const claimedRecord = Object.assign({}, snz, {
-            title: effectiveTitle,
-            startTime: effectiveStart,
-            endTime: effectiveEnd,
-            label: effectiveLabel,
-            claimToken: claimToken,
-            claimExpiresAt: nowMs + SNZ_CLAIM_LEASE_MS,
-          });
+        const claimToken = 'cl_' + nowMs + '_' + Math.random().toString(36).slice(2, 8);
+        const claimedRecord = Object.assign({}, snz, {
+          title: effectiveTitle,
+          startTime: effectiveStart,
+          endTime: effectiveEnd,
+          label: effectiveLabel,
+          claimToken: claimToken,
+          claimExpiresAt: nowMs + SNZ_CLAIM_LEASE_MS,
+          deliveryState: 'in_flight',
+          claimedAt: nowMs,
+        });
+        try {
           props.setProperty(k, JSON.stringify(claimedRecord));
           dueSnoozes.push({ key: k, snz: claimedRecord, claimToken: claimToken });
         } catch (_) {
-          props.deleteProperty(k);
+          // Transient storage error during claim write: DO NOT delete property; retry on next tick
         }
-      });
+      }
     } finally {
       snzLock.releaseLock();
     }
   }
 
   dueSnoozes.forEach(function (item) {
+    // Verify we still hold a valid lease before initiating external HTTP send
+    try {
+      const preRaw = props.getProperty(item.key);
+      if (!preRaw) return;
+      const preObj = JSON.parse(preRaw);
+      if (preObj.claimToken !== item.claimToken || Number(preObj.claimExpiresAt || 0) <= Date.now()) {
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+
     const snz = item.snz;
     const timeRange = snz.startTime
       ? ' (' + snz.startTime + (snz.endTime ? '–' + snz.endTime : '') + ')'
@@ -5122,20 +5165,27 @@ function checkUpcomingSlotsTrigger() {
         '_',
       buildReminderKeyboard(snz.kind, snz.id)
     );
-    if (resSnz && resSnz.ok) {
-      props.deleteProperty(item.key);
-    } else {
-      try {
-        const rawCur = props.getProperty(item.key);
-        if (rawCur) {
-          const curObj = JSON.parse(rawCur);
-          if (curObj.claimToken === item.claimToken) {
-            delete curObj.claimToken;
-            delete curObj.claimExpiresAt;
-            props.setProperty(item.key, JSON.stringify(curObj));
-          }
+    const finLock = LockService.getScriptLock();
+    const gotFinLock = finLock.tryLock(5000);
+    try {
+      const rawCur = props.getProperty(item.key);
+      if (!rawCur) return;
+      const curObj = JSON.parse(rawCur);
+      if (resSnz && resSnz.ok) {
+        if (curObj.claimToken === item.claimToken) {
+          props.deleteProperty(item.key);
         }
-      } catch (_) {}
+      } else if (curObj.claimToken === item.claimToken) {
+        // Confirmed transport failure (e.g. HTTP 503): release claim for retry on next tick
+        delete curObj.claimToken;
+        delete curObj.claimExpiresAt;
+        curObj.deliveryState = 'retry';
+        props.setProperty(item.key, JSON.stringify(curObj));
+      }
+    } catch (_) {
+      // keep property intact on transient store failure
+    } finally {
+      if (gotFinLock) finLock.releaseLock();
     }
   });
 

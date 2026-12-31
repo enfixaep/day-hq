@@ -13,7 +13,7 @@ import {
   STATE_SCHEMA_VERSION,
   SyncConflict,
 } from './contracts';
-import { mergeEntityFieldLevel, normalizeStatePure } from './merge';
+import { applyPendingOpsToSnapshot, mergeEntityFieldLevel, normalizeStatePure } from './merge';
 
 export const LEGACY_STATE_KEY = 'day_hq_state_v1';
 export const LEGACY_SETTINGS_KEY = 'day_hq_settings_v1';
@@ -295,7 +295,27 @@ export function mergeLocalRecords(
   for (const c of liveRec.conflicts) confMap.set(c.id, c);
   for (const c of tabRec.conflicts) confMap.set(c.id, c);
 
-  const mergedState = mergeLocalStates(liveRec.state, tabRec.state, mergedRestored);
+  let mergedState = mergeLocalStates(liveRec.state, tabRec.state, mergedRestored);
+  // Ensure every unacked entity op for this connection is reflected in mergedState
+  // so torn localStorage mirrors or concurrent tab commits can never drop a queued entity.
+  const connUnackedOps = mergedOps.filter(
+    (op) => op.connectionId === connId && op.entityType !== 'state' && op.action !== 'delete'
+  );
+  if (connUnackedOps.length > 0) {
+    const missingOps: OpEntry[] = [];
+    const deletedSet = new Set(mergedState.deletedIds || []);
+    for (const op of connUnackedOps) {
+      if (deletedSet.has(op.entityId)) continue;
+      const colList = (mergedState[op.entityType as EntityCollectionName] as Array<Record<string, unknown>> | undefined) || [];
+      const exists = colList.some((item) => String(item?.id || '') === op.entityId);
+      if (!exists && op.fields && Object.keys(op.fields).length > 0) {
+        missingOps.push(op);
+      }
+    }
+    if (missingOps.length > 0) {
+      mergedState = applyPendingOpsToSnapshot(mergedState, missingOps).state;
+    }
+  }
   return {
     schemaVersion: Math.max(tabRec.schemaVersion, liveRec.schemaVersion),
     connectionId: connId,
@@ -668,70 +688,92 @@ function readLiveRecordForConn(connectionId: string): LocalDatabaseRecord | null
   }
 }
 
+const inTabTxQueues = new Map<string, Promise<unknown>>();
+
+async function withLocalTxLock<T>(connectionId: string, fn: () => Promise<T>): Promise<T> {
+  const lockName = `day_hq_local_tx_${connectionId}`;
+  const navLocks =
+    typeof navigator !== 'undefined' &&
+    navigator.locks &&
+    typeof navigator.locks.request === 'function'
+      ? navigator.locks
+      : null;
+
+  const runInTab = (): Promise<T> => {
+    const prev = inTabTxQueues.get(lockName) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    inTabTxQueues.set(lockName, tail);
+    return next;
+  };
+
+  if (navLocks) {
+    return navLocks.request(lockName, () => runInTab());
+  }
+  return runInTab();
+}
+
 /**
- * Atomically persists state + pendingOps + restoredIds + meta to localStorage and IndexedDB,
- * excluding connection-scoped confirmed ops so neither IDB nor stale tabs can resurrect them.
+ * Atomically persists state + pendingOps + restoredIds + meta to IndexedDB (authoritative)
+ * and mirrors to localStorage under a cross-tab Web Lock, excluding connection-scoped
+ * confirmed ops so neither IDB nor stale tabs can resurrect them or tear the mirror.
  */
 export async function persistLocalTransaction(
   record: LocalDatabaseRecord,
   ackOpts?: AckCommitOptions
 ): Promise<AtomicCommitResult> {
   const connId = record.connectionId;
-  const liveBefore = readLiveRecordForConn(connId);
-  let preMerged: LocalDatabaseRecord = {
-    ...record,
-    ackedOpIds: mergeAckedIds(connId, record.ackedOpIds, [], ackOpts),
-  };
-  if (liveBefore && liveBefore.connectionId === connId) {
-    const allAcked = mergeAckedIds(connId, liveBefore.ackedOpIds, preMerged.ackedOpIds, ackOpts);
-    const allAckedSet = new Set(allAcked);
-    const preIds = new Set(preMerged.pendingOps.map((o) => o.opId));
-    const hasExtraLiveOps = liveBefore.pendingOps.some(
-      (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !preIds.has(o.opId)
-    );
-    if (liveBefore.localSeq > preMerged.localSeq || hasExtraLiveOps) {
-      preMerged = mergeLocalRecords(preMerged, liveBefore, ackOpts);
-    } else {
-      preMerged = {
-        ...preMerged,
-        pendingOps: preMerged.pendingOps.filter(
-          (o) => !(o.connectionId === connId && allAckedSet.has(o.opId))
-        ),
-        ackedOpIds: allAcked,
-      };
+  return withLocalTxLock(connId, async () => {
+    const liveBefore = readLiveRecordForConn(connId);
+    let preMerged: LocalDatabaseRecord = {
+      ...record,
+      ackedOpIds: mergeAckedIds(connId, record.ackedOpIds, [], ackOpts),
+    };
+    if (liveBefore && liveBefore.connectionId === connId) {
+      const allAcked = mergeAckedIds(connId, liveBefore.ackedOpIds, preMerged.ackedOpIds, ackOpts);
+      const allAckedSet = new Set(allAcked);
+      const preIds = new Set(preMerged.pendingOps.map((o) => o.opId));
+      const hasExtraLiveOps = liveBefore.pendingOps.some(
+        (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !preIds.has(o.opId)
+      );
+      if (liveBefore.localSeq > preMerged.localSeq || hasExtraLiveOps) {
+        preMerged = mergeLocalRecords(preMerged, liveBefore, ackOpts);
+      } else {
+        preMerged = {
+          ...preMerged,
+          pendingOps: preMerged.pendingOps.filter(
+            (o) => !(o.connectionId === connId && allAckedSet.has(o.opId))
+          ),
+          ackedOpIds: allAcked,
+        };
+      }
     }
-  }
 
-  const sBefore = mirrorRecordToLocalStorage(preMerged);
-  const idbRes = await commitRecordToIDB(preMerged, ackOpts);
+    const idbRes = await commitRecordToIDB(preMerged, ackOpts);
+    let finalRecord = idbRes.committed || preMerged;
 
-  let finalRecord = idbRes.committed || preMerged;
-  let changedAfterBeforeMirror =
-    Boolean(idbRes.committed) &&
-    (idbRes.committed!.localSeq !== preMerged.localSeq ||
-      idbRes.committed!.pendingOps.length !== preMerged.pendingOps.length ||
-      idbRes.committed!.restoredIds.length !== preMerged.restoredIds.length ||
-      idbRes.committed!.state.updatedAt !== preMerged.state.updatedAt);
-
-  const liveAfter = readLiveRecordForConn(connId);
-  if (liveAfter && liveAfter.connectionId === connId) {
-    const allAcked = mergeAckedIds(connId, liveAfter.ackedOpIds, finalRecord.ackedOpIds, ackOpts);
-    const allAckedSet = new Set(allAcked);
-    const finIds = new Set(finalRecord.pendingOps.map((o) => o.opId));
-    const hasConcurrentLiveOps = liveAfter.pendingOps.some(
-      (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !finIds.has(o.opId)
-    );
-    if (liveAfter.localSeq > finalRecord.localSeq || hasConcurrentLiveOps) {
-      finalRecord = mergeLocalRecords(finalRecord, liveAfter, ackOpts);
-      changedAfterBeforeMirror = true;
+    const liveAfter = readLiveRecordForConn(connId);
+    if (liveAfter && liveAfter.connectionId === connId) {
+      const allAcked = mergeAckedIds(connId, liveAfter.ackedOpIds, finalRecord.ackedOpIds, ackOpts);
+      const allAckedSet = new Set(allAcked);
+      const finIds = new Set(finalRecord.pendingOps.map((o) => o.opId));
+      const hasConcurrentLiveOps = liveAfter.pendingOps.some(
+        (o) => !(o.connectionId === connId && allAckedSet.has(o.opId)) && !finIds.has(o.opId)
+      );
+      if (liveAfter.localSeq > finalRecord.localSeq || hasConcurrentLiveOps) {
+        finalRecord = mergeLocalRecords(finalRecord, liveAfter, ackOpts);
+      }
     }
-  }
-  const sAfter = changedAfterBeforeMirror ? mirrorRecordToLocalStorage(finalRecord) : true;
 
-  if (!sBefore || !sAfter) {
-    return { ok: false, committed: finalRecord, error: 'Недостаточно прав или места в локальном хранилище браузера' };
-  }
-  return { ...idbRes, committed: finalRecord };
+    const mirrored = mirrorRecordToLocalStorage(finalRecord);
+    if (!mirrored) {
+      return { ok: false, committed: finalRecord, error: 'Недостаточно прав или места в локальном хранилище браузера' };
+    }
+    return { ...idbRes, committed: finalRecord };
+  });
 }
 
 export function createBackupBeforeSwitch(state: HQState, pendingOps: OpEntry[]): string {
