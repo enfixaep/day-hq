@@ -84,23 +84,54 @@ export const App: React.FC = () => {
     return d.getHours() * 60 + d.getMinutes();
   });
 
-  useEffect(() => {
-    const tick = () => {
-      const d = new Date();
-      setNowMins(d.getHours() * 60 + d.getMinutes());
-      const iso = todayISO();
-      setToday((prev) => (prev === iso ? prev : iso));
-    };
-    const id = window.setInterval(tick, 30000);
-    return () => window.clearInterval(id);
-  }, []);
-
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
   const [selectedDate, setSelectedDate] = useState<string>(() => todayISO());
   const [calMonth, setCalMonth] = useState<{ year: number; month0: number }>(() => {
     const d = new Date();
     return { year: d.getFullYear(), month0: d.getMonth() };
   });
+
+  const prevTodayRef = useRef<string>(today);
+  const selectedDateRef = useRef<string>(selectedDate);
+  selectedDateRef.current = selectedDate;
+
+  useEffect(() => {
+    let timeoutId: number | null = null;
+    const syncClock = () => {
+      const d = new Date();
+      setNowMins(d.getHours() * 60 + d.getMinutes());
+      const iso = todayISO();
+      const prevIso = prevTodayRef.current;
+      if (iso !== prevIso) {
+        prevTodayRef.current = iso;
+        setToday(iso);
+        // Advance selectedDate across midnight automatically when user was viewing "today"
+        if (selectedDateRef.current === prevIso) {
+          setSelectedDate(iso);
+          const [y, m] = iso.split('-').map(Number);
+          if (y && m) setCalMonth({ year: y, month0: m - 1 });
+        }
+      }
+    };
+    const scheduleNextMinute = () => {
+      const d = new Date();
+      const delayMs = Math.max(500, (60 - d.getSeconds()) * 1000 - d.getMilliseconds() + 50);
+      timeoutId = window.setTimeout(() => {
+        syncClock();
+        scheduleNextMinute();
+      }, delayMs);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncClock();
+    };
+    syncClock();
+    scheduleNextMinute();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -872,6 +903,7 @@ export const App: React.FC = () => {
               quickInputRef={quickInputRef}
               onQuickAdd={store.addQuickItem}
               onAddTaskAtSlot={store.addTaskAtSlot}
+              onSubmitCapture={store.submitQuickCapture}
               onToggleTask={store.toggleTask}
               onDeferTask={store.deferTask}
               onDeferTaskIds={store.deferTaskIdsToTomorrow}
@@ -964,7 +996,12 @@ export const App: React.FC = () => {
         <div className="max-w-lg mx-auto px-3 pt-2 pb-1">
           <button
             type="button"
-            onClick={() => setQuickCaptureOpen(true)}
+            onClick={() => {
+              if (!quickDraft.text.trim()) {
+                handleChangeQuickDraft({ autoPlace: activeTab !== 'inbox' });
+              }
+              setQuickCaptureOpen(true);
+            }}
             aria-label="Записать задачу или мысль"
             className="w-full min-h-[44px] px-3.5 rounded-[12px] bg-[var(--bg-subtle)] text-[var(--text-secondary)] flex items-center gap-2.5 text-[15px] text-left active:opacity-85 transition-opacity"
           >
@@ -1050,6 +1087,7 @@ export const App: React.FC = () => {
         onClose={() => setQuickCaptureOpen(false)}
         onQuickAdd={store.addQuickItem}
         onAddTaskAtSlot={store.addTaskAtSlot}
+        onSubmitCapture={store.submitQuickCapture}
       />
 
       <CommandPalette
@@ -1090,6 +1128,8 @@ export const App: React.FC = () => {
         focusTimer={focusTimer}
         calendarEvents={store.calendarEvents}
         tasks={store.state.tasks}
+        today={today}
+        nowMins={nowMins}
         onClose={() => setFocusModeOpen(false)}
         onCompleteTask={store.toggleTask}
         onQuickInboxNote={(txt, auto, tag) => store.addQuickItem(txt, auto, tag)}

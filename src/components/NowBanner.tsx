@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { Check, Clock, Pause, Play } from 'lucide-react';
 import { LessonBlock, ScheduledTask } from '../types';
 import { FreeWindow, timeToMinutes } from '../lib/dates';
+import { resolveDayScheduleSlices } from '../lib/viewHelpers';
 import { FocusTimerController } from '../hooks/useFocusTimer';
 
 interface NowBannerProps {
@@ -17,19 +18,6 @@ interface NowBannerProps {
   onSelectTask?: (taskId: string) => void;
   onSelectEvent?: (event: LessonBlock) => void;
   onAddInWindow?: (window: FreeWindow) => void;
-}
-
-interface ActiveSlot {
-  id: string;
-  title: string;
-  startTime: string;
-  endTime: string;
-  startMins: number;
-  endMins: number;
-  kind: 'event' | 'task';
-  tag?: string;
-  event?: LessonBlock;
-  task?: ScheduledTask;
 }
 
 function formatRemainingRu(mins: number): string {
@@ -54,56 +42,10 @@ export const NowBanner: React.FC<NowBannerProps> = ({
   onSelectEvent,
   onAddInWindow,
 }) => {
-  const { active, next } = useMemo(() => {
-    const entries: ActiveSlot[] = [];
-    for (const ev of calendarEvents) {
-      if (ev.date !== selectedDate) continue;
-      const s = timeToMinutes(ev.startTime);
-      const e = timeToMinutes(ev.endTime);
-      if (s === null || e === null) continue;
-      const effEnd = e < s ? 1440 : e;
-      if (effEnd > s) {
-        entries.push({
-          id: ev.id,
-          title: ev.title,
-          startTime: ev.startTime,
-          endTime: ev.endTime,
-          startMins: s,
-          endMins: effEnd,
-          kind: 'event',
-          event: ev,
-        });
-      }
-    }
-    for (const t of tasks) {
-      if (t.date !== selectedDate || t.done || !t.startTime) continue;
-      const s = timeToMinutes(t.startTime);
-      const e = timeToMinutes(t.endTime) ?? (s !== null ? s + 60 : null);
-      if (s === null || e === null) continue;
-      const effEnd = e < s ? 1440 : e;
-      if (effEnd > s) {
-        entries.push({
-          id: t.id,
-          title: t.title,
-          startTime: t.startTime,
-          endTime: t.endTime || '',
-          startMins: s,
-          endMins: effEnd,
-          kind: 'task',
-          tag: t.tag,
-          task: t,
-        });
-      }
-    }
-    entries.sort((a, b) => a.startMins - b.startMins);
-
-    if (!isToday) {
-      return { active: null, next: entries[0] || null };
-    }
-    const act = entries.find((e) => nowMins >= e.startMins && nowMins < e.endMins) || null;
-    const nxt = entries.find((e) => e.startMins > nowMins && e.id !== act?.id) || null;
-    return { active: act, next: nxt };
-  }, [calendarEvents, tasks, selectedDate, isToday, nowMins]);
+  const { activeSlice: active, activeRemainingMins, activeElapsedMins, activeTotalMins, nextSlice: next } = useMemo(
+    () => resolveDayScheduleSlices(selectedDate, calendarEvents, tasks, isToday, nowMins),
+    [selectedDate, calendarEvents, tasks, isToday, nowMins]
+  );
 
   const showFocus = Boolean(focusTimer.hasActiveSession && focusTimer.activeTaskId);
   const mm = String(Math.floor(focusTimer.remainingSec / 60)).padStart(2, '0');
@@ -133,7 +75,7 @@ export const NowBanner: React.FC<NowBannerProps> = ({
           </button>
           {next && (
             <div className="text-[14px] text-[var(--text-secondary)] mt-1 tabular-nums">
-              Далее в {next.startTime}: {next.title}
+              Далее в {next.displayStartTime}: {next.title}
             </div>
           )}
         </div>
@@ -170,12 +112,9 @@ export const NowBanner: React.FC<NowBannerProps> = ({
     );
   }
 
-  // 2. Current active task or event (only on today)
+  // 2. Current active task or event (only on today, overnight-aware, strict half-open [start, end))
   if (isToday && active) {
-    const total = Math.max(1, active.endMins - active.startMins);
-    const elapsed = Math.max(0, nowMins - active.startMins);
-    const pct = Math.min(100, Math.round((elapsed / total) * 100));
-    const remMins = active.endMins - nowMins;
+    const pct = Math.min(100, Math.max(0, Math.round((activeElapsedMins / activeTotalMins) * 100)));
     const isTask = active.kind === 'task' && active.task;
     const isReadOnlyEvent = active.kind === 'event' && active.event?.source !== 'manual';
 
@@ -183,9 +122,9 @@ export const NowBanner: React.FC<NowBannerProps> = ({
       <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-6 space-y-3">
         <div className="flex items-center justify-between gap-2 text-[13.5px] font-medium text-[var(--accent)]">
           <span className="tabular-nums">
-            Сейчас{active.endTime ? ` · до ${active.endTime}` : ''}
+            Сейчас{active.displayEndTime ? ` · до ${active.displayEndTime}` : ''}
           </span>
-          <span className="tabular-nums">{formatRemainingRu(remMins)}</span>
+          <span className="tabular-nums">{formatRemainingRu(activeRemainingMins)}</span>
         </div>
 
         <div>
@@ -201,14 +140,14 @@ export const NowBanner: React.FC<NowBannerProps> = ({
           </button>
           <div className="text-[13.5px] text-[var(--text-secondary)] mt-1 tabular-nums flex flex-wrap items-center gap-x-2">
             <span>
-              {active.startTime} — {active.endTime}
+              {active.displayStartTime} — {active.displayEndTime}
             </span>
             {active.tag && <span>· {active.tag}</span>}
             {active.event?.location && <span>· {active.event.location}</span>}
             {isReadOnlyEvent && <span>· только чтение</span>}
             {next && (
               <span className="hidden sm:inline">
-                · Далее в {next.startTime}: {next.title}
+                · Далее в {next.displayStartTime}: {next.title}
               </span>
             )}
           </div>
@@ -250,7 +189,7 @@ export const NowBanner: React.FC<NowBannerProps> = ({
 
   // 3. No active slot — show upcoming event or nearest free window
   if (isToday && next) {
-    const untilMins = Math.max(1, next.startMins - nowMins);
+    const untilMins = Math.max(1, next.relStartMins - nowMins);
     return (
       <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-5 flex items-center justify-between gap-3">
         <div className="min-w-0">
@@ -262,7 +201,7 @@ export const NowBanner: React.FC<NowBannerProps> = ({
             {next.title}
           </div>
           <div className="text-[13.5px] tabular-nums text-[var(--text-secondary)] mt-0.5">
-            {next.startTime} — {next.endTime}
+            {next.displayStartTime} — {next.displayEndTime}
           </div>
         </div>
         {freeWindows[0] && onAddInWindow && (
@@ -279,11 +218,13 @@ export const NowBanner: React.FC<NowBannerProps> = ({
   }
 
   if (freeWindows[0] && isToday) {
+    const winStart = timeToMinutes(freeWindows[0].startTime);
+    const isFutureWindow = winStart !== null && winStart > nowMins;
     return (
       <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-5 flex items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="text-[13.5px] font-medium text-[var(--text-secondary)]">
-            Сейчас свободно
+            {isFutureWindow ? 'Ближайшее окно' : 'Сейчас свободно'}
           </div>
           <div className="text-[18px] font-semibold text-[var(--text)] tabular-nums mt-0.5">
             {freeWindows[0].startTime} — {freeWindows[0].endTime}

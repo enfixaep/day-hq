@@ -9,6 +9,8 @@ interface FocusModeViewProps {
   focusTimer: FocusTimerController;
   calendarEvents: LessonBlock[];
   tasks: ScheduledTask[];
+  today?: string;
+  nowMins?: number;
   onClose: () => void;
   onCompleteTask: (taskId: string) => void;
   onQuickInboxNote: (text: string, autoPlace: boolean, tag: TaskTag) => void;
@@ -19,6 +21,8 @@ export const FocusModeView: React.FC<FocusModeViewProps> = ({
   focusTimer,
   calendarEvents,
   tasks,
+  today: todayProp,
+  nowMins: nowMinsProp,
   onClose,
   onCompleteTask,
   onQuickInboxNote,
@@ -50,9 +54,9 @@ export const FocusModeView: React.FC<FocusModeViewProps> = ({
   }, [open, confirmEarly, onClose]);
 
   const nextEvent = useMemo(() => {
-    const today = todayISO();
+    const today = todayProp || todayISO();
     const d = new Date();
-    const nowM = d.getHours() * 60 + d.getMinutes();
+    const nowM = nowMinsProp ?? (d.getHours() * 60 + d.getMinutes());
     const candidates: Array<{ title: string; startTime: string; startM: number }> = [];
     for (const ev of calendarEvents) {
       if (ev.date !== today) continue;
@@ -66,7 +70,7 @@ export const FocusModeView: React.FC<FocusModeViewProps> = ({
     }
     candidates.sort((a, b) => a.startM - b.startM);
     return candidates[0] || null;
-  }, [calendarEvents, tasks, focusTimer.activeTaskId]);
+  }, [calendarEvents, tasks, focusTimer.activeTaskId, todayProp, nowMinsProp]);
 
   if (!open) return null;
 

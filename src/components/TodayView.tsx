@@ -23,7 +23,6 @@ import {
 } from '../types';
 import {
   addDaysISO,
-  computeDayRealism,
   daysUntil,
   formatDurationRu,
   formatRussianHeaderDate,
@@ -35,9 +34,14 @@ import {
   todayISO,
 } from '../lib/dates';
 import {
+  computeDayOverloadSummary,
   computeDurationMinutes,
   computeRemainingFreeSummary,
+  formatTasksCountRu,
   getWeekDatesStartingMonday,
+  isTaskOverdue,
+  resolveDayScheduleSlices,
+  ScheduleSlice,
 } from '../lib/viewHelpers';
 import { FocusTimerController } from '../hooks/useFocusTimer';
 import { NowBanner } from './NowBanner';
@@ -74,6 +78,7 @@ interface TodayViewProps {
     startTime: string;
     endTime: string;
   }) => void;
+  onSubmitCapture?: (draft: QuickCaptureDraft, defaultDate?: string) => { ok: boolean; error?: string };
   onToggleTask: (taskId: string) => void;
   onDeferTask: (taskId: string, target: 'tomorrow' | 'inbox') => void;
   onDeferTaskIds: (taskIds: string[]) => void;
@@ -110,6 +115,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   quickInputRef,
   onQuickAdd,
   onAddTaskAtSlot,
+  onSubmitCapture,
   onToggleTask,
   onDeferTask,
   onDeferTaskIds,
@@ -134,7 +140,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [overloadOpen, setOverloadOpen] = useState(false);
   const [overloadSelected, setOverloadSelected] = useState<Record<string, boolean>>({});
   const [habitsExpandedMob, setHabitsExpandedMob] = useState(false);
-  const [overdueExpandedMob, setOverdueExpandedMob] = useState(false);
+  const [overdueExpandedMob, setOverdueExpandedMob] = useState(true);
   const [rowMenuId, setRowMenuId] = useState<string | null>(null);
 
   const { weekday, dayMonth } = formatRussianHeaderDate(selectedDate);
@@ -165,7 +171,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const overdueTasks = useMemo(
     () =>
       tasks
-        .filter((t) => !t.done && t.date < today)
+        .filter((t) => isTaskOverdue(t, today))
         .sort((a, b) =>
           a.date === b.date
             ? (timeToMinutes(a.startTime) ?? 1400) - (timeToMinutes(b.startTime) ?? 1400)
@@ -174,59 +180,47 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [tasks, today]
   );
 
+  const slices = useMemo(
+    () => resolveDayScheduleSlices(selectedDate, calendarEvents, tasks, isToday, nowMins),
+    [selectedDate, calendarEvents, tasks, isToday, nowMins]
+  );
+
   const freeSummary = useMemo(
     () => computeRemainingFreeSummary(selectedDate, dayCalendar, dayTasks, nowDateObj, 30),
     [selectedDate, dayCalendar, dayTasks, nowDateObj]
   );
 
   const realism = useMemo(
-    () => computeDayRealism(selectedDate, dayCalendar, dayTasks, nowDateObj),
-    [selectedDate, dayCalendar, dayTasks, nowDateObj]
+    () => computeDayOverloadSummary(selectedDate, dayCalendar, tasks, nowDateObj),
+    [selectedDate, dayCalendar, tasks, nowDateObj]
   );
 
-  const activeNowTaskId = useMemo(() => {
-    if (!isToday) return null;
-    const hit = dayTasks.find((t) => {
-      if (t.done || !t.startTime) return false;
-      const s = timeToMinutes(t.startTime);
-      const e = timeToMinutes(t.endTime) ?? (s !== null ? s + 60 : null);
-      if (s === null || e === null) return false;
-      const effEnd = e < s ? 1440 : e;
-      return nowMins >= s && nowMins < effEnd;
-    });
-    return hit?.id || null;
-  }, [dayTasks, isToday, nowMins]);
-
-  const activeNowEventId = useMemo(() => {
-    if (!isToday) return null;
-    const hit = dayCalendar.find((ev) => {
-      const s = timeToMinutes(ev.startTime);
-      const e = timeToMinutes(ev.endTime);
-      if (s === null || e === null) return false;
-      const effEnd = e < s ? 1440 : e;
-      return nowMins >= s && nowMins < effEnd;
-    });
-    return hit?.id || null;
-  }, [dayCalendar, isToday, nowMins]);
-
-  const doneTasks = useMemo(() => dayTasks.filter((t) => t.done), [dayTasks]);
-  const openTasks = useMemo(() => dayTasks.filter((t) => !t.done), [dayTasks]);
+  const activeNowTaskId = slices.activeSlice?.kind === 'task' ? slices.activeSlice.id : null;
+  const activeNowEventId = slices.activeSlice?.kind === 'event' ? slices.activeSlice.id : null;
+  const doneTasks = slices.doneTasks;
+  const earlierOpenTasks = slices.earlierOpenTasks;
 
   const timelineItems = useMemo<TimelineEntry[]>(() => {
     const list: TimelineEntry[] = [];
-    for (const ev of dayCalendar) {
-      if (!showAllDay && ev.id === activeNowEventId) continue;
-      list.push({
-        kind: 'event',
-        sortMins: timeToMinutes(ev.startTime) ?? 540,
-        event: ev,
-      });
+    for (const sl of slices.upcomingSlices) {
+      if (sl.kind === 'event' && sl.event) {
+        list.push({
+          kind: 'event',
+          sortMins: sl.relStartMins,
+          event: sl.event,
+        });
+      } else if (sl.kind === 'task' && sl.task) {
+        list.push({
+          kind: 'task',
+          sortMins: sl.relStartMins,
+          task: sl.task,
+        });
+      }
     }
-    for (const t of openTasks) {
-      if (!showAllDay && t.id === activeNowTaskId) continue;
+    for (const t of slices.unscheduledOpenTasks) {
       list.push({
         kind: 'task',
-        sortMins: timeToMinutes(t.startTime) ?? 1380,
+        sortMins: 1380,
         task: t,
       });
     }
@@ -237,7 +231,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
         window: fw,
       });
     }
-    if (isToday && nowMins >= 6 * 60 && nowMins <= 23 * 60 + 50 && list.length > 0) {
+    if (showAllDay && isToday) {
+      for (const evSl of slices.earlierEvents) {
+        if (evSl.event) {
+          list.push({
+            kind: 'event',
+            sortMins: evSl.relStartMins,
+            event: evSl.event,
+          });
+        }
+      }
+    }
+    if (isToday && nowMins >= 0 && nowMins <= 23 * 60 + 59 && (list.length > 0 || earlierOpenTasks.length > 0)) {
       list.push({
         kind: 'now',
         sortMins: nowMins + 0.1,
@@ -247,18 +252,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
     list.sort((a, b) => a.sortMins - b.sortMins);
     return list;
   }, [
-    dayCalendar,
-    openTasks,
+    slices.upcomingSlices,
+    slices.unscheduledOpenTasks,
+    slices.earlierEvents,
     freeSummary.windows,
     showAllDay,
-    activeNowEventId,
-    activeNowTaskId,
     isToday,
     nowMins,
+    earlierOpenTasks.length,
   ]);
 
   const hiddenPastOrActiveCount =
-    (activeNowTaskId && !showAllDay ? 1 : 0) + (activeNowEventId && !showAllDay ? 1 : 0);
+    (activeNowTaskId && !showAllDay ? 1 : 0) +
+    (activeNowEventId && !showAllDay ? 1 : 0) +
+    (!showAllDay && isToday ? slices.earlierEvents.length : 0);
 
   const visibleTimeline = showAllDay ? timelineItems : timelineItems.slice(0, 6);
   const hiddenRestCount = Math.max(0, timelineItems.length - visibleTimeline.length);
@@ -291,7 +298,147 @@ export const TodayView: React.FC<TodayViewProps> = ({
   };
 
   const selectedOverflowIds = realism.overflowTaskIds.filter((id) => overloadSelected[id]);
-  const isEmptyDay = dayCalendar.length === 0 && dayTasks.length === 0;
+  const isEmptyDay = !slices.hasAnyOnDay;
+
+  const renderTaskRow = (t: ScheduledTask, overrideStart?: string, overrideEnd?: string) => {
+    const startDisp = overrideStart ?? t.startTime;
+    const endDisp = overrideEnd ?? t.endTime;
+    const tDur = computeDurationMinutes(startDisp, endDisp);
+    const isSelected = selectedTaskId === t.id;
+    const subDone = t.subtasks.filter((s) => s.done).length;
+
+    return (
+      <div key={t.id} className="py-0.5">
+        <SwipeableTaskRow
+          done={t.done}
+          onComplete={() => onToggleTask(t.id)}
+          onDeferTomorrow={() => onDeferTask(t.id, 'tomorrow')}
+        >
+          <div
+            className={`group relative grid items-center gap-3 min-h-[54px] py-1.5 px-1 -mx-1 rounded-[10px] transition-colors ${
+              isSelected ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]/70'
+            }`}
+            style={{ gridTemplateColumns: '48px 34px minmax(0, 1fr) auto' }}
+          >
+            <div className="text-right text-[13px] leading-[17px] tabular-nums text-[var(--text-secondary)]">
+              {startDisp ? (
+                <>
+                  <div>{startDisp}</div>
+                  {endDisp && (
+                    <div className="text-[12px] text-[var(--text-tertiary)]">
+                      {endDisp}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <span className="text-[var(--text-tertiary)]">—</span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onToggleTask(t.id)}
+              aria-label={
+                t.done
+                  ? `Вернуть задачу «${t.title}»`
+                  : `Отметить выполненной задачу «${t.title}»`
+              }
+              aria-pressed={t.done}
+              className="min-h-[44px] min-w-[34px] -mx-1 flex items-center justify-center rounded-full"
+            >
+              <span
+                className={`w-[22px] h-[22px] rounded-full border-[1.5px] flex items-center justify-center transition-colors ${
+                  t.done
+                    ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                    : 'border-[var(--ctrl-border)] bg-transparent'
+                }`}
+              >
+                {t.done && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => onSelectTask(t.id, e.currentTarget)}
+              className="min-w-0 text-left py-1"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="text-[16px] sm:text-[15.5px] font-medium text-[var(--text)] truncate">
+                  {t.title}
+                </span>
+                {t.starred && (
+                  <Star
+                    className="w-3.5 h-3.5 text-[var(--warn)] fill-current shrink-0"
+                    strokeWidth={1.75}
+                    aria-label="Главное"
+                  />
+                )}
+              </div>
+              <div className="text-[13px] text-[var(--text-secondary)] flex items-center gap-1.5 flex-wrap">
+                <span>{t.tag}</span>
+                {tDur && <span className="tabular-nums">· {formatDurationRu(tDur)}</span>}
+                {t.subtasks.length > 0 && (
+                  <span className="tabular-nums">
+                    · Шаги {subDone}/{t.subtasks.length}
+                  </span>
+                )}
+              </div>
+            </button>
+
+            <div className="flex items-center gap-1 relative">
+              <button
+                type="button"
+                onClick={() => onDeferTask(t.id, 'tomorrow')}
+                className="hidden sm:inline-flex min-h-[34px] px-2.5 rounded-[8px] text-[13px] font-medium text-[var(--text-secondary)] bg-[var(--bg-subtle)] hover:text-[var(--text)] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+              >
+                На завтра
+              </button>
+              <button
+                type="button"
+                onClick={() => setRowMenuId(rowMenuId === t.id ? null : t.id)}
+                aria-label={`Действия для «${t.title}»`}
+                className="sm:hidden min-h-[44px] min-w-[40px] rounded-[10px] flex items-center justify-center text-[var(--text-tertiary)]"
+              >
+                <MoreHorizontal className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+              {rowMenuId === t.id && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-10 z-20 min-w-[168px] rounded-[12px] bg-[var(--bg-elevated)] shadow-pop p-1.5 space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setRowMenuId(null);
+                      onDeferTask(t.id, 'tomorrow');
+                    }}
+                    className="w-full min-h-[40px] px-3 rounded-[8px] text-[14px] text-[var(--text)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <ArrowRight className="w-4 h-4" strokeWidth={1.75} />
+                    <span>На завтра</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setRowMenuId(null);
+                      onSelectTask(t.id);
+                    }}
+                    className="w-full min-h-[40px] px-3 rounded-[8px] text-[14px] text-[var(--text)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <span>Открыть детали</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </SwipeableTaskRow>
+      </div>
+    );
+  };
+
+  void (null as ScheduleSlice | null);
 
   return (
     <div className="xl:grid xl:grid-cols-[minmax(0,1fr)_372px] xl:gap-0 xl:h-full xl:min-h-0">
@@ -316,11 +463,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
             <p className="hidden lg:block text-[14.5px] text-[var(--text-secondary)] mt-0.5 tabular-nums">
               {weekday}, {dayMonth}
-              {dayTasks.length > 0 ? ` · ${dayTasks.length} задач` : ''}
+              {dayTasks.length > 0 ? ` · ${formatTasksCountRu(dayTasks.length)}` : ''}
             </p>
             <div className="lg:hidden flex items-center gap-2 flex-wrap">
               <span className="text-[13.5px] text-[var(--text-secondary)] tabular-nums">
-                {isToday ? (dayTasks.length > 0 ? `${dayTasks.length} задач` : 'План дня') : `${dayMonth}`}
+                {isToday ? (dayTasks.length > 0 ? formatTasksCountRu(dayTasks.length) : 'План дня') : `${dayMonth}`}
               </span>
               {!isToday && (
                 <button
@@ -334,15 +481,36 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0 pt-0.5">
-            <button
-              type="button"
-              onClick={() => onSelectDate(addDaysISO(selectedDate, -1))}
-              aria-label="Предыдущий день"
-              className="hidden sm:inline-flex min-h-[38px] min-w-[38px] rounded-[10px] items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors"
+          <div className="flex items-center gap-2.5 shrink-0 pt-0.5">
+            <div
+              role="group"
+              aria-label="Навигация по датам"
+              className="hidden sm:inline-flex items-center rounded-[10px] bg-[var(--bg-subtle)] p-[2px]"
             >
-              <ChevronLeft className="w-4 h-4" strokeWidth={1.75} />
-            </button>
+              <button
+                type="button"
+                onClick={() => onSelectDate(addDaysISO(selectedDate, -1))}
+                aria-label="Предыдущий день"
+                className="min-h-[34px] min-w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectDate(today)}
+                className="min-h-[34px] px-2.5 rounded-[8px] text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] transition-colors"
+              >
+                Сегодня
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectDate(addDaysISO(selectedDate, 1))}
+                aria-label="Следующий день"
+                className="min-h-[34px] min-w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+            </div>
             <button
               type="button"
               onClick={onOpenEveningCheckIn}
@@ -351,14 +519,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
             >
               <Moon className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
               <span className="hidden sm:inline">Итог дня</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectDate(addDaysISO(selectedDate, 1))}
-              aria-label="Следующий день"
-              className="hidden sm:inline-flex min-h-[38px] min-w-[38px] rounded-[10px] items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors"
-            >
-              <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
             </button>
           </div>
         </header>
@@ -426,6 +586,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             inputRef={quickInputRef}
             onQuickAdd={onQuickAdd}
             onAddTaskAtSlot={onAddTaskAtSlot}
+            onSubmitCapture={onSubmitCapture}
           />
         </div>
 
@@ -549,8 +710,28 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           </section>
         ) : (
-          /* Unified Timeline ("Далее" / "Весь день") */
-          <section className="space-y-2">
+          /* Unified Timeline ("Ранее" + "Далее" / "Весь день") */
+          <section className="space-y-4">
+            {/* Earlier unfinished tasks whose interval already passed today */}
+            {isToday && earlierOpenTasks.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h2 className="text-[17px] font-semibold tracking-tight text-[var(--text)]">
+                    Ранее
+                  </h2>
+                  <span className="text-[13px] tabular-nums text-[var(--text-secondary)]">
+                    {formatTasksCountRu(earlierOpenTasks.length)}
+                  </span>
+                </div>
+                <div className="divide-y divide-[var(--border)]">
+                  {earlierOpenTasks.map(
+                    (sl) => sl.task && renderTaskRow(sl.task, sl.displayStartTime, sl.displayEndTime)
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div className="flex items-baseline gap-2.5 flex-wrap">
                 <h2 className="text-[17px] font-semibold tracking-tight text-[var(--text)]">
@@ -679,141 +860,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   );
                 }
 
-                const t = row.task;
-                const tDur = computeDurationMinutes(t.startTime, t.endTime);
-                const isSelected = selectedTaskId === t.id;
-                const subDone = t.subtasks.filter((s) => s.done).length;
-
-                return (
-                  <div key={t.id} className="py-0.5">
-                    <SwipeableTaskRow
-                      done={t.done}
-                      onComplete={() => onToggleTask(t.id)}
-                      onDeferTomorrow={() => onDeferTask(t.id, 'tomorrow')}
-                    >
-                      <div
-                        className={`group relative grid items-center gap-3 min-h-[54px] py-1.5 px-1 -mx-1 rounded-[10px] transition-colors ${
-                          isSelected ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]/70'
-                        }`}
-                        style={{ gridTemplateColumns: '48px 34px minmax(0, 1fr) auto' }}
-                      >
-                        <div className="text-right text-[13px] leading-[17px] tabular-nums text-[var(--text-secondary)]">
-                          {t.startTime ? (
-                            <>
-                              <div>{t.startTime}</div>
-                              {t.endTime && (
-                                <div className="text-[12px] text-[var(--text-tertiary)]">
-                                  {t.endTime}
-                                </div>
-                              )}
-                            </>
-                          ) : (
-                            <span className="text-[var(--text-tertiary)]">—</span>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => onToggleTask(t.id)}
-                          aria-label={
-                            t.done
-                              ? `Вернуть задачу «${t.title}»`
-                              : `Отметить выполненной задачу «${t.title}»`
-                          }
-                          aria-pressed={t.done}
-                          className="min-h-[44px] min-w-[34px] -mx-1 flex items-center justify-center rounded-full"
-                        >
-                          <span
-                            className={`w-[22px] h-[22px] rounded-full border-[1.5px] flex items-center justify-center transition-colors ${
-                              t.done
-                                ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                                : 'border-[var(--ctrl-border)] bg-transparent'
-                            }`}
-                          >
-                            {t.done && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => onSelectTask(t.id, e.currentTarget)}
-                          className="min-w-0 text-left py-1"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[16px] sm:text-[15.5px] font-medium text-[var(--text)] truncate">
-                              {t.title}
-                            </span>
-                            {t.starred && (
-                              <Star
-                                className="w-3.5 h-3.5 text-[var(--warn)] fill-current shrink-0"
-                                strokeWidth={1.75}
-                                aria-label="Главное"
-                              />
-                            )}
-                          </div>
-                          <div className="text-[13px] text-[var(--text-secondary)] flex items-center gap-1.5 flex-wrap">
-                            <span>{t.tag}</span>
-                            {tDur && <span className="tabular-nums">· {formatDurationRu(tDur)}</span>}
-                            {t.subtasks.length > 0 && (
-                              <span className="tabular-nums">
-                                · Шаги {subDone}/{t.subtasks.length}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-
-                        <div className="flex items-center gap-1 relative">
-                          <button
-                            type="button"
-                            onClick={() => onDeferTask(t.id, 'tomorrow')}
-                            className="hidden sm:inline-flex min-h-[34px] px-2.5 rounded-[8px] text-[13px] font-medium text-[var(--text-secondary)] bg-[var(--bg-subtle)] hover:text-[var(--text)] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
-                          >
-                            На завтра
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRowMenuId(rowMenuId === t.id ? null : t.id)}
-                            aria-label={`Действия для «${t.title}»`}
-                            className="sm:hidden min-h-[44px] min-w-[40px] rounded-[10px] flex items-center justify-center text-[var(--text-tertiary)]"
-                          >
-                            <MoreHorizontal className="w-4 h-4" strokeWidth={1.75} />
-                          </button>
-                          {rowMenuId === t.id && (
-                            <div
-                              role="menu"
-                              className="absolute right-0 top-10 z-20 min-w-[168px] rounded-[12px] bg-[var(--bg-elevated)] shadow-pop p-1.5 space-y-0.5"
-                            >
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setRowMenuId(null);
-                                  onDeferTask(t.id, 'tomorrow');
-                                }}
-                                className="w-full min-h-[40px] px-3 rounded-[8px] text-[14px] text-[var(--text)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                              >
-                                <ArrowRight className="w-4 h-4" strokeWidth={1.75} />
-                                <span>На завтра</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setRowMenuId(null);
-                                  onSelectTask(t.id);
-                                }}
-                                className="w-full min-h-[40px] px-3 rounded-[8px] text-[14px] text-[var(--text)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                              >
-                                <span>Открыть детали</span>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </SwipeableTaskRow>
-                  </div>
-                );
+                return row.task ? renderTaskRow(row.task) : null;
               })}
+            </div>
             </div>
 
             {/* Expand "Весь день" / "Выполнено" */}
@@ -1164,7 +1213,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   Просроченные · {overdueTasks.length}
                 </h2>
                 <div className="space-y-1">
-                  {overdueTasks.slice(0, 5).map((t) => (
+                  {overdueTasks.map((t) => (
                     <div
                       key={t.id}
                       className="flex items-center justify-between gap-2 min-h-[38px]"

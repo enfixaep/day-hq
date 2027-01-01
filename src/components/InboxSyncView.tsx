@@ -189,7 +189,7 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
       {/* SUBTAB 1: INBOX */}
       {subTab === 'inbox' && (
         <section className="space-y-4">
-          <form onSubmit={handleAdd} className="flex gap-2">
+          <form onSubmit={handleAdd} className="hidden lg:flex gap-2">
             <input
               type="text"
               placeholder="Быстрая идея или заметка..."

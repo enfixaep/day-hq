@@ -1,5 +1,6 @@
-import { LessonBlock, ScheduledTask, SyncStatus } from '../types';
+import { LessonBlock, ScheduledTask, SyncStatus, TaskTag } from '../types';
 import { addDaysISO, computeFreeWindowsForDay, formatLocalISO, FreeWindow, timeToMinutes } from './dates';
+import { parseNaturalRussianTask } from './nlp';
 
 export interface TimeIntervalResult {
   startDate: string;
@@ -345,4 +346,495 @@ export function formatShortDateRu(iso: string): string {
 export function isValidTaskTimePair(start?: string, end?: string): boolean {
   const dur = computeDurationMinutes(start, end);
   return dur !== null && dur >= 5 && dur <= 1439;
+}
+
+/**
+ * Russian pluralization helper: (1, 'задача', 'задачи', 'задач') -> 'задача'
+ */
+export function pluralizeRu(count: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(Math.trunc(count));
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 14) return many;
+  const mod10 = abs % 10;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
+
+export function formatTasksCountRu(count: number): string {
+  return `${count} ${pluralizeRu(count, 'задача', 'задачи', 'задач')}`;
+}
+
+export interface QuickCaptureDraftLike {
+  text: string;
+  autoPlace: boolean;
+  tag: TaskTag;
+  overrideDate: string | null;
+  overrideStartTime: string | null;
+  overrideDurationMins: number | null;
+}
+
+export interface ResolvedQuickCaptureIntent {
+  trimmedText: string;
+  mode: 'plan' | 'inbox';
+  hasExplicitOverrides: boolean;
+  hasExplicitDate: boolean;
+  title: string;
+  tag: TaskTag;
+  effectiveDate: string;
+  effectiveStart: string | null;
+  effectiveDurationMins: number;
+  intervalPreview: TimeIntervalResult | null;
+  needsManualTime: boolean;
+}
+
+/**
+ * Single source of truth for Quick Capture preview AND submission.
+ * Explicit user overrides (including explicitly choosing "Сегодня") ALWAYS win over NLP tokens.
+ */
+export function resolveQuickCaptureIntent(
+  draft: QuickCaptureDraftLike,
+  defaultDate?: string,
+  now: Date = new Date()
+): ResolvedQuickCaptureIntent {
+  const trimmedText = draft.text.trim();
+  const mode: 'plan' | 'inbox' = draft.autoPlace ? 'plan' : 'inbox';
+  const todayStr = formatLocalISO(now);
+  const baseDate = defaultDate || todayStr;
+
+  let parsed: ReturnType<typeof parseNaturalRussianTask> | null = null;
+  if (trimmedText) {
+    try {
+      parsed = parseNaturalRussianTask(trimmedText, now.toISOString(), draft.tag);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const hasExplicitOverrides = Boolean(
+    draft.overrideDate !== null ||
+      draft.overrideStartTime !== null ||
+      draft.overrideDurationMins !== null
+  );
+  const hasExplicitDate = draft.overrideDate !== null || Boolean(parsed?.date);
+
+  const effectiveDate = draft.overrideDate ?? parsed?.date ?? baseDate;
+  const effectiveStart = draft.overrideStartTime ?? parsed?.startTime ?? null;
+  const parsedDur =
+    parsed?.startTime && parsed?.endTime
+      ? computeDurationMinutes(parsed.startTime, parsed.endTime)
+      : null;
+  const effectiveDurationMins = draft.overrideDurationMins ?? parsedDur ?? 60;
+
+  const intervalPreview = effectiveStart
+    ? computeTimeInterval(effectiveDate, effectiveStart, effectiveDurationMins)
+    : null;
+
+  const title =
+    mode === 'plan' ? (parsed?.title?.trim() || trimmedText) : trimmedText;
+  const tag: TaskTag = parsed?.tag || draft.tag;
+  const needsManualTime = Boolean(
+    mode === 'plan' && parsed?.needsTimeClarification && !draft.overrideStartTime
+  );
+
+  return {
+    trimmedText,
+    mode,
+    hasExplicitOverrides,
+    hasExplicitDate,
+    title,
+    tag,
+    effectiveDate,
+    effectiveStart,
+    effectiveDurationMins,
+    intervalPreview,
+    needsManualTime,
+  };
+}
+
+export interface ScheduleSlice {
+  id: string;
+  kind: 'event' | 'task';
+  title: string;
+  relStartMins: number;
+  relEndMins: number;
+  displayStartTime: string;
+  displayEndTime: string;
+  isCarryOver: boolean;
+  tag?: TaskTag;
+  event?: LessonBlock;
+  task?: ScheduledTask;
+}
+
+export interface DayScheduleSlices {
+  allOpenEventSlices: ScheduleSlice[];
+  allOpenTaskSlices: ScheduleSlice[];
+  doneTasks: ScheduledTask[];
+  unscheduledOpenTasks: ScheduledTask[];
+  activeSlice: ScheduleSlice | null;
+  activeRemainingMins: number;
+  activeElapsedMins: number;
+  activeTotalMins: number;
+  nextSlice: ScheduleSlice | null;
+  earlierOpenTasks: ScheduleSlice[];
+  earlierEvents: ScheduleSlice[];
+  upcomingSlices: ScheduleSlice[];
+  hasAnyOnDay: boolean;
+}
+
+/**
+ * Returns the actual end ISO date of a task (task.date + 1 day if overnight e < s && e > 0).
+ */
+export function getActualTaskEndDate(task: ScheduledTask): string {
+  const s = timeToMinutes(task.startTime);
+  const e = timeToMinutes(task.endTime);
+  if (s !== null && e !== null && e < s && e > 0) {
+    return addDaysISO(task.date, 1);
+  }
+  return task.date;
+}
+
+/**
+ * A task is overdue only if its REAL end date is strictly before today.
+ * Tasks starting yesterday and ending today (e.g. 23:40–00:25) stay active until 00:25
+ * and then appear in "Ранее" on today — never duplicated in "Просроченные".
+ */
+export function isTaskOverdue(task: ScheduledTask, todayIso: string): boolean {
+  if (task.done) return false;
+  return getActualTaskEndDate(task) < todayIso;
+}
+
+/**
+ * Resolves events and tasks relative to `selectedDate` 00:00, cleanly handling:
+ * - Unsplit overnight tasks/events (e.g. 2027-01-01 23:40–00:25) on both start day and next day
+ * - Split .ics continuation segments (endTime='24:00' + next day startTime='00:00', isContinuation=true)
+ * - Strict half-open active interval [relStartMins, relEndMins)
+ * - Separation into active / earlier ("Ранее") / upcoming ("Далее")
+ */
+export function resolveDayScheduleSlices(
+  selectedDate: string,
+  calendarEvents: LessonBlock[],
+  tasks: ScheduledTask[],
+  isToday: boolean,
+  nowMins: number
+): DayScheduleSlices {
+  const prevDate = addDaysISO(selectedDate, -1);
+  const nextDate = addDaysISO(selectedDate, 1);
+
+  const eventSlices: ScheduleSlice[] = [];
+  const taskSlices: ScheduleSlice[] = [];
+  const doneTasks: ScheduledTask[] = [];
+  const unscheduledOpenTasks: ScheduledTask[] = [];
+
+  // Events on selectedDate
+  for (const ev of calendarEvents) {
+    if (ev.date !== selectedDate) continue;
+    const s = timeToMinutes(ev.startTime);
+    const e = timeToMinutes(ev.endTime);
+    if (s === null || e === null) continue;
+
+    if (ev.isContinuation && ev.startTime === '00:00') {
+      const parent = calendarEvents.find(
+        (p) =>
+          p.date === prevDate &&
+          !p.isContinuation &&
+          p.endTime === '24:00' &&
+          p.title === ev.title
+      );
+      const pStart = parent ? timeToMinutes(parent.startTime) : null;
+      const relStart = pStart !== null ? pStart - 1440 : 0;
+      const relEnd = e;
+      if (relEnd > relStart) {
+        eventSlices.push({
+          id: ev.id,
+          kind: 'event',
+          title: ev.title,
+          relStartMins: relStart,
+          relEndMins: relEnd,
+          displayStartTime: parent ? parent.startTime : ev.startTime,
+          displayEndTime: ev.endTime,
+          isCarryOver: Boolean(parent),
+          event: ev,
+        });
+      }
+      continue;
+    }
+
+    if (ev.endTime === '24:00') {
+      const cont = calendarEvents.find(
+        (c) =>
+          c.date === nextDate &&
+          c.isContinuation &&
+          c.startTime === '00:00' &&
+          c.title === ev.title
+      );
+      const contEnd = cont ? timeToMinutes(cont.endTime) : null;
+      const relEnd = contEnd !== null ? 1440 + contEnd : 1440;
+      if (relEnd > s) {
+        eventSlices.push({
+          id: ev.id,
+          kind: 'event',
+          title: ev.title,
+          relStartMins: s,
+          relEndMins: relEnd,
+          displayStartTime: ev.startTime,
+          displayEndTime: cont ? cont.endTime : '00:00',
+          isCarryOver: false,
+          event: ev,
+        });
+      }
+      continue;
+    }
+
+    const relEnd = e < s ? 1440 + e : e;
+    if (relEnd > s) {
+      eventSlices.push({
+        id: ev.id,
+        kind: 'event',
+        title: ev.title,
+        relStartMins: s,
+        relEndMins: relEnd,
+        displayStartTime: ev.startTime,
+        displayEndTime: ev.endTime,
+        isCarryOver: false,
+        event: ev,
+      });
+    }
+  }
+
+  // Carry-over unsplit overnight events from prevDate
+  for (const ev of calendarEvents) {
+    if (ev.date !== prevDate || ev.isContinuation || ev.endTime === '24:00') continue;
+    const s = timeToMinutes(ev.startTime);
+    const e = timeToMinutes(ev.endTime);
+    if (s !== null && e !== null && e < s && e > 0) {
+      eventSlices.push({
+        id: ev.id,
+        kind: 'event',
+        title: ev.title,
+        relStartMins: s - 1440,
+        relEndMins: e,
+        displayStartTime: ev.startTime,
+        displayEndTime: ev.endTime,
+        isCarryOver: true,
+        event: ev,
+      });
+    }
+  }
+
+  // Tasks on selectedDate
+  for (const t of tasks) {
+    if (t.date !== selectedDate) continue;
+    if (t.done) {
+      doneTasks.push(t);
+      continue;
+    }
+    if (!t.startTime) {
+      unscheduledOpenTasks.push(t);
+      continue;
+    }
+    const s = timeToMinutes(t.startTime);
+    if (s === null) {
+      unscheduledOpenTasks.push(t);
+      continue;
+    }
+    const e = timeToMinutes(t.endTime);
+    const relEnd = e !== null ? (e < s ? 1440 + e : e) : s + 60;
+    if (relEnd > s) {
+      taskSlices.push({
+        id: t.id,
+        kind: 'task',
+        title: t.title,
+        relStartMins: s,
+        relEndMins: relEnd,
+        displayStartTime: t.startTime,
+        displayEndTime: t.endTime || '',
+        isCarryOver: false,
+        tag: t.tag,
+        task: t,
+      });
+    }
+  }
+
+  // Carry-over open overnight tasks from prevDate (e.g. 2027-01-01 23:40–00:25 on 2027-01-02)
+  for (const t of tasks) {
+    if (t.date !== prevDate || t.done || !t.startTime || !t.endTime) continue;
+    const s = timeToMinutes(t.startTime);
+    const e = timeToMinutes(t.endTime);
+    if (s !== null && e !== null && e < s && e > 0) {
+      taskSlices.push({
+        id: t.id,
+        kind: 'task',
+        title: t.title,
+        relStartMins: s - 1440,
+        relEndMins: e,
+        displayStartTime: t.startTime,
+        displayEndTime: t.endTime,
+        isCarryOver: true,
+        tag: t.tag,
+        task: t,
+      });
+    }
+  }
+
+  eventSlices.sort((a, b) => a.relStartMins - b.relStartMins);
+  taskSlices.sort((a, b) => a.relStartMins - b.relStartMins);
+  const combined = [...eventSlices, ...taskSlices].sort((a, b) => a.relStartMins - b.relStartMins);
+
+  let activeSlice: ScheduleSlice | null = null;
+  let nextSlice: ScheduleSlice | null = null;
+  let earlierOpenTasks: ScheduleSlice[] = [];
+  let earlierEvents: ScheduleSlice[] = [];
+  let upcomingSlices: ScheduleSlice[] = [];
+
+  if (isToday) {
+    activeSlice =
+      combined.find((sl) => nowMins >= sl.relStartMins && nowMins < sl.relEndMins) || null;
+    nextSlice =
+      combined.find((sl) => sl.relStartMins > nowMins && sl.id !== activeSlice?.id) || null;
+    earlierOpenTasks = taskSlices.filter((sl) => sl.relEndMins <= nowMins);
+    earlierEvents = eventSlices.filter((sl) => sl.relEndMins <= nowMins);
+    upcomingSlices = combined.filter(
+      (sl) => sl.relStartMins > nowMins && sl.id !== activeSlice?.id
+    );
+  } else {
+    nextSlice = combined[0] || null;
+    upcomingSlices = combined;
+  }
+
+  const activeRemainingMins = activeSlice ? Math.max(0, activeSlice.relEndMins - nowMins) : 0;
+  const activeElapsedMins = activeSlice ? Math.max(0, nowMins - activeSlice.relStartMins) : 0;
+  const activeTotalMins = activeSlice
+    ? Math.max(1, activeSlice.relEndMins - activeSlice.relStartMins)
+    : 1;
+
+  const hasAnyOnDay =
+    eventSlices.length > 0 ||
+    taskSlices.length > 0 ||
+    doneTasks.length > 0 ||
+    unscheduledOpenTasks.length > 0;
+
+  return {
+    allOpenEventSlices: eventSlices,
+    allOpenTaskSlices: taskSlices,
+    doneTasks,
+    unscheduledOpenTasks,
+    activeSlice,
+    activeRemainingMins,
+    activeElapsedMins,
+    activeTotalMins,
+    nextSlice,
+    earlierOpenTasks,
+    earlierEvents,
+    upcomingSlices,
+    hasAnyOnDay,
+  };
+}
+
+export interface DayOverloadSummary {
+  availableMins: number;
+  remainingTaskMins: number;
+  overloadMins: number;
+  overflowTaskIds: string[];
+}
+
+/**
+ * Overnight-aware waking-hours (08:30–22:30) overload check.
+ * Explicit night tasks outside 08:30–22:30 (e.g. 23:40–00:25) have 0 waking-window demand
+ * and do NOT trigger a false overload warning.
+ */
+export function computeDayOverloadSummary(
+  dateIso: string,
+  calendarEvents: LessonBlock[],
+  tasks: ScheduledTask[],
+  now: Date = new Date()
+): DayOverloadSummary {
+  const DAY_START = 8 * 60 + 30;
+  const DAY_END = 22 * 60 + 30;
+  const CAL_BUFFER = 25;
+
+  const isToday = dateIso === formatLocalISO(now);
+  const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
+  let effectiveStart = DAY_START;
+  if (isToday && currentMins + 15 > effectiveStart) {
+    effectiveStart = Math.ceil((currentMins + 15) / 15) * 15;
+  }
+
+  let availableMins = 0;
+  if (effectiveStart < DAY_END) {
+    const blocked: Array<[number, number]> = [];
+    for (const ev of calendarEvents) {
+      if (ev.date !== dateIso) continue;
+      const s = timeToMinutes(ev.startTime);
+      const e = timeToMinutes(ev.endTime);
+      if (s !== null && e !== null) {
+        if (e === s) continue;
+        const effEnd = e < s ? 1440 : e;
+        const bs = Math.max(effectiveStart, s - CAL_BUFFER);
+        const be = Math.min(DAY_END, effEnd + CAL_BUFFER);
+        if (be > bs) blocked.push([bs, be]);
+      }
+    }
+    blocked.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const iv of blocked) {
+      if (!merged.length || iv[0] > merged[merged.length - 1][1]) {
+        merged.push([...iv]);
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+      }
+    }
+    let blockedTotal = 0;
+    for (const [s, e] of merged) blockedTotal += e - s;
+    availableMins = Math.max(0, DAY_END - effectiveStart - blockedTotal);
+  }
+
+  const openTasks = tasks.filter((t) => t.date === dateIso && !t.done);
+  const taskDurs: Array<{ task: ScheduledTask; dur: number; sortStart: number }> = [];
+  for (const t of openTasks) {
+    if (!t.startTime) {
+      taskDurs.push({ task: t, dur: 60, sortStart: 1400 });
+      continue;
+    }
+    const s = timeToMinutes(t.startTime);
+    const e = timeToMinutes(t.endTime);
+    if (s === null) {
+      taskDurs.push({ task: t, dur: 60, sortStart: 1400 });
+      continue;
+    }
+    const relEnd = e !== null ? (e < s ? 1440 + e : e) : s + 60;
+    if (isToday && relEnd <= currentMins) continue;
+    const winStart = Math.max(DAY_START, isToday ? currentMins : DAY_START, s);
+    const winEnd = Math.min(DAY_END, relEnd);
+    const wakingDur = Math.max(0, winEnd - winStart);
+    if (wakingDur > 0) {
+      taskDurs.push({ task: t, dur: wakingDur, sortStart: s });
+    }
+  }
+
+  const remainingTaskMins = taskDurs.reduce((acc, item) => acc + item.dur, 0);
+  const overloadMins = Math.max(0, remainingTaskMins - availableMins);
+
+  const overflowTaskIds: string[] = [];
+  if (overloadMins >= 30 && taskDurs.length > 0) {
+    const candidates = [...taskDurs].sort((a, b) => {
+      const starA = a.task.starred ? 1 : 0;
+      const starB = b.task.starred ? 1 : 0;
+      if (starA !== starB) return starA - starB;
+      return b.sortStart - a.sortStart;
+    });
+    let deferred = 0;
+    for (const c of candidates) {
+      if (remainingTaskMins - deferred <= availableMins) break;
+      overflowTaskIds.push(c.task.id);
+      deferred += c.dur;
+    }
+  }
+
+  return {
+    availableMins,
+    remainingTaskMins,
+    overloadMins,
+    overflowTaskIds,
+  };
 }

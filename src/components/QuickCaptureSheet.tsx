@@ -18,6 +18,7 @@ interface QuickCaptureSheetProps {
     startTime: string;
     endTime: string;
   }) => void;
+  onSubmitCapture?: (draft: QuickCaptureDraft, defaultDate?: string) => { ok: boolean; error?: string };
 }
 
 export const QuickCaptureSheet: React.FC<QuickCaptureSheetProps> = ({
@@ -29,6 +30,7 @@ export const QuickCaptureSheet: React.FC<QuickCaptureSheetProps> = ({
   onClose,
   onQuickAdd,
   onAddTaskAtSlot,
+  onSubmitCapture,
 }) => {
   return (
     <BottomSheet open={open} onClose={onClose} title="Новая запись" allowExpand>
@@ -40,6 +42,7 @@ export const QuickCaptureSheet: React.FC<QuickCaptureSheetProps> = ({
         autoFocus={open}
         onQuickAdd={onQuickAdd}
         onAddTaskAtSlot={onAddTaskAtSlot}
+        onSubmitCapture={onSubmitCapture}
         onSubmitted={onClose}
         onCancel={onClose}
       />

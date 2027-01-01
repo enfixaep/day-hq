@@ -2,8 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar, Clock, Plus, X } from 'lucide-react';
 import { TaskTag } from '../types';
 import { addDaysISO, todayISO } from '../lib/dates';
-import { parseNaturalRussianTask } from '../lib/nlp';
-import { computeTimeInterval, formatShortDateRu } from '../lib/viewHelpers';
+import { formatShortDateRu, resolveQuickCaptureIntent } from '../lib/viewHelpers';
 
 export const CAPTURE_TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
 const DURATION_OPTIONS = [30, 45, 60, 90, 120] as const;
@@ -44,6 +43,7 @@ export interface QuickCaptureFormProps {
     startTime: string;
     endTime: string;
   }) => void;
+  onSubmitCapture?: (draft: QuickCaptureDraft, defaultDate?: string) => { ok: boolean; error?: string };
   onSubmitted?: () => void;
   onCancel?: () => void;
 }
@@ -58,6 +58,7 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
   inputRef: externalRef,
   onQuickAdd,
   onAddTaskAtSlot,
+  onSubmitCapture,
   onSubmitted,
   onCancel,
 }) => {
@@ -80,38 +81,15 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
     return () => window.cancelAnimationFrame(raf);
   }, [autoFocus, inputRef]);
 
-  const parsed = useMemo(() => {
-    const t = draft.text.trim();
-    if (!t) return null;
-    try {
-      return parseNaturalRussianTask(t, new Date().toISOString(), draft.tag);
-    } catch {
-      return null;
-    }
-  }, [draft.text, draft.tag]);
-
-  const hasExplicitOverride = Boolean(
-    draft.overrideStartTime !== null || draft.overrideDurationMins !== null
+  const intent = useMemo(
+    () => resolveQuickCaptureIntent(draft, baseDate),
+    [draft, baseDate]
   );
 
-  const effectiveDate =
-    draft.overrideDate || parsed?.date || baseDate;
-  const effectiveStart =
-    draft.overrideStartTime || parsed?.startTime || '';
-  const parsedDur = useMemo(() => {
-    if (!parsed?.startTime || !parsed?.endTime) return null;
-    const [sh, sm] = parsed.startTime.split(':').map(Number);
-    const [eh, em] = parsed.endTime.split(':').map(Number);
-    const diff = (eh * 60 + em) - (sh * 60 + sm);
-    return diff > 0 ? diff : 1440 + diff;
-  }, [parsed]);
-  const effectiveDuration =
-    draft.overrideDurationMins || parsedDur || 60;
-
-  const intervalPreview = useMemo(() => {
-    if (!effectiveStart) return null;
-    return computeTimeInterval(effectiveDate, effectiveStart, effectiveDuration);
-  }, [effectiveDate, effectiveStart, effectiveDuration]);
+  const effectiveDate = intent.effectiveDate;
+  const effectiveStart = intent.effectiveStart || '';
+  const effectiveDuration = intent.effectiveDurationMins;
+  const intervalPreview = intent.intervalPreview;
 
   const dayChipLabel = useMemo(() => {
     if (effectiveDate === today) return 'Сегодня';
@@ -122,49 +100,53 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (submittingRef.current) return;
-    const trimmed = draft.text.trim();
-    if (!trimmed) {
+    const liveIntent = resolveQuickCaptureIntent(draft, baseDate);
+    if (!liveIntent.trimmedText) {
       setErrorMsg('Введите текст задачи или мысли');
       return;
     }
     const now = Date.now();
     if (
       lastSubmittedRef.current &&
-      lastSubmittedRef.current.text === trimmed &&
+      lastSubmittedRef.current.text === liveIntent.trimmedText &&
       now - lastSubmittedRef.current.at < 250
     ) {
       return;
     }
     setErrorMsg(null);
     submittingRef.current = true;
-    lastSubmittedRef.current = { text: trimmed, at: now };
+    lastSubmittedRef.current = { text: liveIntent.trimmedText, at: now };
     try {
-      if (!draft.autoPlace) {
-        onQuickAdd(trimmed, false, draft.tag);
-      } else if (hasExplicitOverride && intervalPreview) {
-        const cleanTitle = parsed?.title?.trim() || trimmed;
-        onAddTaskAtSlot({
-          title: cleanTitle,
-          tag: parsed?.tag || draft.tag,
-          date: intervalPreview.startDate,
-          startTime: intervalPreview.startTime,
-          endTime: intervalPreview.endTime,
-        });
-      } else if (draft.overrideDate && draft.overrideDate !== today && parsed?.startTime && parsed?.endTime) {
-        const iv = computeTimeInterval(draft.overrideDate, parsed.startTime, effectiveDuration);
-        if (iv) {
-          onAddTaskAtSlot({
-            title: parsed.title || trimmed,
-            tag: parsed.tag || draft.tag,
-            date: iv.startDate,
-            startTime: iv.startTime,
-            endTime: iv.endTime,
-          });
-        } else {
-          onQuickAdd(trimmed, true, draft.tag);
+      if (onSubmitCapture) {
+        const res = onSubmitCapture(draft, baseDate);
+        if (!res.ok) {
+          lastSubmittedRef.current = null;
+          setErrorMsg(res.error || 'Не удалось сохранить запись — проверьте параметры');
+          if (liveIntent.mode === 'plan') setEditingParam('time');
+          return;
         }
+      } else if (liveIntent.mode === 'inbox') {
+        onQuickAdd(liveIntent.trimmedText, false, draft.tag);
+      } else if (liveIntent.needsManualTime) {
+        lastSubmittedRef.current = null;
+        setErrorMsg('Укажите время начала вручную');
+        setEditingParam('time');
+        return;
+      } else if (liveIntent.intervalPreview && liveIntent.hasExplicitOverrides) {
+        onAddTaskAtSlot({
+          title: liveIntent.title,
+          tag: liveIntent.tag,
+          date: liveIntent.intervalPreview.startDate,
+          startTime: liveIntent.intervalPreview.startTime,
+          endTime: liveIntent.intervalPreview.endTime,
+        });
+      } else if (liveIntent.hasExplicitOverrides || liveIntent.hasExplicitDate) {
+        lastSubmittedRef.current = null;
+        setErrorMsg('Укажите время начала вручную');
+        setEditingParam('time');
+        return;
       } else {
-        onQuickAdd(trimmed, true, draft.tag);
+        onQuickAdd(liveIntent.trimmedText, true, draft.tag);
       }
 
       onChangeDraft({
@@ -263,7 +245,7 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
       {showDetails && (
         <>
           {/* Interactive parsed / explicit parameter chips (shown in Plan mode) */}
-          {draft.autoPlace && (parsed?.date || effectiveStart || draft.overrideDate || editingParam !== 'none') && (
+          {draft.autoPlace && (draft.text.trim().length > 0 || intent.hasExplicitOverrides || editingParam !== 'none') && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -323,7 +305,7 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
                     type="date"
                     aria-label="Дата задачи"
                     value={effectiveDate}
-                    onChange={(e) => onChangeDraft({ overrideDate: e.target.value || today })}
+                    onChange={(e) => onChangeDraft({ overrideDate: e.target.value || null })}
                     className="h-9 rounded-lg border border-[var(--ctrl-border)] bg-[var(--bg)] px-2.5 text-[14px] tabular-nums text-[var(--text)]"
                   />
                 </div>

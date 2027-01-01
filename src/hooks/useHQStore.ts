@@ -19,6 +19,7 @@ import {
 import {
   addDaysISO,
   findNextSlot,
+  findSmartSlotForDay,
   getUnifiedCalendarEvents,
   materializeRoutinesForDates,
   minutesToTime,
@@ -28,6 +29,7 @@ import {
 } from '../lib/dates';
 import { parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
+import { QuickCaptureDraftLike, resolveQuickCaptureIntent } from '../lib/viewHelpers';
 import {
   computeConnectionId,
   DiagnosticEvent,
@@ -1405,6 +1407,71 @@ export function useHQStore() {
     [mutate]
   );
 
+  const submitQuickCapture = useCallback(
+    (draft: QuickCaptureDraftLike, defaultDate?: string): { ok: boolean; error?: string } => {
+      const nowDate = new Date();
+      const intent = resolveQuickCaptureIntent(draft, defaultDate, nowDate);
+      if (!intent.trimmedText) {
+        return { ok: false, error: 'Введите текст задачи или мысли' };
+      }
+      if (intent.mode === 'inbox') {
+        addQuickItem(intent.trimmedText, false, draft.tag);
+        return { ok: true };
+      }
+      if (intent.needsManualTime) {
+        return { ok: false, error: 'Укажите время начала вручную' };
+      }
+
+      const cfg = settingsRef.current;
+      const hasCloudOnline = Boolean(cfg.endpointUrl && cfg.secretKey && navigator.onLine);
+      if (!intent.hasExplicitOverrides && hasCloudOnline) {
+        addQuickItem(intent.trimmedText, true, draft.tag);
+        return { ok: true };
+      }
+
+      if (intent.intervalPreview) {
+        addTaskAtSlot({
+          title: intent.title,
+          tag: intent.tag,
+          date: intent.intervalPreview.startDate,
+          startTime: intent.intervalPreview.startTime,
+          endTime: intent.intervalPreview.endTime,
+        });
+        return { ok: true };
+      }
+
+      if (intent.hasExplicitOverrides || intent.hasExplicitDate) {
+        const allCal = getUnifiedCalendarEvents(stateRef.current);
+        const slot = findSmartSlotForDay(
+          intent.effectiveDate,
+          allCal,
+          stateRef.current.tasks,
+          intent.effectiveDurationMins,
+          nowDate
+        );
+        if (!slot) {
+          return {
+            ok: false,
+            error:
+              'На выбранную дату нет свободного окна — укажите время вручную или выберите другой день',
+          };
+        }
+        addTaskAtSlot({
+          title: intent.title,
+          tag: intent.tag,
+          date: intent.effectiveDate,
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+        });
+        return { ok: true };
+      }
+
+      addQuickItem(intent.trimmedText, true, draft.tag);
+      return { ok: true };
+    },
+    [addQuickItem, addTaskAtSlot]
+  );
+
   const addCustomScheduleEvent = useCallback(
     (payload: {
       title: string;
@@ -2569,6 +2636,7 @@ export function useHQStore() {
     exportLocalBackupJson,
     addQuickItem,
     addTaskAtSlot,
+    submitQuickCapture,
     addCustomScheduleEvent,
     updateCustomScheduleEvent,
     deleteCustomScheduleEvent,

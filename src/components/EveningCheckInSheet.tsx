@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Star } from 'lucide-react';
 import { HabitConfig, LessonBlock, ScheduledTask } from '../types';
 import { addDaysISO, formatDurationRu, todayISO } from '../lib/dates';
-import { computeDurationMinutes, computeRemainingFreeSummary } from '../lib/viewHelpers';
+import { computeDurationMinutes, computeRemainingFreeSummary, formatTasksCountRu } from '../lib/viewHelpers';
 import { BottomSheet } from './BottomSheet';
 
 export interface DeferBatchResult {
@@ -236,7 +236,7 @@ export const EveningCheckInSheet: React.FC<EveningCheckInSheetProps> = ({
 
               {/* Tomorrow load preview */}
               <div className="rounded-[12px] bg-[var(--bg)] border border-[var(--border)] px-3.5 py-2.5 text-[13px] text-[var(--text-secondary)] tabular-nums">
-                Завтра сейчас: {tomorrowPreview.existingTmCount} задач (
+                Завтра сейчас: {formatTasksCountRu(tomorrowPreview.existingTmCount)} (
                 {formatDurationRu(tomorrowPreview.existingTmMins)}). С учётом выбора добавится{' '}
                 {formatDurationRu(tomorrowPreview.selectedMins)}, останется ~
                 {formatDurationRu(tomorrowPreview.projectedFree)} свободно.

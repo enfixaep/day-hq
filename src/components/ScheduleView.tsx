@@ -137,14 +137,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     return d;
   }, [today, nowMins]);
 
+  const prevDate = useMemo(() => addDaysISO(selectedDate, -1), [selectedDate]);
   const dayCalendar = useMemo(
-    () => calendarEvents.filter((e) => e.date === selectedDate),
-    [calendarEvents, selectedDate]
+    () =>
+      calendarEvents.filter((e) => {
+        if (e.date === selectedDate) return true;
+        if (e.date === prevDate && !e.isContinuation && e.endTime !== '24:00') {
+          const s = timeToMinutes(e.startTime);
+          const en = timeToMinutes(e.endTime);
+          return s !== null && en !== null && en < s && en > 0;
+        }
+        return false;
+      }),
+    [calendarEvents, selectedDate, prevDate]
   );
 
   const dayTasks = useMemo(
-    () => tasks.filter((t) => t.date === selectedDate),
-    [tasks, selectedDate]
+    () =>
+      tasks.filter((t) => {
+        if (t.date === selectedDate) return true;
+        if (t.date === prevDate && !t.done && t.startTime && t.endTime) {
+          const s = timeToMinutes(t.startTime);
+          const en = timeToMinutes(t.endTime);
+          return s !== null && en !== null && en < s && en > 0;
+        }
+        return false;
+      }),
+    [tasks, selectedDate, prevDate]
   );
 
   const freeWindows = useMemo(
