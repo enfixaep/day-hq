@@ -27,7 +27,7 @@ import {
   timeToMinutes,
   todayISO,
 } from '../lib/dates';
-import { parseICSLessons } from '../lib/ics';
+import { DEFAULT_ICS_HORIZON_DAYS, parseICSLessons } from '../lib/ics';
 import { parseNaturalRussianTask } from '../lib/nlp';
 import { QuickCaptureDraftLike, resolveQuickCaptureIntent } from '../lib/viewHelpers';
 import {
@@ -2562,7 +2562,7 @@ export function useHQStore() {
 
   const importIcsTextLocally = useCallback(
     (icsText: string) => {
-      const lessons = parseICSLessons(icsText, todayISO(), 16);
+      const lessons = parseICSLessons(icsText, todayISO(), DEFAULT_ICS_HORIZON_DAYS);
       mutate((prev) => ({
         ...prev,
         lessonsCache: lessons,

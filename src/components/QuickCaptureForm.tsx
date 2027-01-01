@@ -3,6 +3,7 @@ import { Calendar, Clock, Plus, X } from 'lucide-react';
 import { TaskTag } from '../types';
 import { addDaysISO, todayISO } from '../lib/dates';
 import { formatShortDateRu, resolveQuickCaptureIntent } from '../lib/viewHelpers';
+import { SegmentedControl } from './SegmentedControl';
 
 export const CAPTURE_TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
 const DURATION_OPTIONS = [30, 45, 60, 90, 120] as const;
@@ -379,39 +380,21 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
 
           {/* Destination & tags */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
-            <div
-              role="group"
-              aria-label="Куда сохранить"
-              className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto rounded-[10px] bg-[var(--bg-subtle)] p-[3px] gap-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={draft.autoPlace}
-                onClick={() => onChangeDraft({ autoPlace: true })}
-                className={`min-h-[36px] sm:min-h-[32px] px-3 rounded-[8px] text-[13px] font-medium transition-colors ${
-                  draft.autoPlace
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-                }`}
-              >
-                {hasCloudConfig ? 'В план · iCloud' : 'В план'}
-              </button>
-              <button
-                type="button"
-                aria-pressed={!draft.autoPlace}
-                onClick={() => {
-                  onChangeDraft({ autoPlace: false });
-                  setEditingParam('none');
-                }}
-                className={`min-h-[36px] sm:min-h-[32px] px-3 rounded-[8px] text-[13px] font-medium transition-colors ${
-                  !draft.autoPlace
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-                }`}
-              >
-                Во входящие
-              </button>
-            </div>
+            <SegmentedControl
+              ariaLabel="Куда сохранить"
+              size="sm"
+              value={draft.autoPlace ? 'plan' : 'inbox'}
+              onChange={(val) => {
+                const nextAutoPlace = val === 'plan';
+                onChangeDraft({ autoPlace: nextAutoPlace });
+                if (!nextAutoPlace) setEditingParam('none');
+              }}
+              options={[
+                { value: 'plan', label: hasCloudConfig ? 'В план · iCloud' : 'В план' },
+                { value: 'inbox', label: 'Во входящие' },
+              ]}
+              className="w-full sm:w-auto"
+            />
 
             <div className="flex items-center gap-1 flex-wrap">
               {CAPTURE_TAGS.map((tg) => {

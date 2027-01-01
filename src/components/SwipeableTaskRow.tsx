@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ArrowRight, Check } from 'lucide-react';
+import { applyRubberBand } from '../hooks/useSheetDrag';
 
 interface SwipeableTaskRowProps {
   done: boolean;
@@ -9,8 +10,16 @@ interface SwipeableTaskRowProps {
 }
 
 const COMMIT_THRESHOLD = 68;
-const MAX_OFFSET = 92;
+const MAX_OVERDRAG = 36;
 const EDGE_GUARD_PX = 24;
+
+function computeRubberOffset(dx: number, done: boolean): number {
+  if (done && dx < 0) return 0;
+  const abs = Math.abs(dx);
+  if (abs <= COMMIT_THRESHOLD) return dx;
+  const extra = applyRubberBand(abs - COMMIT_THRESHOLD, MAX_OVERDRAG, 0.45);
+  return dx < 0 ? -(COMMIT_THRESHOLD + extra) : COMMIT_THRESHOLD + extra;
+}
 
 export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
   done,
@@ -55,9 +64,7 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
     }
 
     if (st.locked !== 'h') return;
-    const minX = done ? 0 : -MAX_OFFSET;
-    const clamped = Math.max(minX, Math.min(MAX_OFFSET, dx));
-    setOffsetX(clamped);
+    setOffsetX(computeRubberOffset(dx, done));
   };
 
   const onTouchEnd = () => {
@@ -88,9 +95,11 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
 
   const showRight = offsetX > 14;
   const showLeft = offsetX < -14 && !done;
+  const rightCommitted = offsetX >= COMMIT_THRESHOLD;
+  const leftCommitted = !done && offsetX <= -COMMIT_THRESHOLD;
 
   return (
-    <div className="relative overflow-hidden rounded-[12px]">
+    <div data-swipe-row="true" className="relative overflow-hidden rounded-[12px]">
       <div
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 flex items-center justify-between px-4 transition-opacity duration-150 ${
@@ -101,11 +110,19 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
             : 'opacity-0'
         }`}
       >
-        <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
+        <span
+          className={`flex items-center gap-1.5 text-[13.5px] font-medium transition-transform duration-200 ease-[var(--ease-spring)] ${
+            rightCommitted ? 'scale-110' : 'scale-100'
+          }`}
+        >
           <Check className="w-4 h-4" strokeWidth={2} />
           {done ? 'Вернуть' : 'Готово'}
         </span>
-        <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
+        <span
+          className={`flex items-center gap-1.5 text-[13.5px] font-medium transition-transform duration-200 ease-[var(--ease-spring)] ${
+            leftCommitted ? 'scale-110' : 'scale-100'
+          }`}
+        >
           На завтра
           <ArrowRight className="w-4 h-4" strokeWidth={2} />
         </span>
@@ -117,8 +134,11 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
         onTouchEnd={onTouchEnd}
         onTouchCancel={cancelDrag}
         onPointerCancel={cancelDrag}
-        style={{ transform: offsetX ? `translate3d(${offsetX}px, 0, 0)` : undefined }}
-        className={dragging ? '' : 'transition-transform duration-200 ease-out'}
+        style={{
+          transform: offsetX ? `translate3d(${offsetX}px, 0, 0)` : undefined,
+          transitionTimingFunction: dragging ? undefined : 'cubic-bezier(0.32, 0.72, 0, 1)',
+        }}
+        className={dragging ? '' : 'transition-transform duration-[260ms]'}
       >
         {children}
       </div>

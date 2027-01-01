@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Check, SlidersHorizontal } from 'lucide-react';
 import { HabitConfig } from '../types';
 import { addDaysISO, formatLocalISO, parseLocalISO, todayISO } from '../lib/dates';
@@ -23,6 +23,15 @@ export const HabitsMatrix: React.FC<HabitsMatrixProps> = ({
 }) => {
   const today = todayISO();
   const refDate = anchorDate || today;
+  const [poppingId, setPoppingId] = useState<string | null>(null);
+  const popTimerRef = useRef<number | null>(null);
+
+  const handleToggle = (habitId: string) => {
+    setPoppingId(habitId);
+    if (popTimerRef.current !== null) window.clearTimeout(popTimerRef.current);
+    popTimerRef.current = window.setTimeout(() => setPoppingId(null), 320);
+    onToggleHabit(habitId, refDate);
+  };
   const weekDates = useMemo(() => getWeekDatesStartingMonday(refDate), [refDate]);
   const visibleHabits = useMemo(
     () => habits.filter((h) => !h.hidden).sort((a, b) => a.order - b.order),
@@ -104,7 +113,7 @@ export const HabitsMatrix: React.FC<HabitsMatrixProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => onToggleHabit(habit.id, refDate)}
+                  onClick={() => handleToggle(habit.id)}
                   aria-pressed={doneOnRef}
                   aria-label={`${doneOnRef ? 'Снять отметку' : 'Отметить'} «${habit.title}» за ${refDate}`}
                   className="flex items-center gap-2.5 min-w-0 min-h-[44px] text-left pr-1"
@@ -114,7 +123,7 @@ export const HabitsMatrix: React.FC<HabitsMatrixProps> = ({
                       doneOnRef
                         ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]'
                         : 'border-[var(--ctrl-border)] bg-transparent'
-                    }`}
+                    } ${poppingId === habit.id ? 'animate-habit-pop' : ''}`}
                   >
                     {doneOnRef && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
                   </span>

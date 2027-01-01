@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
+import { useSheetDrag } from '../hooks/useSheetDrag';
 
 interface BottomSheetProps {
   open: boolean;
@@ -11,6 +12,7 @@ interface BottomSheetProps {
 }
 
 const openSheetStack: string[] = [];
+const EXIT_DURATION_MS = 200;
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -26,14 +28,46 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
   const sheetId = useId();
   const titleId = `${sheetId}-title`;
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
   const [expanded, setExpanded] = useState(false);
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  const { dragY, isDragging, backdropOpacity, handlers } = useSheetDrag({
+    open,
+    allowExpand,
+    expanded,
+    onExpandChange: setExpanded,
+    onClose,
+    scrollRef,
+  });
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+      setExpanded(false);
+    }, EXIT_DURATION_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, rendered]);
 
   useEffect(() => {
     if (!open) {
-      setExpanded(false);
       return;
     }
 
@@ -114,12 +148,21 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
     };
   }, [open, sheetId]);
 
-  if (!open) return null;
+  if (!rendered) return null;
+
+  const panelTransformStyle: React.CSSProperties | undefined =
+    dragY !== 0 && !closing ? { transform: `translate3d(0, ${dragY}px, 0)` } : undefined;
+
+  const backdropStyle: React.CSSProperties | undefined =
+    isDragging && !closing ? { opacity: backdropOpacity } : undefined;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center sm:p-4 justify-center bg-[var(--backdrop)] backdrop-blur-[2px] animate-fade-in"
-      onClick={onClose}
+      style={backdropStyle}
+      className={`fixed inset-0 z-50 flex items-end sm:items-center sm:p-4 justify-center bg-[var(--backdrop)] backdrop-blur-[2px] ${
+        closing ? 'animate-fade-out pointer-events-none' : 'animate-fade-in'
+      }`}
+      onClick={closing ? undefined : onClose}
     >
       <div
         ref={panelRef}
@@ -128,9 +171,18 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
         aria-labelledby={title ? titleId : undefined}
         aria-label={!title ? ariaLabel || 'Диалоговое окно' : undefined}
         tabIndex={-1}
-        className={`w-full max-w-lg rounded-t-[20px] sm:rounded-[20px] border-t sm:border border-[var(--border)] bg-[var(--bg-elevated)] shadow-pop animate-sheet-up safe-sheet-bottom sm:pb-4 flex flex-col focus:outline-none transition-[max-height] duration-200 ${
-          expanded ? 'max-h-[96dvh] h-[94dvh] sm:h-auto' : 'max-h-[88dvh]'
-        }`}
+        style={panelTransformStyle}
+        onTouchStart={handlers.onTouchStart}
+        onTouchMove={handlers.onTouchMove}
+        onTouchEnd={handlers.onTouchEnd}
+        onTouchCancel={handlers.onTouchCancel}
+        className={`w-full max-w-lg rounded-t-[20px] sm:rounded-[20px] border-t sm:border border-[var(--border)] bg-[var(--bg-elevated)] shadow-pop safe-sheet-bottom sm:pb-4 flex flex-col focus:outline-none ${
+          closing
+            ? 'animate-sheet-down'
+            : isDragging
+            ? ''
+            : 'animate-sheet-up transition-[transform,max-height] duration-[260ms] ease-[var(--ease-ios)]'
+        } ${expanded ? 'max-h-[96dvh] h-[94dvh] sm:h-auto' : 'max-h-[88dvh]'}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-col items-center pt-2 sm:pt-3 pb-1 px-5 shrink-0">
@@ -171,7 +223,9 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
           )}
         </div>
 
-        <div className="overflow-y-auto sheet-scroll px-5 pt-3 pb-3 flex-1 min-h-0">{children}</div>
+        <div ref={scrollRef} className="overflow-y-auto sheet-scroll px-5 pt-3 pb-3 flex-1 min-h-0">
+          {children}
+        </div>
       </div>
     </div>
   );

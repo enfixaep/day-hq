@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -44,6 +44,7 @@ import {
   ScheduleSlice,
 } from '../lib/viewHelpers';
 import { FocusTimerController } from '../hooks/useFocusTimer';
+import { useHorizontalSwipe } from '../hooks/useHorizontalSwipe';
 import { NowBanner } from './NowBanner';
 import { SwipeableTaskRow } from './SwipeableTaskRow';
 import { HabitsMatrix } from './HabitsMatrix';
@@ -142,6 +143,25 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [habitsExpandedMob, setHabitsExpandedMob] = useState(false);
   const [overdueExpandedMob, setOverdueExpandedMob] = useState(true);
   const [rowMenuId, setRowMenuId] = useState<string | null>(null);
+
+  const prevDateRef = useRef(selectedDate);
+  const dateDirRef = useRef<'none' | 'left' | 'right'>('none');
+  if (prevDateRef.current !== selectedDate) {
+    dateDirRef.current = selectedDate > prevDateRef.current ? 'right' : 'left';
+    prevDateRef.current = selectedDate;
+  }
+  const dateAnimClass =
+    dateDirRef.current === 'right'
+      ? 'animate-tab-from-right'
+      : dateDirRef.current === 'left'
+      ? 'animate-tab-from-left'
+      : '';
+
+  const daySwipe = useHorizontalSwipe({
+    onSwipeLeft: () => onSelectDate(addDaysISO(selectedDate, 1)),
+    onSwipeRight: () => onSelectDate(addDaysISO(selectedDate, -1)),
+    enabled: true,
+  });
 
   const { weekday, dayMonth } = formatRussianHeaderDate(selectedDate);
   const weekDates = useMemo(() => getWeekDatesStartingMonday(selectedDate), [selectedDate]);
@@ -349,7 +369,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <span
                 className={`w-[22px] h-[22px] rounded-full border-[1.5px] flex items-center justify-center transition-colors ${
                   t.done
-                    ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                    ? 'bg-[var(--ok)] border-[var(--ok)] text-white animate-check-pop'
                     : 'border-[var(--ctrl-border)] bg-transparent'
                 }`}
               >
@@ -443,7 +463,14 @@ export const TodayView: React.FC<TodayViewProps> = ({
   return (
     <div className="xl:grid xl:grid-cols-[minmax(0,1fr)_372px] xl:gap-0 xl:h-full xl:min-h-0">
       {/* CENTER: Flexible Day Workspace */}
-      <div className="min-w-0 xl:overflow-y-auto px-0 xl:pr-8 pt-1 lg:pt-0 pb-6 xl:pb-10 space-y-4 sm:space-y-5">
+      <div
+        {...daySwipe.handlers}
+        style={{
+          transform: daySwipe.offsetX ? `translate3d(${daySwipe.offsetX}px, 0, 0)` : undefined,
+          transition: daySwipe.isDragging ? 'none' : 'transform 220ms var(--ease-ios)',
+        }}
+        className="min-w-0 xl:overflow-y-auto px-0 xl:pr-8 pt-1 lg:pt-0 pb-6 xl:pb-10 space-y-4 sm:space-y-5"
+      >
         {/* Header with grouped date navigation + separate Evening Check-In button */}
         <header className="flex items-center justify-between gap-3">
           <div className="min-w-0">
@@ -666,6 +693,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
         )}
 
         {/* Hero Current Task / Focus Session / Next Event */}
+        <div key={selectedDate} className={`space-y-4 sm:space-y-5 ${dateAnimClass}`}>
         <NowBanner
           selectedDate={selectedDate}
           isToday={isToday}
@@ -1069,6 +1097,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </section>
           )}
         </div>
+        </div>
       </div>
 
       {/* DESKTOP RIGHT PANEL (>= 1280px): Summary OR Editor OR Data Status */}
@@ -1110,9 +1139,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         className="min-h-[36px] min-w-[30px] flex items-center justify-center shrink-0"
                       >
                         <span
-                          className={`w-[20px] h-[20px] rounded-full border-[1.5px] flex items-center justify-center ${
+                          className={`w-[20px] h-[20px] rounded-full border-[1.5px] flex items-center justify-center transition-colors ${
                             t.done
-                              ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                              ? 'bg-[var(--ok)] border-[var(--ok)] text-white animate-check-pop'
                               : 'border-[var(--ctrl-border)]'
                           }`}
                         >

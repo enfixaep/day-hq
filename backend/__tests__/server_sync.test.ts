@@ -1158,4 +1158,47 @@ describe('Code.gs server sync, iCloud diff queue, bot, and calendar parsing', ()
     expect(env.geminiCalls).toHaveLength(1);
     expect(env.getState().tasks.some((t: { title: string }) => t.title === 'Исправить отметки разреза')).toBe(true);
   });
+
+  it('parseIcs16Days defaults to 62-day horizon (+24d and +60d included, +65d excluded) and honors explicit daysAheadOverride', () => {
+    const env = createGasEnv();
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:gas-plus-23',
+      'DTSTART:20270125T100000',
+      'DTEND:20270125T113000',
+      'SUMMARY:Экзамен 25 янв',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:gas-plus-24',
+      'DTSTART:20270126T140000',
+      'DTEND:20270126T153000',
+      'SUMMARY:Подача 26 янв',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:gas-plus-60',
+      'DTSTART:20270303T090000',
+      'DTEND:20270303T103000',
+      'SUMMARY:Пара на +60д',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:gas-plus-65',
+      'DTSTART:20270308T090000',
+      'DTEND:20270308T103000',
+      'SUMMARY:Пара за горизонтом +65д',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const defaultLessons: Array<{ date: string }> = env.ctx.parseIcs16Days(ics, '2027-01-02');
+    const dates = defaultLessons.map((l) => l.date);
+    expect(dates).toContain('2027-01-25');
+    expect(dates).toContain('2027-01-26');
+    expect(dates).toContain('2027-03-03');
+    expect(dates).not.toContain('2027-03-08');
+
+    const narrowLessons: Array<{ date: string }> = env.ctx.parseIcs16Days(ics, '2027-01-02', 16);
+    expect(narrowLessons).toHaveLength(0);
+  });
 });

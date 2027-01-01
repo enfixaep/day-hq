@@ -2,6 +2,8 @@ import { LessonBlock } from '../types';
 import { addDaysISO, parseLocalISO } from './dates';
 import { PLANNER_TZ_OFFSET_MINS } from '../core/contracts';
 
+export const DEFAULT_ICS_HORIZON_DAYS = 62;
+
 interface RawVEvent {
   uid: string;
   summary: string;
@@ -276,7 +278,7 @@ function emitIntervalSegments(
 export function parseICSLessons(
   icsText: string,
   windowStartIso: string,
-  daysAhead = 16
+  daysAhead = DEFAULT_ICS_HORIZON_DAYS
 ): LessonBlock[] {
   if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) return [];
 

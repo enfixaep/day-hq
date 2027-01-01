@@ -30,6 +30,7 @@ import {
 } from './lib/viewHelpers';
 import { useHQStore } from './hooks/useHQStore';
 import { useFocusTimer } from './hooks/useFocusTimer';
+import { useHorizontalSwipe } from './hooks/useHorizontalSwipe';
 import { TodayView } from './components/TodayView';
 import { ScheduleView } from './components/ScheduleView';
 import { DeadlinesView } from './components/DeadlinesView';
@@ -52,6 +53,7 @@ import { ShortcutsHelpModal } from './components/ShortcutsHelpModal';
 import { BottomSheet } from './components/BottomSheet';
 
 type ActiveTab = 'today' | 'schedule' | 'deadlines' | 'inbox';
+const TAB_ORDER: ActiveTab[] = ['today', 'schedule', 'deadlines', 'inbox'];
 
 function useIsWideDesktop(): boolean {
   const [wide, setWide] = useState<boolean>(() =>
@@ -85,6 +87,45 @@ export const App: React.FC = () => {
   });
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
+  const prevTabRef = useRef<ActiveTab>('today');
+  const tabDirRef = useRef<'none' | 'left' | 'right'>('none');
+  if (prevTabRef.current !== activeTab) {
+    const prevIdx = TAB_ORDER.indexOf(prevTabRef.current);
+    const nextIdx = TAB_ORDER.indexOf(activeTab);
+    tabDirRef.current = nextIdx > prevIdx ? 'right' : nextIdx < prevIdx ? 'left' : 'none';
+    prevTabRef.current = activeTab;
+  }
+  const activeTabIdx = TAB_ORDER.indexOf(activeTab);
+  const tabAnimClass =
+    tabDirRef.current === 'right'
+      ? 'animate-tab-from-right'
+      : tabDirRef.current === 'left'
+      ? 'animate-tab-from-left'
+      : '';
+
+  // Smooth Toast enter/exit + swipe-to-dismiss
+  const [renderedToast, setRenderedToast] = useState(store.toast);
+  const [toastExiting, setToastExiting] = useState(false);
+  useEffect(() => {
+    if (store.toast) {
+      setRenderedToast(store.toast);
+      setToastExiting(false);
+      return;
+    }
+    if (!renderedToast) return;
+    setToastExiting(true);
+    const timer = window.setTimeout(() => {
+      setRenderedToast(null);
+      setToastExiting(false);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [store.toast, renderedToast]);
+
+  const toastSwipe = useHorizontalSwipe({
+    onSwipeLeft: store.dismissToast,
+    onSwipeRight: store.dismissToast,
+    enabled: Boolean(store.toast),
+  });
   const [selectedDate, setSelectedDate] = useState<string>(() => todayISO());
   const [calMonth, setCalMonth] = useState<{ year: number; month0: number }>(() => {
     const d = new Date();
@@ -885,6 +926,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          <div key={activeTab} className={tabAnimClass}>
           {activeTab === 'today' && (
             <TodayView
               selectedDate={selectedDate}
@@ -988,6 +1030,7 @@ export const App: React.FC = () => {
               />
             </>
           )}
+          </div>
         </main>
       </div>
 
@@ -1014,7 +1057,18 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        <nav aria-label="Навигация" className="max-w-lg mx-auto px-2 pt-0.5 grid grid-cols-4 gap-1">
+        <nav aria-label="Навигация" className="relative max-w-lg mx-auto px-2 pt-0.5 grid grid-cols-4 gap-1">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-2 top-0.5 bottom-0 grid grid-cols-4 gap-1"
+          >
+            <div
+              className="rounded-[10px] bg-[var(--accent-soft)] transition-transform duration-300 ease-[var(--ease-ios)]"
+              style={{
+                transform: `translate3d(calc(${activeTabIdx * 100}% + ${activeTabIdx * 4}px), 0, 0)`,
+              }}
+            />
+          </div>
           {navItems.map(({ id, shortLabel, badge, badgeAlert, Icon }) => {
             const active = activeTab === id;
             return (
@@ -1023,7 +1077,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => setActiveTab(id)}
                 aria-current={active ? 'page' : undefined}
-                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-[10px] transition-colors ${
+                className={`relative z-10 min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-[10px] transition-colors ${
                   active ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'
                 }`}
               >
@@ -1043,7 +1097,7 @@ export const App: React.FC = () => {
       </div>
 
       {/* Floating Undo / Info Toast (positioned cleanly ABOVE mobile capture dock + tab bar) */}
-      {store.toast && (
+      {(renderedToast || (store.toast && renderedToast)) && (
         <div
           className={`fixed bottom-[126px] lg:bottom-6 inset-x-0 z-50 px-4 pointer-events-none flex justify-center ${
             sidebarCollapsed ? 'lg:left-[68px]' : 'lg:left-[236px]'
@@ -1051,11 +1105,22 @@ export const App: React.FC = () => {
         >
           <div
             role="status"
-            className="pointer-events-auto max-w-md w-full rounded-[14px] bg-[var(--text)] text-[var(--bg-elevated)] pl-4 pr-1.5 py-1.5 shadow-pop flex items-center justify-between gap-2 text-[13.5px]"
+            {...toastSwipe.handlers}
+            style={{
+              transform: toastSwipe.offsetX
+                ? `translate3d(${toastSwipe.offsetX}px, 0, 0)`
+                : undefined,
+              transition: toastSwipe.isDragging
+                ? 'none'
+                : 'transform 220ms var(--ease-ios)',
+            }}
+            className={`pointer-events-auto max-w-md w-full rounded-[14px] bg-[var(--text)] text-[var(--bg-elevated)] pl-4 pr-1.5 py-1.5 shadow-pop flex items-center justify-between gap-2 text-[13.5px] ${
+              toastExiting ? 'animate-toast-out' : 'animate-toast-in'
+            }`}
           >
-            <span className="truncate py-2">{store.toast.message}</span>
+            <span className="truncate py-2">{renderedToast.message}</span>
             <div className="flex items-center gap-1 shrink-0">
-              {store.toast.canUndo && (
+              {renderedToast.canUndo && (
                 <button
                   type="button"
                   onClick={store.undoLast}

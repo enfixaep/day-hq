@@ -15,13 +15,14 @@ const CONFIG_FILE_ID = 'PASTE_YOUR_SERVER_CONFIG_FILE_ID_HERE';
 const TIMEZONE = 'Asia/Qyzylorda'; // Караганда (UTC+5)
 const TZ_OFFSET_MINS = 300;        // UTC+5 без перехода на летнее время
 const ICS_CACHE_SECONDS = 900;     // 15 минут
+const ICS_HORIZON_DAYS = 62;       // 2 месяца вперёд
 const ICS_WARM_WINDOW_MS = 60 * 60 * 1000; // 60 минут для тёплого pull
 const STATE_CACHE_KEY = 'hq_state_v1';
 const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-rc2';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-rc3';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -7301,7 +7302,7 @@ function parseIcs16Days(icsText, windowStartOverride, daysAheadOverride) {
 
   const now = windowStartOverride ? parseIsoLocalDay(windowStartOverride) : new Date();
   const winStartIso = windowStartOverride || fmtISO(now);
-  const spanDays = typeof daysAheadOverride === 'number' ? daysAheadOverride : 16;
+  const spanDays = typeof daysAheadOverride === 'number' ? daysAheadOverride : ICS_HORIZON_DAYS;
   const winEndIso = addDaysIsoUtcGas(winStartIso, spanDays);
   const winStartMinus1Parts = addDaysIsoUtcGas(winStartIso, -1).split('-');
   const winStartMinus1 = new Date(Date.UTC(Number(winStartMinus1Parts[0]), Number(winStartMinus1Parts[1]) - 1, Number(winStartMinus1Parts[2])));

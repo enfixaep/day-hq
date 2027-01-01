@@ -290,7 +290,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       const count = onImportIcsFile(String(reader.result || ''));
-      setSavedNotice(`Импортировано пар на 14 дней: ${count}`);
+      setSavedNotice(`Импортировано событий на 2 месяца: ${count}`);
       setTimeout(() => setSavedNotice(null), 3500);
     };
     reader.readAsText(file);

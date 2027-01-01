@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -29,6 +29,8 @@ import {
   getWeekDatesStartingMonday,
 } from '../lib/viewHelpers';
 import { BottomSheet } from './BottomSheet';
+import { SegmentedControl } from './SegmentedControl';
+import { useHorizontalSwipe } from '../hooks/useHorizontalSwipe';
 
 const TAGS: TaskTag[] = ['Учёба', 'Быт', 'Зал', 'Личное'];
 const GRID_START_HOUR = 8;
@@ -109,6 +111,25 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [showFreeWindows, setShowFreeWindows] = useState(true);
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
   const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
+
+  const prevDateRef = useRef(selectedDate);
+  const dateDirRef = useRef<'none' | 'left' | 'right'>('none');
+  if (prevDateRef.current !== selectedDate) {
+    dateDirRef.current = selectedDate > prevDateRef.current ? 'right' : 'left';
+    prevDateRef.current = selectedDate;
+  }
+  const dateAnimClass =
+    dateDirRef.current === 'right'
+      ? 'animate-tab-from-right'
+      : dateDirRef.current === 'left'
+      ? 'animate-tab-from-left'
+      : '';
+
+  const daySwipe = useHorizontalSwipe({
+    onSwipeLeft: () => onSelectDate(addDaysISO(selectedDate, 1)),
+    onSwipeRight: () => onSelectDate(addDaysISO(selectedDate, -1)),
+    enabled: viewMode === 'day',
+  });
 
   // Add fixed calendar event sheet
   const [eventSheetOpen, setEventSheetOpen] = useState(false);
@@ -374,32 +395,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="hidden md:inline-flex rounded-[10px] bg-[var(--bg-subtle)] p-[3px] gap-0.5">
-            <button
-              type="button"
-              aria-pressed={viewMode === 'day'}
-              onClick={() => setViewMode('day')}
-              className={`min-h-[32px] px-3 rounded-[8px] text-[13px] font-medium transition-colors ${
-                viewMode === 'day'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
-                  : 'text-[var(--text-secondary)]'
-              }`}
-            >
-              День
-            </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === 'week'}
-              onClick={() => setViewMode('week')}
-              className={`min-h-[32px] px-3 rounded-[8px] text-[13px] font-medium transition-colors ${
-                viewMode === 'week'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
-                  : 'text-[var(--text-secondary)]'
-              }`}
-            >
-              Неделя
-            </button>
-          </div>
+          <SegmentedControl
+            ariaLabel="Режим расписания"
+            size="sm"
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: 'day', label: 'День' },
+              { value: 'week', label: 'Неделя' },
+            ]}
+            className="hidden md:inline-grid"
+          />
 
           <div className="inline-flex items-center gap-0.5">
             <button
@@ -705,7 +711,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         </section>
       ) : (
         /* DAY VIEW (Mobile + Desktop) */
-        <section className="space-y-4">
+        <section
+          key={selectedDate}
+          {...daySwipe.handlers}
+          style={{
+            transform: daySwipe.offsetX ? `translate3d(${daySwipe.offsetX}px, 0, 0)` : undefined,
+            transition: daySwipe.isDragging ? 'none' : 'transform 220ms var(--ease-ios)',
+          }}
+          className={`space-y-4 ${dateAnimClass}`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 text-[13.5px] text-[var(--text-secondary)] tabular-nums">
             <span>
               Событий: {formatDurationRu(stats.calMins)} · Задач: {formatDurationRu(stats.taskMins)} · Свободно:{' '}
@@ -834,9 +848,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         className="min-h-[44px] min-w-[34px] -mx-1 flex items-center justify-center rounded-full"
                       >
                         <span
-                          className={`w-[22px] h-[22px] rounded-full border-[1.5px] flex items-center justify-center ${
+                          className={`w-[22px] h-[22px] rounded-full border-[1.5px] flex items-center justify-center transition-colors ${
                             t.done
-                              ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                              ? 'bg-[var(--ok)] border-[var(--ok)] text-white animate-check-pop'
                               : 'border-[var(--ctrl-border)]'
                           }`}
                         >

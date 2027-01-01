@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseICSLessons } from '../ics';
+import { DEFAULT_ICS_HORIZON_DAYS, parseICSLessons } from '../ics';
 import {
   compute14DayWorkload,
   computeDayRealism,
@@ -42,6 +42,49 @@ describe('RFC 5545 iCloud .ics parser', () => {
     expect(lessons[0].startTime).toBe('09:00');
     expect(lessons[0].endTime).toBe('10:30');
     expect(lessons[0].location).toBe('Ауд. 304');
+  });
+
+  it('defaults to 62-day horizon (captures +24d and +60d, excludes +65d) while preserving explicit daysAhead overrides', () => {
+    expect(DEFAULT_ICS_HORIZON_DAYS).toBe(62);
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-plus-23',
+      'DTSTART:20270125T100000',
+      'DTEND:20270125T113000',
+      'SUMMARY:Экзамен 25 янв',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-plus-24',
+      'DTSTART:20270126T140000',
+      'DTEND:20270126T153000',
+      'SUMMARY:Подача 26 янв',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-plus-60',
+      'DTSTART:20270303T090000',
+      'DTEND:20270303T103000',
+      'SUMMARY:Пара на +60д',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-plus-65',
+      'DTSTART:20270308T090000',
+      'DTEND:20270308T103000',
+      'SUMMARY:Пара за горизонтом +65д',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const defaultLessons = parseICSLessons(ics, '2027-01-02');
+    const defaultDates = defaultLessons.map((l) => l.date);
+    expect(defaultDates).toContain('2027-01-25');
+    expect(defaultDates).toContain('2027-01-26');
+    expect(defaultDates).toContain('2027-03-03');
+    expect(defaultDates).not.toContain('2027-03-08');
+
+    const narrowLessons = parseICSLessons(ics, '2027-01-02', 16);
+    expect(narrowLessons).toHaveLength(0);
   });
 });
 

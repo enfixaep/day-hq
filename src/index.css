@@ -29,6 +29,9 @@
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
   --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.06);
   --backdrop: rgba(0, 0, 0, 0.30);
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-ios-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
   color-scheme: light;
 }
 
@@ -163,23 +166,34 @@ select:focus-visible {
 
 @keyframes sheetUp {
   from {
-    transform: translateY(100%);
-    opacity: 0.72;
+    transform: translate3d(0, 100%, 0);
+    opacity: 0.9;
   }
   to {
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
     opacity: 1;
+  }
+}
+
+@keyframes sheetDown {
+  from {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+  }
+  to {
+    transform: translate3d(0, 100%, 0);
+    opacity: 0.9;
   }
 }
 
 @keyframes panelIn {
   from {
     opacity: 0;
-    transform: translateX(12px);
+    transform: translate3d(12px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -192,26 +206,156 @@ select:focus-visible {
   }
 }
 
+@keyframes fadeOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes tabFromRight {
+  from {
+    opacity: 0;
+    transform: translate3d(20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes tabFromLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toastOut {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.96);
+  }
+}
+
+@keyframes checkPop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.18);
+  }
+  75% {
+    transform: scale(0.94);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes habitPop {
+  0% {
+    transform: scale(0.92);
+  }
+  55% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
 .animate-sheet-up {
-  animation: sheetUp 0.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: sheetUp 260ms var(--ease-ios) forwards;
+}
+
+.animate-sheet-down {
+  animation: sheetDown 200ms var(--ease-ios) forwards;
 }
 
 .animate-panel-in {
-  animation: panelIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: panelIn 200ms var(--ease-ios-out) forwards;
 }
 
 .animate-fade-in {
-  animation: fadeIn 0.15s ease-out forwards;
+  animation: fadeIn 180ms var(--ease-ios-out) forwards;
+}
+
+.animate-fade-out {
+  animation: fadeOut 180ms var(--ease-ios-out) forwards;
+}
+
+.animate-tab-from-right {
+  animation: tabFromRight 220ms var(--ease-ios) forwards;
+}
+
+.animate-tab-from-left {
+  animation: tabFromLeft 220ms var(--ease-ios) forwards;
+}
+
+.animate-tab-fade {
+  animation: fadeIn 160ms var(--ease-ios-out) forwards;
+}
+
+.animate-toast-in {
+  animation: toastIn 220ms var(--ease-spring) forwards;
+}
+
+.animate-toast-out {
+  animation: toastOut 160ms var(--ease-ios-out) forwards;
+}
+
+.animate-check-pop {
+  animation: checkPop 240ms var(--ease-spring);
+}
+
+.animate-habit-pop {
+  animation: habitPop 220ms var(--ease-spring);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  html,
+  body {
     scroll-behavior: auto !important;
+  }
+
+  .animate-sheet-up,
+  .animate-panel-in,
+  .animate-tab-from-right,
+  .animate-tab-from-left,
+  .animate-toast-in {
+    animation: fadeIn 120ms ease-out forwards !important;
+  }
+
+  .animate-sheet-down,
+  .animate-toast-out {
+    animation: fadeOut 120ms ease-out forwards !important;
+  }
+
+  .animate-check-pop,
+  .animate-habit-pop {
+    animation: none !important;
   }
 }
 
