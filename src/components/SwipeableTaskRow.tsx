@@ -8,8 +8,9 @@ interface SwipeableTaskRowProps {
   children: React.ReactNode;
 }
 
-const COMMIT_THRESHOLD = 64;
-const MAX_OFFSET = 88;
+const COMMIT_THRESHOLD = 68;
+const MAX_OFFSET = 92;
+const EDGE_GUARD_PX = 24;
 
 export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
   done,
@@ -19,18 +20,26 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
 }) => {
   const [offsetX, setOffsetX] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const startRef = useRef<{ x: number; y: number; locked: 'h' | 'v' | null } | null>(null);
+  const startRef = useRef<{ x: number; y: number; locked: 'h' | 'v' | null; active: boolean } | null>(null);
+
+  const cancelDrag = () => {
+    startRef.current = null;
+    setDragging(false);
+    setOffsetX(0);
+  };
 
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.touches[0];
     if (!t) return;
-    startRef.current = { x: t.clientX, y: t.clientY, locked: null };
+    // Do not hijack iOS system edge back-swipe gesture
+    if (t.clientX <= EDGE_GUARD_PX) return;
+    startRef.current = { x: t.clientX, y: t.clientY, locked: null, active: true };
   };
 
   const onTouchMove = (e: React.TouchEvent) => {
     const st = startRef.current;
     const t = e.touches[0];
-    if (!st || !t) return;
+    if (!st || !st.active || !t) return;
     const dx = t.clientX - st.x;
     const dy = t.clientY - st.y;
 
@@ -38,6 +47,7 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
       if (Math.abs(dy) > Math.abs(dx)) {
         st.locked = 'v';
+        st.active = false;
         return;
       }
       st.locked = 'h';
@@ -51,40 +61,36 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
   };
 
   const onTouchEnd = () => {
+    const st = startRef.current;
     const dx = offsetX;
-    startRef.current = null;
-    setDragging(false);
-    setOffsetX(0);
+    if (!st || st.locked !== 'h') {
+      cancelDrag();
+      return;
+    }
+    cancelDrag();
 
     if (dx >= COMMIT_THRESHOLD) {
       try {
         navigator.vibrate?.(10);
       } catch {
-        // ignore
+        // optional haptics
       }
       onComplete();
     } else if (!done && dx <= -COMMIT_THRESHOLD) {
       try {
         navigator.vibrate?.(10);
       } catch {
-        // ignore
+        // optional haptics
       }
       onDeferTomorrow();
     }
   };
 
-  const onTouchCancel = () => {
-    startRef.current = null;
-    setDragging(false);
-    setOffsetX(0);
-  };
-
-  const showRight = offsetX > 12;
-  const showLeft = offsetX < -12 && !done;
+  const showRight = offsetX > 14;
+  const showLeft = offsetX < -14 && !done;
 
   return (
-    <div className="relative overflow-hidden rounded-2xl">
-      {/* Swipe background actions */}
+    <div className="relative overflow-hidden rounded-[12px]">
       <div
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 flex items-center justify-between px-4 transition-opacity duration-150 ${
@@ -95,22 +101,22 @@ export const SwipeableTaskRow: React.FC<SwipeableTaskRowProps> = ({
             : 'opacity-0'
         }`}
       >
-        <span className="flex items-center gap-1.5 text-[13px] font-medium">
+        <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
           <Check className="w-4 h-4" strokeWidth={2} />
           {done ? 'Вернуть' : 'Готово'}
         </span>
-        <span className="flex items-center gap-1.5 text-[13px] font-medium">
+        <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
           На завтра
           <ArrowRight className="w-4 h-4" strokeWidth={2} />
         </span>
       </div>
 
-      {/* Foreground card */}
       <div
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        onTouchCancel={onTouchCancel}
+        onTouchCancel={cancelDrag}
+        onPointerCancel={cancelDrag}
         style={{ transform: offsetX ? `translate3d(${offsetX}px, 0, 0)` : undefined }}
         className={dragging ? '' : 'transition-transform duration-200 ease-out'}
       >

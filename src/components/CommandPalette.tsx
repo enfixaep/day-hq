@@ -4,6 +4,7 @@ import {
   CalendarRange,
   CheckCircle2,
   Inbox,
+  Keyboard,
   Moon,
   Plus,
   RefreshCw,
@@ -30,6 +31,8 @@ interface CommandPaletteProps {
   onOpenEveningCheckIn: () => void;
   onSyncNow: () => void;
   onOpenSettings: () => void;
+  onOpenShortcutsHelp?: () => void;
+  onOpenQuickCapture?: () => void;
   onToggleTheme: () => void;
 }
 
@@ -46,6 +49,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenEveningCheckIn,
   onSyncNow,
   onOpenSettings,
+  onOpenShortcutsHelp,
+  onOpenQuickCapture,
   onToggleTheme,
 }) => {
   const [query, setQuery] = useState('');
@@ -61,8 +66,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'nav-schedule', label: 'Перейти: Расписание', hotkey: '2', Icon: CalendarDays, run: () => onNavigate('schedule') },
       { id: 'nav-deadlines', label: 'Перейти: Дедлайны и учёба', hotkey: '3', Icon: CalendarRange, run: () => onNavigate('deadlines') },
       { id: 'nav-inbox', label: 'Перейти: Входящие и память', hotkey: '4', Icon: Inbox, run: () => onNavigate('inbox') },
+      ...(onOpenQuickCapture
+        ? [{ id: 'new-capture', label: 'Новая запись', hotkey: 'N', Icon: Plus, run: onOpenQuickCapture }]
+        : []),
       { id: 'evening', label: 'Открыть «Итог дня»', Icon: Moon, run: onOpenEveningCheckIn },
       { id: 'settings', label: 'Открыть настройки', Icon: Settings, run: onOpenSettings },
+      ...(onOpenShortcutsHelp
+        ? [{ id: 'help-keys', label: 'Горячие клавиши', hotkey: '?', Icon: Keyboard, run: onOpenShortcutsHelp }]
+        : []),
       {
         id: 'theme',
         label: isDark ? 'Переключить на светлую тему' : 'Переключить на тёмную тему',
@@ -71,7 +82,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     ];
     if (hasCloudConfig) {
-      list.splice(5, 0, {
+      const insertAt = list.findIndex((i) => i.id === 'settings');
+      list.splice(insertAt >= 0 ? insertAt : 5, 0, {
         id: 'sync',
         label: 'Синхронизировать с облаком',
         hotkey: 'R',
@@ -80,7 +92,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
     return list;
-  }, [hasCloudConfig, isDark, onNavigate, onOpenEveningCheckIn, onOpenSettings, onSyncNow, onToggleTheme]);
+  }, [
+    hasCloudConfig,
+    isDark,
+    onNavigate,
+    onOpenEveningCheckIn,
+    onOpenQuickCapture,
+    onOpenSettings,
+    onOpenShortcutsHelp,
+    onSyncNow,
+    onToggleTheme,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -197,7 +219,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         aria-modal="true"
         aria-label="Быстрая команда"
         tabIndex={-1}
-        className="w-full max-w-lg rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl overflow-hidden focus:outline-none"
+        className="w-full max-w-lg rounded-[18px] border border-[var(--border)] bg-[var(--bg-elevated)] shadow-pop overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -214,10 +236,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <button
             type="button"
             onClick={() => setAutoPlace((v) => !v)}
-            title="Tab — переключить режим"
-            className="px-2 py-1 rounded-lg bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] shrink-0"
+            title="Переключить назначение"
+            className="min-h-[32px] px-2.5 py-1 rounded-[8px] bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] shrink-0"
           >
-            {autoPlace ? 'Авторазбор' : 'Входящие'}
+            {autoPlace ? 'В план' : 'Во входящие'}
           </button>
         </div>
 

@@ -1,44 +1,65 @@
 @import "tailwindcss";
 
+/* Day HQ B.1 — Apple-inspired semantic design tokens (WCAG AA >= 4.5:1 text, >= 3:1 controls) */
 :root {
-  --bg: #F7F6F3;
+  --bg: #FAFAF9;
   --bg-elevated: #FFFFFF;
-  --bg-subtle: #EFECE6;
-  --bg-muted: #E6E2DA;
-  --border: rgba(28, 28, 30, 0.09);
-  --border-strong: rgba(28, 28, 30, 0.16);
-  --text: #1C1C1E;
-  --text-secondary: #5C5A55;
-  --text-tertiary: #8A867E;
-  --accent: #355C7D;
-  --accent-soft: rgba(53, 92, 125, 0.11);
-  --terra: #B2563C;
-  --terra-soft: rgba(178, 86, 60, 0.12);
-  --ok: #346E50;
-  --ok-soft: rgba(52, 110, 80, 0.12);
-  --warn: #A86F24;
-  --warn-soft: rgba(168, 111, 36, 0.13);
+  --bg-sidebar: #F3F3F5;
+  --bg-subtle: #F2F2F4;
+  --bg-muted: #E5E5EA;
+  --border: rgba(29, 29, 31, 0.08);
+  --border-strong: rgba(29, 29, 31, 0.14);
+  --ctrl-border: #86868B;
+  --text: #1D1D1F;
+  --text-secondary: #636366;
+  --text-tertiary: #6E6E73;
+  --accent: #2864B7;
+  --accent-soft: rgba(40, 100, 183, 0.10);
+  --accent-ink: #FFFFFF;
+  --terra: #C73630;
+  --terra-soft: rgba(199, 54, 48, 0.10);
+  --ok: #287849;
+  --ok-soft: rgba(40, 120, 73, 0.11);
+  --warn: #945B10;
+  --warn-soft: rgba(148, 91, 16, 0.11);
+  --primary-bg: #1D1D1F;
+  --primary-fg: #FFFFFF;
+  --glass-bg: rgba(250, 250, 249, 0.86);
+  --glass-bar: rgba(255, 255, 255, 0.88);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
+  --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  --backdrop: rgba(0, 0, 0, 0.30);
   color-scheme: light;
 }
 
 .dark {
-  --bg: #121212;
-  --bg-elevated: #1B1B1D;
-  --bg-subtle: #242427;
-  --bg-muted: #2E2E32;
-  --border: rgba(242, 240, 235, 0.09);
-  --border-strong: rgba(242, 240, 235, 0.17);
-  --text: #F2F0EB;
-  --text-secondary: #A6A39B;
-  --text-tertiary: #75726B;
-  --accent: #73A2CA;
-  --accent-soft: rgba(115, 162, 202, 0.16);
-  --terra: #D98167;
-  --terra-soft: rgba(217, 129, 103, 0.16);
-  --ok: #5FA982;
-  --ok-soft: rgba(95, 169, 130, 0.16);
-  --warn: #DBA052;
-  --warn-soft: rgba(219, 160, 82, 0.16);
+  --bg: #111113;
+  --bg-elevated: #1C1C1E;
+  --bg-sidebar: #18181B;
+  --bg-subtle: #262629;
+  --bg-muted: #323236;
+  --border: rgba(245, 245, 247, 0.09);
+  --border-strong: rgba(245, 245, 247, 0.16);
+  --ctrl-border: #6C6C70;
+  --text: #F5F5F7;
+  --text-secondary: #AEAEB2;
+  --text-tertiary: #98989D;
+  --accent: #64A5FF;
+  --accent-soft: rgba(100, 165, 255, 0.16);
+  --accent-ink: #091322;
+  --terra: #FF6961;
+  --terra-soft: rgba(255, 105, 97, 0.16);
+  --ok: #43C977;
+  --ok-soft: rgba(67, 201, 119, 0.16);
+  --warn: #F2B24C;
+  --warn-soft: rgba(242, 178, 76, 0.16);
+  --primary-bg: #F5F5F7;
+  --primary-fg: #111113;
+  --glass-bg: rgba(17, 17, 19, 0.86);
+  --glass-bar: rgba(28, 28, 30, 0.88);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.32), 0 10px 28px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --backdrop: rgba(0, 0, 0, 0.58);
   color-scheme: dark;
 }
 
@@ -53,7 +74,7 @@ body {
   padding: 0;
   background-color: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   overscroll-behavior-y: none;
 }
@@ -62,8 +83,16 @@ body {
 input,
 textarea,
 select {
-  font-size: 16px !important;
+  font-size: 16px;
   caret-color: var(--accent);
+}
+
+@media (max-width: 1023px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
 }
 
 ::selection {
@@ -108,8 +137,16 @@ select:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.shadow-card {
+  box-shadow: var(--shadow-card);
+}
+
+.shadow-pop {
+  box-shadow: var(--shadow-pop);
+}
+
 .safe-top {
-  padding-top: max(12px, env(safe-area-inset-top));
+  padding-top: max(10px, env(safe-area-inset-top));
 }
 
 .safe-bottom-nav {
@@ -117,7 +154,7 @@ select:focus-visible {
 }
 
 .safe-sheet-bottom {
-  padding-bottom: max(20px, env(safe-area-inset-bottom));
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
 
 .sheet-scroll {
@@ -127,11 +164,22 @@ select:focus-visible {
 @keyframes sheetUp {
   from {
     transform: translateY(100%);
-    opacity: 0.7;
+    opacity: 0.72;
   }
   to {
     transform: translateY(0);
     opacity: 1;
+  }
+}
+
+@keyframes panelIn {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
   }
 }
 
@@ -145,11 +193,15 @@ select:focus-visible {
 }
 
 .animate-sheet-up {
-  animation: sheetUp 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: sheetUp 0.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-panel-in {
+  animation: panelIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .animate-fade-in {
-  animation: fadeIn 0.16s ease-out forwards;
+  animation: fadeIn 0.15s ease-out forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -163,7 +215,6 @@ select:focus-visible {
   }
 }
 
-/* Hide scrollbars cleanly for horizontal strips */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }

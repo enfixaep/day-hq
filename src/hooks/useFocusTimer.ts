@@ -12,7 +12,9 @@ export interface FocusTimerController {
   hasActiveSession: boolean;
   toggleForTask: (taskId: string, taskTitle: string) => void;
   toggleCurrent: () => void;
+  selectPreset: (mins: FocusPresetMins) => void;
   reset: (mins?: FocusPresetMins) => void;
+  finishEarly: () => void;
   clearSession: () => void;
 }
 
@@ -258,6 +260,45 @@ export function useFocusTimer(
     toggleForTask(activeTaskId, activeTaskTitle);
   }, [activeTaskId, activeTaskTitle, toggleForTask]);
 
+  const selectPreset = useCallback(
+    (mins: FocusPresetMins) => {
+      const isMidSession =
+        running ||
+        (activeTaskIdRef.current !== null &&
+          remainingSec > 0 &&
+          remainingSec < presetMinsRef.current * 60);
+      setPresetMins(mins);
+      if (!isMidSession) {
+        sessionIdRef.current = genSessionId();
+        endTimestampRef.current = null;
+        setRemainingSec(mins * 60);
+        setFocusDoneBanner(false);
+        persistState(false, mins * 60, null, activeTaskIdRef.current, activeTaskTitleRef.current, mins);
+      } else {
+        // Never reset a running or paused session when changing the preset choice
+        persistState(running, remainingSec, endTimestampRef.current, activeTaskIdRef.current, activeTaskTitleRef.current, mins);
+      }
+    },
+    [running, remainingSec, persistState]
+  );
+
+  const finishEarly = useCallback(() => {
+    const sid = sessionIdRef.current;
+    const elapsedSec = Math.max(0, presetMinsRef.current * 60 - remainingSec);
+    const creditMins = elapsedSec >= 60 ? Math.max(1, Math.round(elapsedSec / 60)) : 0;
+    const tid = activeTaskIdRef.current;
+    endTimestampRef.current = null;
+    setRunning(false);
+    setRemainingSec(presetMinsRef.current * 60);
+    setActiveTaskId(null);
+    setActiveTaskTitle('');
+    setFocusDoneBanner(false);
+    savePersistedFocusSession(null);
+    if (creditMins > 0 && !hasCreditedSession(sid) && markSessionCredited(sid)) {
+      onFocusCompleted(tid, creditMins);
+    }
+  }, [remainingSec, onFocusCompleted]);
+
   const reset = useCallback(
     (mins: FocusPresetMins = presetMins) => {
       sessionIdRef.current = genSessionId();
@@ -295,7 +336,9 @@ export function useFocusTimer(
     hasActiveSession,
     toggleForTask,
     toggleCurrent,
+    selectPreset,
     reset,
+    finishEarly,
     clearSession,
   };
 }

@@ -181,6 +181,7 @@ export function useHQStore() {
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => initialRecordRef.current!.lastSyncedAt);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [deadLetterIcloudCount, setDeadLetterIcloudCount] = useState<number>(0);
   const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
   const [optimisticItems, setOptimisticItems] = useState<OptimisticQuickEntry[]>([]);
 
@@ -1002,6 +1003,7 @@ export function useHQStore() {
           }
           if (typeof resp.deadLetterIcloudCount === 'number') {
             deadLetterIcloudCountRef.current = resp.deadLetterIcloudCount;
+            setDeadLetterIcloudCount(resp.deadLetterIcloudCount);
           }
           if (resp.unchanged === true) {
             if (typeof resp.revision === 'number') {
@@ -1633,20 +1635,52 @@ export function useHQStore() {
   }, [mutate, showToast]);
 
   const deferTaskIdsToTomorrow = useCallback(
-    (taskIds: string[]) => {
-      if (!taskIds.length) return;
+    (
+      taskIds: string[]
+    ): { movedIds: string[]; failedIds: string[]; skippedIds: string[] } => {
+      const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)));
+      if (!uniqueIds.length) {
+        return { movedIds: [], failedIds: [], skippedIds: [] };
+      }
       const tomorrow = addDaysISO(todayISO(), 1);
       const nowIso = new Date().toISOString();
-      let moved = 0;
+      const movedIds: string[] = [];
+      const failedIds: string[] = [];
+      const skippedIds: string[] = [];
       mutate((prev) => {
+        const taskMap = new Map(prev.tasks.map((t) => [t.id, t]));
+        const eligibleIds: string[] = [];
+        for (const id of uniqueIds) {
+          const t = taskMap.get(id);
+          if (!t || t.done || t.date >= tomorrow) {
+            skippedIds.push(id);
+            continue;
+          }
+          eligibleIds.push(id);
+        }
+        if (eligibleIds.length === 0) return prev;
         const allCal = getUnifiedCalendarEvents(prev);
-        const res = planBatchDeferral(taskIds, tomorrow, allCal, prev.tasks, nowIso);
-        moved = res.movedCount;
+        const res = planBatchDeferral(eligibleIds, tomorrow, allCal, prev.tasks, nowIso);
+        const nextMap = new Map(res.tasks.map((t) => [t.id, t]));
+        for (const id of eligibleIds) {
+          const before = taskMap.get(id);
+          const after = nextMap.get(id);
+          if (before && after && after.date !== before.date) {
+            movedIds.push(id);
+          } else {
+            failedIds.push(id);
+          }
+        }
         return { ...prev, tasks: res.tasks };
       });
-      if (moved > 0) {
-        showToast(`Разгружено на завтра: ${moved}`);
+      if (movedIds.length > 0 && failedIds.length === 0) {
+        showToast(`Перенесено на завтра: ${movedIds.length}`);
+      } else if (movedIds.length > 0 && failedIds.length > 0) {
+        showToast(`Перенесено: ${movedIds.length}, не удалось: ${failedIds.length}`);
+      } else if (failedIds.length > 0) {
+        showToast('Нет свободных слотов на ближайшие 7 дней');
       }
+      return { movedIds, failedIds, skippedIds };
     },
     [mutate, showToast]
   );
@@ -2491,6 +2525,10 @@ export function useHQStore() {
         const res = await retryCloudIcloudFailed(cfg, uids);
         if (res.ok) {
           const n = res.retriedCount ?? 0;
+          if (typeof res.deadLetterCount === 'number') {
+            deadLetterIcloudCountRef.current = res.deadLetterCount;
+            setDeadLetterIcloudCount(res.deadLetterCount);
+          }
           showToast(
             n > 0 ? `Повторено операций iCloud: ${n}` : 'Нет отложенных операций iCloud'
           );
@@ -2518,6 +2556,7 @@ export function useHQStore() {
     lastSyncedAt,
     syncError,
     pendingOpsCount,
+    deadLetterIcloudCount,
     conflicts,
     storageError,
     diagnostics,

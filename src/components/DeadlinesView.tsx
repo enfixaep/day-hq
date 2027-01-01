@@ -75,7 +75,10 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
 }) => {
   const today = todayISO();
   const [selectedDate, setSelectedDate] = useState<string>(today);
-  const [expandedId, setExpandedId] = useState<string | null>(deadlines[0]?.id ?? null);
+  const [expandedId, setExpandedId] = useState<string | null>(
+    deadlines.find((d) => !d.done)?.id ?? deadlines[0]?.id ?? null
+  );
+  const [closedOpen, setClosedOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
 
   // Add form state
@@ -91,6 +94,216 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
   );
 
   const selectedDayInfo = workload.find((w) => w.date === selectedDate) || workload[0];
+
+  const { overdueDeadlines, upcomingDeadlines, closedDeadlines } = useMemo(() => {
+    const overdue: DeadlineItem[] = [];
+    const upcoming: DeadlineItem[] = [];
+    const closed: DeadlineItem[] = [];
+    for (const d of deadlines) {
+      if (d.done) {
+        closed.push(d);
+      } else if (daysUntil(today, d.dueDate) < 0) {
+        overdue.push(d);
+      } else {
+        upcoming.push(d);
+      }
+    }
+    const byDue = (a: DeadlineItem, b: DeadlineItem) => a.dueDate.localeCompare(b.dueDate);
+    return {
+      overdueDeadlines: overdue.sort(byDue),
+      upcomingDeadlines: upcoming.sort(byDue),
+      closedDeadlines: closed.sort(byDue),
+    };
+  }, [deadlines, today]);
+
+  const renderDeadlineCard = (dl: DeadlineItem) => {
+    const diff = daysUntil(today, dl.dueDate);
+    const dueLabel =
+      diff < 0
+        ? `просрочено (${Math.abs(diff)} дн.)`
+        : diff === 0
+        ? 'сегодня'
+        : diff === 1
+        ? 'завтра'
+        : `через ${diff} дн.`;
+    const subTotal = dl.subtasks.length;
+    const subDone = dl.subtasks.filter((s) => s.done).length;
+    const pct = subTotal > 0 ? Math.round((subDone / subTotal) * 100) : dl.done ? 100 : 0;
+    const isExpanded = expandedId === dl.id;
+
+    return (
+      <div
+        key={dl.id}
+        className={`rounded-[16px] border border-[var(--border)] bg-[var(--bg-elevated)] p-4 transition-opacity ${
+          dl.done ? 'opacity-65' : ''
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          <button
+            type="button"
+            onClick={() => onToggleDone(dl.id)}
+            aria-label={
+              dl.done
+                ? `Вернуть дедлайн «${dl.title}» в активные`
+                : `Отметить выполненным дедлайн «${dl.title}»`
+            }
+            aria-pressed={dl.done}
+            className="-m-2.5 min-h-[44px] min-w-[44px] shrink-0 flex items-center justify-center rounded-xl transition-colors"
+          >
+            <span
+              className={`h-[22px] w-[22px] rounded-full border-[1.5px] flex items-center justify-center ${
+                dl.done
+                  ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                  : 'border-[var(--ctrl-border)]'
+              }`}
+            >
+              {dl.done && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+            </span>
+          </button>
+
+          <div className="flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 mb-1">
+              <span
+                className={`px-2 py-0.5 rounded-[7px] text-[11.5px] font-medium ${
+                  SIZE_META[dl.size].badge
+                }`}
+              >
+                {SIZE_META[dl.size].label}
+              </span>
+              <span
+                className={`text-[12.5px] tabular-nums font-medium ${
+                  diff <= 2 && !dl.done
+                    ? 'text-[var(--terra)]'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {dl.dueDate} · {dueLabel}
+              </span>
+              {(dl.focusMinutes || 0) > 0 && (
+                <span className="tabular-nums px-2 py-0.5 rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent)] text-[11.5px] font-medium">
+                  Факт: {formatDurationRu(dl.focusMinutes || 0)}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setExpandedId(isExpanded ? null : dl.id)}
+              className="w-full text-left flex items-center justify-between gap-2 min-h-[36px]"
+            >
+              <div className="min-w-0">
+                <div
+                  className={`text-[15.5px] font-medium ${
+                    dl.done ? 'line-through text-[var(--text-tertiary)]' : 'text-[var(--text)]'
+                  }`}
+                >
+                  {dl.title}
+                </div>
+                {dl.subject && (
+                  <div className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+                    {dl.subject}
+                  </div>
+                )}
+              </div>
+              {isExpanded ? (
+                <ChevronUp className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
+              )}
+            </button>
+
+            {subTotal > 0 && (
+              <div className="mt-2.5 flex items-center gap-2.5">
+                <div className="flex-1 h-[4px] rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                  <div
+                    style={{ width: `${pct}%` }}
+                    className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                  />
+                </div>
+                <span className="tabular-nums text-[12px] text-[var(--text-secondary)]">
+                  {subDone}/{subTotal}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="mt-3 pt-3 border-t border-[var(--border)] space-y-1.5">
+            {dl.subtasks.length === 0 ? (
+              <p className="text-[13px] text-[var(--text-secondary)]">
+                Этапов пока нет — добавьте их вручную или примените шаблон.
+              </p>
+            ) : (
+              dl.subtasks.map((st) => (
+                <div
+                  key={st.id}
+                  className="w-full flex items-center justify-between gap-2 py-1 px-1.5 rounded-[10px] hover:bg-[var(--bg-subtle)]/60"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onToggleSubtask(dl.id, st.id)}
+                    className="flex-1 min-w-0 flex items-center gap-2.5 min-h-[38px] text-left"
+                  >
+                    <span
+                      className={`h-[18px] w-[18px] rounded-[5px] border-[1.5px] flex items-center justify-center shrink-0 ${
+                        st.done
+                          ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                          : 'border-[var(--ctrl-border)]'
+                      }`}
+                    >
+                      {st.done && <Check className="w-3 h-3 stroke-[2.5]" />}
+                    </span>
+                    <span
+                      className={`text-[14px] ${
+                        st.done
+                          ? 'line-through text-[var(--text-tertiary)]'
+                          : 'text-[var(--text)]'
+                      }`}
+                    >
+                      {st.title}
+                    </span>
+                  </button>
+                  {!st.done && !dl.done && (
+                    <button
+                      type="button"
+                      onClick={() => onScheduleSubtask(dl.id, st.id)}
+                      className="min-h-[36px] px-3 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] text-[12.5px] font-medium shrink-0 active:scale-95 transition-transform"
+                    >
+                      + В слот
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+            <div className="pt-1.5 flex items-center justify-between gap-2 flex-wrap">
+              {!dl.done ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAppendSubtasks(dl.id, STUDIO_DEADLINE_TEMPLATES.preflight.subtasks)
+                  }
+                  className="min-h-[36px] text-[12.5px] font-medium text-[var(--accent)] px-3 py-1.5 rounded-[9px] bg-[var(--accent-soft)] active:scale-95 transition-transform"
+                >
+                  + Pre-flight печати
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={() => onDelete(dl.id)}
+                className="min-h-[36px] text-[12.5px] text-[var(--terra)] flex items-center gap-1 px-2.5 py-1 rounded-[9px] active:bg-[var(--terra-soft)]"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Удалить дедлайн
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -194,16 +407,16 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
         )}
       </section>
 
-      {/* 2. Deadlines List */}
-      <section>
-        <div className="flex items-center justify-between mb-3 px-1">
-          <h2 className="text-[14px] font-medium text-[var(--text-secondary)]">
-            Сдачи и курсовые ({deadlines.filter((d) => !d.done).length})
+      {/* 2. Deadlines List grouped into Просроченные / Ближайшие / Закрытые */}
+      <section className="space-y-5">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-[17px] font-semibold text-[var(--text)]">
+            Сдачи и курсовые ({overdueDeadlines.length + upcomingDeadlines.length})
           </h2>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="min-h-[40px] px-3 rounded-xl bg-[var(--text)] text-[var(--bg-elevated)] text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+            className="min-h-[40px] px-3.5 rounded-[10px] bg-[var(--accent)] text-[var(--accent-ink)] text-[13.5px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
           >
             <Plus className="w-4 h-4" strokeWidth={2} />
             Дедлайн
@@ -211,203 +424,58 @@ export const DeadlinesView: React.FC<DeadlinesViewProps> = ({
         </div>
 
         {deadlines.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-[var(--border-strong)] px-4 py-8 text-center">
-            <p className="text-[14px] text-[var(--text-secondary)]">Активных дедлайнов нет</p>
-            <p className="text-[12px] text-[var(--text-tertiary)] mt-1">
-              Добавьте подачу или напишите мне в чат — я разобью её на шаги
+          <div className="rounded-[16px] border border-dashed border-[var(--border-strong)] px-4 py-8 text-center">
+            <p className="text-[15px] text-[var(--text-secondary)]">Активных дедлайнов нет</p>
+            <p className="text-[13px] text-[var(--text-tertiary)] mt-1">
+              Добавьте подачу или курсовую, чтобы разбить её на шаги
             </p>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {deadlines.map((dl) => {
-              const diff = daysUntil(today, dl.dueDate);
-              const dueLabel =
-                diff < 0
-                  ? `просрочено (${Math.abs(diff)} дн.)`
-                  : diff === 0
-                  ? 'сегодня'
-                  : diff === 1
-                  ? 'завтра'
-                  : `через ${diff} дн.`;
-              const subTotal = dl.subtasks.length;
-              const subDone = dl.subtasks.filter((s) => s.done).length;
-              const pct = subTotal > 0 ? Math.round((subDone / subTotal) * 100) : dl.done ? 100 : 0;
-              const isExpanded = expandedId === dl.id;
-
-              return (
-                <div
-                  key={dl.id}
-                  className={`rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3.5 transition-opacity ${
-                    dl.done ? 'opacity-60' : ''
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    <button
-                      type="button"
-                      onClick={() => onToggleDone(dl.id)}
-                      aria-label={
-                        dl.done
-                          ? `Вернуть дедлайн «${dl.title}» в активные`
-                          : `Отметить выполненным дедлайн «${dl.title}»`
-                      }
-                      aria-pressed={dl.done}
-                      className="-m-2.5 min-h-[44px] min-w-[44px] shrink-0 flex items-center justify-center rounded-xl transition-colors"
-                    >
-                      <span
-                        className={`h-5.5 w-5.5 rounded-full border flex items-center justify-center ${
-                          dl.done
-                            ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                            : 'border-[var(--border-strong)]'
-                        }`}
-                      >
-                        {dl.done && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
-                      </span>
-                    </button>
-
-                    <div className="flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                            SIZE_META[dl.size].badge
-                          }`}
-                        >
-                          {SIZE_META[dl.size].label}
-                        </span>
-                        <span
-                          className={`text-[12px] tabular-nums font-medium ${
-                            diff <= 2 && !dl.done
-                              ? 'text-[var(--terra)]'
-                              : 'text-[var(--text-secondary)]'
-                          }`}
-                        >
-                          {dl.dueDate} · {dueLabel}
-                        </span>
-                        {(dl.focusMinutes || 0) > 0 && (
-                          <span className="font-mono-num px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium">
-                            Факт: {formatDurationRu(dl.focusMinutes || 0)}
-                          </span>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setExpandedId(isExpanded ? null : dl.id)}
-                        className="w-full text-left flex items-center justify-between gap-2"
-                      >
-                        <div>
-                          <div
-                            className={`text-[15px] font-medium ${
-                              dl.done ? 'line-through text-[var(--text-tertiary)]' : 'text-[var(--text)]'
-                            }`}
-                          >
-                            {dl.title}
-                          </div>
-                          {dl.subject && (
-                            <div className="text-[12px] text-[var(--text-tertiary)] mt-0.5">
-                              {dl.subject}
-                            </div>
-                          )}
-                        </div>
-                        {isExpanded ? (
-                          <ChevronUp className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
-                        ) : (
-                          <ChevronDown className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
-                        )}
-                      </button>
-
-                      {/* Subtask progress bar */}
-                      {subTotal > 0 && (
-                        <div className="mt-2.5 flex items-center gap-2.5">
-                          <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                            <div
-                              style={{ width: `${pct}%` }}
-                              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
-                            />
-                          </div>
-                          <span className="font-mono-num text-[11.5px] text-[var(--text-secondary)]">
-                            {subDone}/{subTotal}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {isExpanded && (
-                    <div className="mt-3 pt-3 border-t border-[var(--border)] space-y-1.5">
-                      {dl.subtasks.length === 0 ? (
-                        <p className="text-[12.5px] text-[var(--text-tertiary)]">
-                          Подзадач пока нет — я автоматически разобью крупную сдачу при утреннем разборе.
-                        </p>
-                      ) : (
-                        dl.subtasks.map((st) => (
-                          <div
-                            key={st.id}
-                            className="w-full flex items-center justify-between gap-2 py-1 px-1.5 rounded-xl hover:bg-[var(--bg-subtle)]/60"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => onToggleSubtask(dl.id, st.id)}
-                              className="flex-1 min-w-0 flex items-center gap-2.5 py-0.5 text-left"
-                            >
-                              <span
-                                className={`h-4.5 w-4.5 rounded-md border flex items-center justify-center shrink-0 ${
-                                  st.done
-                                    ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                                    : 'border-[var(--border-strong)]'
-                                }`}
-                              >
-                                {st.done && <Check className="w-3 h-3 stroke-[2.5]" />}
-                              </span>
-                              <span
-                                className={`text-[13.5px] ${
-                                  st.done
-                                    ? 'line-through text-[var(--text-tertiary)]'
-                                    : 'text-[var(--text)]'
-                                }`}
-                              >
-                                {st.title}
-                              </span>
-                            </button>
-                            {!st.done && !dl.done && (
-                              <button
-                                type="button"
-                                onClick={() => onScheduleSubtask(dl.id, st.id)}
-                                className="min-h-[36px] px-3 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-[12px] font-medium shrink-0 active:scale-95 transition-transform"
-                              >
-                                + В слот
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
-                      <div className="pt-1 flex items-center justify-between gap-2">
-                        {!dl.done ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onAppendSubtasks(dl.id, STUDIO_DEADLINE_TEMPLATES.preflight.subtasks)
-                            }
-                            className="min-h-[36px] text-[12px] font-medium text-[var(--accent)] px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] active:scale-95 transition-transform"
-                          >
-                            + Pre-flight печати
-                          </button>
-                        ) : (
-                          <span />
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onDelete(dl.id)}
-                          className="text-[12px] text-[var(--terra)] flex items-center gap-1 px-2 py-1 rounded-lg active:bg-[var(--terra-soft)]"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Удалить дедлайн
-                        </button>
-                      </div>
-                    </div>
-                  )}
+          <div className="space-y-6">
+            {overdueDeadlines.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="px-1 text-[14px] font-semibold text-[var(--terra)] tabular-nums">
+                  Просроченные ({overdueDeadlines.length})
                 </div>
-              );
-            })}
+                <div className="space-y-2.5">{overdueDeadlines.map(renderDeadlineCard)}</div>
+              </div>
+            )}
+
+            {upcomingDeadlines.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="px-1 text-[14px] font-semibold text-[var(--text-secondary)] tabular-nums">
+                  Ближайшие ({upcomingDeadlines.length})
+                </div>
+                <div className="space-y-2.5">{upcomingDeadlines.map(renderDeadlineCard)}</div>
+              </div>
+            )}
+
+            {overdueDeadlines.length === 0 && upcomingDeadlines.length === 0 && (
+              <div className="rounded-[16px] border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-6 text-center text-[14px] text-[var(--text-secondary)]">
+                Все текущие дедлайны закрыты
+              </div>
+            )}
+
+            {closedDeadlines.length > 0 && (
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => setClosedOpen((v) => !v)}
+                  aria-expanded={closedOpen}
+                  className="px-1 min-h-[36px] inline-flex items-center gap-1.5 text-[14px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)]"
+                >
+                  {closedOpen ? (
+                    <ChevronUp className="w-4 h-4" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" strokeWidth={1.75} />
+                  )}
+                  <span className="tabular-nums">Закрытые ({closedDeadlines.length})</span>
+                </button>
+                {closedOpen && (
+                  <div className="space-y-2.5">{closedDeadlines.map(renderDeadlineCard)}</div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>

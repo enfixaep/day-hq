@@ -135,13 +135,13 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
   return (
     <div className="space-y-5 pb-8">
       {/* Segmented Switcher */}
-      <div className="grid grid-cols-3 gap-1 rounded-2xl bg-[var(--bg-subtle)] p-1 border border-[var(--border)]">
+      <div className="grid grid-cols-3 gap-1 rounded-[12px] bg-[var(--bg-subtle)] p-1">
         <button
           type="button"
           onClick={() => setSubTab('inbox')}
-          className={`min-h-[40px] rounded-xl text-[13px] font-medium transition-colors ${
+          className={`min-h-[38px] rounded-[9px] text-[13.5px] font-medium transition-colors ${
             subTab === 'inbox'
-              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
+              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-card'
               : 'text-[var(--text-secondary)]'
           }`}
         >
@@ -150,9 +150,9 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('memory')}
-          className={`min-h-[40px] rounded-xl text-[13px] font-medium transition-colors ${
+          className={`min-h-[38px] rounded-[9px] text-[13.5px] font-medium transition-colors ${
             subTab === 'memory'
-              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
+              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-card'
               : 'text-[var(--text-secondary)]'
           }`}
         >
@@ -161,9 +161,9 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('logs')}
-          className={`min-h-[40px] rounded-xl text-[13px] font-medium transition-colors ${
+          className={`min-h-[38px] rounded-[9px] text-[13.5px] font-medium transition-colors ${
             subTab === 'logs'
-              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-xs'
+              ? 'bg-[var(--bg-elevated)] text-[var(--text)] shadow-card'
               : 'text-[var(--text-secondary)]'
           }`}
         >
@@ -201,7 +201,7 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
               type="submit"
               disabled={!quickText.trim()}
               aria-label="Добавить во входящие"
-              className="h-12 w-12 shrink-0 rounded-2xl bg-[var(--text)] text-[var(--bg-elevated)] flex items-center justify-center disabled:opacity-30 active:scale-95 transition-transform"
+              className="h-12 w-12 shrink-0 rounded-[14px] bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center disabled:opacity-35 active:scale-95 transition-transform"
             >
               <Plus className="w-5 h-5" strokeWidth={2} />
             </button>
@@ -215,15 +215,15 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="rounded-[16px] border border-[var(--border)] bg-[var(--bg-elevated)] divide-y divide-[var(--border)]">
               {inbox.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-3 flex items-center justify-between gap-3"
+                  className="px-4 py-3 flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="text-[14.5px] text-[var(--text)] leading-snug">{item.text}</div>
-                    <div className="flex items-center gap-2 mt-1 text-[11.5px] text-[var(--text-tertiary)]">
+                    <div className="text-[15px] text-[var(--text)] leading-snug break-words">{item.text}</div>
+                    <div className="flex items-center gap-2 mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
                       {item.tag && <span>{item.tag}</span>}
                       {item.source === 'shortcut' && <span>· Telegram</span>}
                       {item.source === 'agent' && <span>· Облако</span>}
@@ -234,16 +234,16 @@ export const InboxSyncView: React.FC<InboxSyncViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onPromoteToToday(item.id)}
-                      className="h-11 px-3 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-[12.5px] font-medium flex items-center gap-1 active:scale-95 transition-transform"
+                      className="min-h-[40px] px-3 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)] text-[13px] font-medium flex items-center gap-1 active:scale-95 transition-transform"
                     >
-                      <span>В слот</span>
+                      <span>В план</span>
                       <ArrowUpRight className="w-4 h-4" strokeWidth={1.75} />
                     </button>
                     <button
                       type="button"
                       onClick={() => onRemoveInbox(item.id)}
                       aria-label="Удалить"
-                      className="h-11 w-11 rounded-xl flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--terra)] active:bg-[var(--bg-subtle)] transition-colors"
+                      className="h-10 w-10 rounded-[10px] flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--terra)] active:bg-[var(--bg-subtle)] transition-colors"
                     >
                       <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                     </button>

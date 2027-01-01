@@ -21,6 +21,8 @@ async function readSrcFile(relFromComponentsTests: string): Promise<string> {
   return fs.readFileSync(new URL(relFromComponentsTests, import.meta.url), 'utf8');
 }
 
+import { createEmptyQuickCaptureDraft } from '../QuickCaptureForm';
+
 const dummyFocusTimer: FocusTimerController = {
   activeTaskId: null,
   activeTaskTitle: '',
@@ -31,6 +33,8 @@ const dummyFocusTimer: FocusTimerController = {
   hasActiveSession: false,
   toggleForTask: vi.fn(),
   toggleCurrent: vi.fn(),
+  selectPreset: vi.fn(),
+  finishEarly: vi.fn(),
   reset: vi.fn(),
   clearSession: vi.fn(),
 };
@@ -67,11 +71,15 @@ describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
     };
     const html = renderToStaticMarkup(
       React.createElement(ScheduleView, {
+        selectedDate: todayISO(),
+        onSelectDate: vi.fn(),
+        nowMins: 648,
         calendarEvents: [],
         tasks: [task],
         onSelectTask: vi.fn(),
         onSelectEvent: vi.fn(),
         onToggleTask: vi.fn(),
+        onUpdateTask: vi.fn(),
         onAddTaskAtSlot: vi.fn(),
         onAddCustomEvent: vi.fn(),
         onDeleteCustomEvent: vi.fn(),
@@ -224,39 +232,54 @@ describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
 
     const schedHtml = renderToStaticMarkup(
       React.createElement(ScheduleView, {
+        selectedDate: todayISO(),
+        onSelectDate: vi.fn(),
+        nowMins: 648,
         calendarEvents: [],
         tasks: [task],
         onSelectTask: vi.fn(),
         onSelectEvent: vi.fn(),
         onToggleTask: vi.fn(),
+        onUpdateTask: vi.fn(),
         onAddTaskAtSlot: vi.fn(),
         onAddCustomEvent: vi.fn(),
         onDeleteCustomEvent: vi.fn(),
       })
     );
-    expect(schedHtml).toMatch(/class="[^"]*(min-h-\[44px\]|h-11)[^"]*"[^>]*>[^<]*<svg[^>]*>[\s\S]*?<\/svg>Встреча/);
+    expect(schedHtml).toMatch(/class="[^"]*(min-h-\[44px\]|h-11)[^"]*"[^>]*>[\s\S]{0,400}<svg[^>]*>[\s\S]*?<\/svg>[\s\S]{0,80}Встреча/);
 
     const todayHtml = renderToStaticMarkup(
       React.createElement(TodayView, {
+        selectedDate: todayISO(),
+        onSelectDate: vi.fn(),
+        nowMins: 648,
         calendarEvents: [],
         tasks: [task],
         deadlines: [],
         habits: [],
         habitLogs: {},
         focusTimer: dummyFocusTimer,
+        hasCloudConfig: false,
+        selectedTaskId: null,
+        selectedEventId: null,
+        quickDraft: createEmptyQuickCaptureDraft(todayISO()),
+        onChangeQuickDraft: vi.fn(),
         onQuickAdd: vi.fn(),
+        onAddTaskAtSlot: vi.fn(),
         onToggleTask: vi.fn(),
         onDeferTask: vi.fn(),
         onDeferTaskIds: vi.fn(),
         onMoveTaskToToday: vi.fn(),
         onSelectTask: vi.fn(),
-        onSelectTaskById: vi.fn(),
         onSelectEvent: vi.fn(),
         onToggleHabit: vi.fn(),
         onOpenHabitSettings: vi.fn(),
         onOpenScheduleTab: vi.fn(),
         onOpenDeadlinesTab: vi.fn(),
+        onOpenInboxTab: vi.fn(),
         onOpenEveningCheckIn: vi.fn(),
+        onOpenFocusMode: vi.fn(),
+        onOpenMobileCapture: vi.fn(),
       })
     );
     expect(todayHtml).toMatch(/class="[^"]*(min-h-\[44px\]|h-11)[^"]*"[^>]*>[\s\S]{0,400}Итог дня/);
@@ -295,8 +318,18 @@ describe('UI & Accessibility Audit (P2 #9, #10, #11)', () => {
       '../../App.tsx',
       '../CommandPalette.tsx',
       '../TaskSheet.tsx',
+      '../TaskEditor.tsx',
+      '../EventInspector.tsx',
+      '../QuickCaptureForm.tsx',
+      '../DataStatusPanel.tsx',
+      '../FocusModeView.tsx',
+      '../HabitsMatrix.tsx',
+      '../ShortcutsHelpModal.tsx',
+      '../EveningCheckInSheet.tsx',
       '../ScheduleView.tsx',
       '../TodayView.tsx',
+      '../DeadlinesView.tsx',
+      '../InboxSyncView.tsx',
       '../SettingsSheet.tsx',
     ];
     for (const rel of ownedFiles) {

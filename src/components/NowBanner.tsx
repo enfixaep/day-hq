@@ -1,24 +1,35 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, Pause, Play, X } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Check, Clock, Pause, Play } from 'lucide-react';
 import { LessonBlock, ScheduledTask } from '../types';
-import { timeToMinutes, todayISO } from '../lib/dates';
+import { FreeWindow, timeToMinutes } from '../lib/dates';
 import { FocusTimerController } from '../hooks/useFocusTimer';
 
 interface NowBannerProps {
+  selectedDate: string;
+  isToday: boolean;
+  nowMins: number;
   calendarEvents: LessonBlock[];
   tasks: ScheduledTask[];
-  focusTimer?: FocusTimerController;
-  onOpenFocusTask?: (taskId: string) => void;
+  freeWindows: FreeWindow[];
+  focusTimer: FocusTimerController;
+  onToggleTask: (taskId: string) => void;
+  onOpenFocusMode: () => void;
+  onSelectTask?: (taskId: string) => void;
+  onSelectEvent?: (event: LessonBlock) => void;
+  onAddInWindow?: (window: FreeWindow) => void;
 }
 
-interface TimelineEntry {
+interface ActiveSlot {
   id: string;
   title: string;
-  startMins: number;
-  endMins: number;
   startTime: string;
   endTime: string;
+  startMins: number;
+  endMins: number;
   kind: 'event' | 'task';
+  tag?: string;
+  event?: LessonBlock;
+  task?: ScheduledTask;
 }
 
 function formatRemainingRu(mins: number): string {
@@ -30,180 +41,266 @@ function formatRemainingRu(mins: number): string {
 }
 
 export const NowBanner: React.FC<NowBannerProps> = ({
+  selectedDate,
+  isToday,
+  nowMins,
   calendarEvents,
   tasks,
+  freeWindows,
   focusTimer,
-  onOpenFocusTask,
+  onToggleTask,
+  onOpenFocusMode,
+  onSelectTask,
+  onSelectEvent,
+  onAddInWindow,
 }) => {
-  const [nowMins, setNowMins] = useState(() => {
-    const d = new Date();
-    return d.getHours() * 60 + d.getMinutes();
-  });
-
-  useEffect(() => {
-    const tick = () => {
-      const d = new Date();
-      setNowMins(d.getHours() * 60 + d.getMinutes());
-    };
-    const id = window.setInterval(tick, 30000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  }, []);
-
-  const today = todayISO();
-
-  const status = useMemo(() => {
-    const entries: TimelineEntry[] = [];
+  const { active, next } = useMemo(() => {
+    const entries: ActiveSlot[] = [];
     for (const ev of calendarEvents) {
-      if (ev.date !== today) continue;
+      if (ev.date !== selectedDate) continue;
       const s = timeToMinutes(ev.startTime);
       const e = timeToMinutes(ev.endTime);
-      if (s !== null && e !== null && e > s) {
+      if (s === null || e === null) continue;
+      const effEnd = e < s ? 1440 : e;
+      if (effEnd > s) {
         entries.push({
           id: ev.id,
           title: ev.title,
-          startMins: s,
-          endMins: e,
           startTime: ev.startTime,
           endTime: ev.endTime,
+          startMins: s,
+          endMins: effEnd,
           kind: 'event',
+          event: ev,
         });
       }
     }
     for (const t of tasks) {
-      if (t.date !== today || t.done || !t.startTime) continue;
+      if (t.date !== selectedDate || t.done || !t.startTime) continue;
       const s = timeToMinutes(t.startTime);
       const e = timeToMinutes(t.endTime) ?? (s !== null ? s + 60 : null);
-      if (s !== null && e !== null && e > s) {
+      if (s === null || e === null) continue;
+      const effEnd = e < s ? 1440 : e;
+      if (effEnd > s) {
         entries.push({
           id: t.id,
           title: t.title,
-          startMins: s,
-          endMins: e,
           startTime: t.startTime,
           endTime: t.endTime || '',
+          startMins: s,
+          endMins: effEnd,
           kind: 'task',
+          tag: t.tag,
+          task: t,
         });
       }
     }
     entries.sort((a, b) => a.startMins - b.startMins);
 
-    const active = entries.find((e) => nowMins >= e.startMins && nowMins < e.endMins);
-    if (active) {
-      const total = Math.max(1, active.endMins - active.startMins);
-      const elapsed = Math.max(0, nowMins - active.startMins);
-      const pct = Math.min(100, Math.round((elapsed / total) * 100));
-      return {
-        mode: 'active' as const,
-        item: active,
-        remainingMins: active.endMins - nowMins,
-        pct,
-      };
+    if (!isToday) {
+      return { active: null, next: entries[0] || null };
     }
+    const act = entries.find((e) => nowMins >= e.startMins && nowMins < e.endMins) || null;
+    const nxt = entries.find((e) => e.startMins > nowMins && e.id !== act?.id) || null;
+    return { active: act, next: nxt };
+  }, [calendarEvents, tasks, selectedDate, isToday, nowMins]);
 
-    const next = entries.find((e) => e.startMins > nowMins);
-    if (next) {
-      return {
-        mode: 'upcoming' as const,
-        item: next,
-        untilMins: next.startMins - nowMins,
-      };
-    }
+  const showFocus = Boolean(focusTimer.hasActiveSession && focusTimer.activeTaskId);
+  const mm = String(Math.floor(focusTimer.remainingSec / 60)).padStart(2, '0');
+  const ss = String(focusTimer.remainingSec % 60).padStart(2, '0');
 
-    return null;
-  }, [calendarEvents, tasks, today, nowMins]);
+  // 1. Active focus session takes hero slot while preserving next event visibility
+  if (showFocus) {
+    const focusTask = tasks.find((t) => t.id === focusTimer.activeTaskId) || null;
+    const totalSec = Math.max(1, focusTimer.presetMins * 60);
+    const pct = Math.min(100, Math.round(((totalSec - focusTimer.remainingSec) / totalSec) * 100));
+    return (
+      <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-5 sm:p-6 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 text-[13.5px] font-medium text-[var(--accent)]">
+          <span>{focusTimer.running ? 'Фокус идёт' : 'Фокус на паузе'}</span>
+          <span className="font-mono-num text-[15px] font-semibold">
+            {mm}:{ss}
+          </span>
+        </div>
 
-  const showFocusBar = Boolean(focusTimer?.hasActiveSession && focusTimer.activeTaskId);
-  const mm = focusTimer ? String(Math.floor(focusTimer.remainingSec / 60)).padStart(2, '0') : '00';
-  const ss = focusTimer ? String(focusTimer.remainingSec % 60).padStart(2, '0') : '00';
-
-  if (!showFocusBar && !status) return null;
-
-  return (
-    <div className="space-y-2">
-      {showFocusBar && focusTimer && (
-        <section className="rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-2.5 flex items-center justify-between gap-3">
+        <div>
           <button
             type="button"
-            onClick={() => focusTimer.activeTaskId && onOpenFocusTask?.(focusTimer.activeTaskId)}
-            className="flex items-center gap-3 min-w-0 text-left flex-1"
+            onClick={() => focusTimer.activeTaskId && onSelectTask?.(focusTimer.activeTaskId)}
+            className="text-left text-[22px] sm:text-[24px] leading-7 font-semibold tracking-tight text-[var(--text)] hover:opacity-80 transition-opacity"
           >
-            <span className="font-mono-num text-[15px] font-semibold text-[var(--accent)] shrink-0">
-              {mm}:{ss}
-            </span>
-            <span className="text-[13.5px] font-medium text-[var(--text)] truncate">
-              {focusTimer.activeTaskTitle}
-            </span>
+            {focusTimer.activeTaskTitle || focusTask?.title || 'Текущая задача'}
           </button>
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={focusTimer.toggleCurrent}
-              aria-label={focusTimer.running ? 'Пауза' : 'Продолжить фокус'}
-              className="h-9 w-9 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border)] flex items-center justify-center text-[var(--text)] active:scale-95 transition-transform"
-            >
-              {focusTimer.running ? (
-                <Pause className="w-4 h-4" strokeWidth={1.75} />
-              ) : (
-                <Play className="w-4 h-4" strokeWidth={1.75} />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={focusTimer.clearSession}
-              aria-label="Завершить фокус"
-              className="h-9 w-9 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"
-            >
-              <X className="w-4 h-4" strokeWidth={1.75} />
-            </button>
-          </div>
-        </section>
-      )}
-
-      {status?.mode === 'active' && (
-        <section className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="h-2 w-2 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="text-[12.5px] font-medium text-[var(--accent)] shrink-0">
-                Сейчас
-              </span>
-              <span className="text-[14px] font-medium text-[var(--text)] truncate">
-                {status.item.title}
-              </span>
+          {next && (
+            <div className="text-[14px] text-[var(--text-secondary)] mt-1 tabular-nums">
+              Далее в {next.startTime}: {next.title}
             </div>
-            <span className="font-mono-num text-[12px] text-[var(--text-secondary)] shrink-0">
-              ещё {formatRemainingRu(status.remainingMins)}
-            </span>
-          </div>
-          <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-            <div
-              style={{ width: `${status.pct}%` }}
-              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
-            />
-          </div>
-        </section>
-      )}
+          )}
+        </div>
 
-      {status?.mode === 'upcoming' && (
-        <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Clock className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.75} />
-            <span className="text-[13px] text-[var(--text-secondary)] shrink-0">
-              Через {formatRemainingRu(status.untilMins)}
-            </span>
-            <span className="text-[13.5px] font-medium text-[var(--text)] truncate">
-              {status.item.title}
-            </span>
-          </div>
-          <span className="font-mono-num text-[12.5px] font-medium text-[var(--accent)] shrink-0">
-            {status.item.startTime}
+        <div className="h-[5px] w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+          <div
+            style={{ width: `${pct}%` }}
+            className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={focusTimer.toggleCurrent}
+            className="min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-none px-4 rounded-[10px] bg-[var(--accent)] text-[var(--accent-ink)] text-[14.5px] font-medium inline-flex items-center justify-center gap-1.5"
+          >
+            {focusTimer.running ? (
+              <Pause className="w-4 h-4" strokeWidth={1.75} />
+            ) : (
+              <Play className="w-4 h-4" strokeWidth={1.75} />
+            )}
+            <span>{focusTimer.running ? 'Пауза' : 'Продолжить'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenFocusMode}
+            className="min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-none px-4 rounded-[10px] bg-[var(--bg-subtle)] text-[var(--text)] text-[14.5px] font-medium inline-flex items-center justify-center"
+          >
+            Открыть фокус
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  // 2. Current active task or event (only on today)
+  if (isToday && active) {
+    const total = Math.max(1, active.endMins - active.startMins);
+    const elapsed = Math.max(0, nowMins - active.startMins);
+    const pct = Math.min(100, Math.round((elapsed / total) * 100));
+    const remMins = active.endMins - nowMins;
+    const isTask = active.kind === 'task' && active.task;
+    const isReadOnlyEvent = active.kind === 'event' && active.event?.source !== 'manual';
+
+    return (
+      <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-6 space-y-3">
+        <div className="flex items-center justify-between gap-2 text-[13.5px] font-medium text-[var(--accent)]">
+          <span className="tabular-nums">
+            Сейчас{active.endTime ? ` · до ${active.endTime}` : ''}
           </span>
-        </section>
-      )}
-    </div>
-  );
+          <span className="tabular-nums">{formatRemainingRu(remMins)}</span>
+        </div>
+
+        <div>
+          <button
+            type="button"
+            onClick={() => {
+              if (active.task) onSelectTask?.(active.task.id);
+              else if (active.event) onSelectEvent?.(active.event);
+            }}
+            className="text-left text-[21px] sm:text-[24px] leading-7 font-semibold tracking-tight text-[var(--text)] hover:opacity-80 transition-opacity"
+          >
+            {active.title}
+          </button>
+          <div className="text-[13.5px] text-[var(--text-secondary)] mt-1 tabular-nums flex flex-wrap items-center gap-x-2">
+            <span>
+              {active.startTime} — {active.endTime}
+            </span>
+            {active.tag && <span>· {active.tag}</span>}
+            {active.event?.location && <span>· {active.event.location}</span>}
+            {isReadOnlyEvent && <span>· только чтение</span>}
+            {next && (
+              <span className="hidden sm:inline">
+                · Далее в {next.startTime}: {next.title}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="h-[5px] w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+          <div
+            style={{ width: `${pct}%` }}
+            className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+          />
+        </div>
+
+        {isTask && (
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                focusTimer.toggleForTask(active.id, active.title);
+                onOpenFocusMode();
+              }}
+              className="min-h-[44px] sm:min-h-[40px] px-3 sm:px-4 rounded-[10px] bg-[var(--accent)] text-[var(--accent-ink)] text-[14.5px] font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap active:scale-[0.98] transition-transform"
+            >
+              <Play className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+              <span>Начать фокус</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleTask(active.id)}
+              className="min-h-[44px] sm:min-h-[40px] px-3 sm:px-4 rounded-[10px] bg-[var(--bg-subtle)] text-[var(--text)] text-[14.5px] font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap active:scale-[0.98] transition-transform"
+            >
+              <Check className="w-4 h-4 shrink-0" strokeWidth={2} />
+              <span>Готово</span>
+            </button>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  // 3. No active slot — show upcoming event or nearest free window
+  if (isToday && next) {
+    const untilMins = Math.max(1, next.startMins - nowMins);
+    return (
+      <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-5 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+            <span className="tabular-nums">Свободно · через {formatRemainingRu(untilMins)}</span>
+          </div>
+          <div className="text-[19px] sm:text-[21px] leading-6 font-semibold text-[var(--text)] truncate mt-1">
+            {next.title}
+          </div>
+          <div className="text-[13.5px] tabular-nums text-[var(--text-secondary)] mt-0.5">
+            {next.startTime} — {next.endTime}
+          </div>
+        </div>
+        {freeWindows[0] && onAddInWindow && (
+          <button
+            type="button"
+            onClick={() => onAddInWindow(freeWindows[0])}
+            className="min-h-[44px] sm:min-h-[40px] px-3.5 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)] text-[14px] font-medium shrink-0"
+          >
+            Добавить
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  if (freeWindows[0] && isToday) {
+    return (
+      <section className="rounded-[18px] bg-[var(--bg-elevated)] shadow-card border border-[var(--border)] p-4 sm:p-5 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-medium text-[var(--text-secondary)]">
+            Сейчас свободно
+          </div>
+          <div className="text-[18px] font-semibold text-[var(--text)] tabular-nums mt-0.5">
+            {freeWindows[0].startTime} — {freeWindows[0].endTime}
+          </div>
+        </div>
+        {onAddInWindow && (
+          <button
+            type="button"
+            onClick={() => onAddInWindow(freeWindows[0])}
+            className="min-h-[44px] sm:min-h-[40px] px-3.5 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)] text-[14px] font-medium shrink-0"
+          >
+            Добавить
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  return null;
 };
