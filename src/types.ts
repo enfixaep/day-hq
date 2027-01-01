@@ -143,6 +143,8 @@ export interface HQState {
   /** Optional second .ics feed (e.g. Google Calendar private iCal link or second iCloud calendar) */
   extraIcsUrl?: string;
   calendarUrlsUpdatedAt?: string;
+  icsUrlUpdatedAt?: string;
+  extraIcsUrlUpdatedAt?: string;
   inbox: InboxItem[];
   tasks: ScheduledTask[];
   deadlines: DeadlineItem[];

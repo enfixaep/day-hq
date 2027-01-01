@@ -22,7 +22,29 @@ interface DataStatusPanelProps {
   onOpenCloudSettings: () => void;
 }
 
-function formatConflictValue(v: unknown): string {
+function formatConflictField(field?: string): string {
+  if (field === 'icsUrl') return 'Основной календарь';
+  if (field === 'extraIcsUrl') return 'Дополнительный календарь';
+  return field || '';
+}
+
+function formatConflictValue(v: unknown, cf?: SyncConflict): string {
+  if (
+    cf?.entityType === 'settings' ||
+    cf?.field === 'icsUrl' ||
+    cf?.field === 'extraIcsUrl'
+  ) {
+    if (v === '' || v === null || v === undefined) return 'Пусто (удалён)';
+    if (typeof v === 'string') {
+      try {
+        const u = new URL(v);
+        return `Календарь (${u.hostname})`;
+      } catch {
+        return 'Адрес календаря (скрыт)';
+      }
+    }
+    return 'Адрес календаря (скрыт)';
+  }
   if (v === null || v === undefined) return '—';
   if (typeof v === 'string') return v;
   if (typeof v === 'object') {
@@ -137,19 +159,19 @@ export const DataStatusPanel: React.FC<DataStatusPanelProps> = ({
             >
               <div className="text-[14px] font-medium text-[var(--text)]">
                 {cf.entityTitle || cf.entityId}
-                {cf.field ? ` · ${cf.field}` : ''}
+                {cf.field ? ` · ${formatConflictField(cf.field)}` : ''}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div className="rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border)] p-2.5">
                   <div className="text-[12px] text-[var(--text-secondary)]">Это устройство</div>
                   <div className="text-[13.5px] font-medium text-[var(--text)] mt-0.5 break-words">
-                    {formatConflictValue(cf.localValue)}
+                    {formatConflictValue(cf.localValue, cf)}
                   </div>
                 </div>
                 <div className="rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border)] p-2.5">
                   <div className="text-[12px] text-[var(--text-secondary)]">Облако</div>
                   <div className="text-[13.5px] font-medium text-[var(--text)] mt-0.5 break-words">
-                    {formatConflictValue(cf.remoteValue)}
+                    {formatConflictValue(cf.remoteValue, cf)}
                   </div>
                 </div>
               </div>

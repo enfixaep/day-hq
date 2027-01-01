@@ -448,6 +448,399 @@ describe('Code.gs server sync, iCloud diff queue, bot, and calendar parsing', ()
     expect(res.state.extraIcsUrl).toBe('');
   });
 
+  it('merges independent primary and secondary calendar URL edits without overwriting either', () => {
+    const env = createGasEnv({
+      initialState: {
+        icsUrl: 'https://a.invalid/old.ics',
+        extraIcsUrl: 'https://b.invalid/new.ics',
+        icsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+        extraIcsUrlUpdatedAt: '2027-01-01T10:02:00.000Z',
+        calendarUrlsUpdatedAt: '2027-01-01T10:02:00.000Z',
+      },
+    });
+    const res = JSON.parse(
+      env.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env.cfg.secretKey,
+            state: {
+              revision: 11,
+              icsUrl: 'https://a.invalid/new.ics',
+              extraIcsUrl: 'https://b.invalid/old.ics',
+              icsUrlUpdatedAt: '2027-01-01T10:01:00.000Z',
+              extraIcsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+              calendarUrlsUpdatedAt: '2027-01-01T10:01:00.000Z',
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(res.ok).toBe(true);
+    expect(res.state.icsUrl).toBe('https://a.invalid/new.ics');
+    expect(res.state.extraIcsUrl).toBe('https://b.invalid/new.ics');
+    expect(res.state.icsUrlUpdatedAt).toBe('2027-01-01T10:01:00.000Z');
+    expect(res.state.extraIcsUrlUpdatedAt).toBe('2027-01-01T10:02:00.000Z');
+    expect(res.state.calendarUrlsUpdatedAt).toBe('2027-01-01T10:02:00.000Z');
+
+    // Against a legacy server snapshot with only shared calendarUrlsUpdatedAt = t2,
+    // an older per-field edit (t1) returns CALENDAR_URLS_CONFLICT (ok=false, requireResync=true,
+    // confirmedOpIds=[]) rather than silently dropping the client's edit.
+    const legacyEnv = createGasEnv({
+      initialState: {
+        icsUrl: 'https://a.invalid/old.ics',
+        extraIcsUrl: 'https://b.invalid/new.ics',
+        calendarUrlsUpdatedAt: '2027-01-01T10:02:00.000Z',
+      },
+    });
+    const legacyRes = JSON.parse(
+      legacyEnv.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: legacyEnv.cfg.secretKey,
+            opIds: ['op-modern-vs-legacy-1'],
+            state: {
+              revision: 11,
+              icsUrl: 'https://a.invalid/new.ics',
+              extraIcsUrl: 'https://b.invalid/old.ics',
+              icsUrlUpdatedAt: '2027-01-01T10:01:00.000Z',
+              extraIcsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+              calendarUrlsUpdatedAt: '2027-01-01T10:01:00.000Z',
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(legacyRes.ok).toBe(false);
+    expect(legacyRes.code).toBe('CALENDAR_URLS_CONFLICT');
+    expect(legacyRes.requireResync).toBe(true);
+    expect(legacyRes.confirmedOpIds).toEqual([]);
+    expect(legacyRes.conflicts).toHaveLength(1);
+    expect(legacyRes.conflicts[0].field).toBe('icsUrl');
+    expect(legacyRes.conflicts[0].localValue).toBe('https://a.invalid/new.ics');
+    expect(legacyRes.conflicts[0].remoteValue).toBe('https://a.invalid/old.ics');
+    expect(legacyEnv.getState().icsUrl).toBe('https://a.invalid/old.ics');
+    expect(legacyEnv.getState().extraIcsUrl).toBe('https://b.invalid/new.ics');
+  });
+
+  it('protects modern server from legacy client overwriting primary URL, supports calendarUrlsBase, reverse order, clear, ties, and resolution', () => {
+    const t = (m: number) => new Date(Date.UTC(2027, 0, 1, 10, m)).toISOString();
+    const aNew = 'https://a.invalid/new.ics';
+    const aOld = 'https://a.invalid/old.ics';
+    const bNew = 'https://b.invalid/new.ics';
+    const bOld = 'https://b.invalid/old.ics';
+
+    // 1. Forward mixed18: modern server (A-new @ t1, '' @ t0) + legacy client (A-old, B-new, shared t2)
+    const env1 = createGasEnv({
+      initialState: {
+        icsUrl: aNew,
+        extraIcsUrl: '',
+        icsUrlUpdatedAt: t(1),
+        extraIcsUrlUpdatedAt: t(0),
+        calendarUrlsUpdatedAt: t(1),
+      },
+    });
+    const res1 = JSON.parse(
+      env1.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env1.cfg.secretKey,
+            opIds: ['op-mixed-1'],
+            state: {
+              revision: 11,
+              icsUrl: aOld,
+              extraIcsUrl: bNew,
+              calendarUrlsUpdatedAt: t(2),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(res1.ok).toBe(false);
+    expect(res1.code).toBe('CALENDAR_URLS_CONFLICT');
+    expect(res1.requireResync).toBe(true);
+    expect(res1.confirmedOpIds).toEqual([]);
+    expect(res1.conflicts).toHaveLength(2);
+    expect(env1.getState().icsUrl).toBe(aNew);
+    expect(env1.getState().extraIcsUrl).toBe('');
+
+    // Resolution push with per-field timestamps (and same opId, which was NOT falsely confirmed!) succeeds
+    const resolved1 = JSON.parse(
+      env1.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env1.cfg.secretKey,
+            opIds: ['op-mixed-1'],
+            state: {
+              revision: 11,
+              icsUrl: aNew,
+              extraIcsUrl: bNew,
+              icsUrlUpdatedAt: t(1),
+              extraIcsUrlUpdatedAt: t(2),
+              calendarUrlsUpdatedAt: t(2),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resolved1.ok).toBe(true);
+    expect(resolved1.confirmedOpIds).toEqual(['op-mixed-1']);
+    expect([resolved1.state.icsUrl, resolved1.state.extraIcsUrl]).toEqual([aNew, bNew]);
+
+    // 2. With explicit calendarUrlsBase, legacy client edit merges cleanly with ok=true
+    const envBase = createGasEnv({
+      initialState: {
+        icsUrl: aNew,
+        extraIcsUrl: '',
+        icsUrlUpdatedAt: t(1),
+        extraIcsUrlUpdatedAt: t(0),
+        calendarUrlsUpdatedAt: t(1),
+      },
+    });
+    const resBase = JSON.parse(
+      envBase.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: envBase.cfg.secretKey,
+            calendarUrlsBase: { icsUrl: aOld, extraIcsUrl: '' },
+            state: {
+              revision: 11,
+              icsUrl: aOld,
+              extraIcsUrl: bNew,
+              calendarUrlsUpdatedAt: t(2),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resBase.ok).toBe(true);
+    expect([resBase.state.icsUrl, resBase.state.extraIcsUrl]).toEqual([aNew, bNew]);
+
+    // 3. Reverse order: modern server (A-old @ t0, B-new @ t2) + legacy client (A-new, B-old, shared t1)
+    const envRev = createGasEnv({
+      initialState: {
+        icsUrl: aOld,
+        extraIcsUrl: bNew,
+        icsUrlUpdatedAt: t(0),
+        extraIcsUrlUpdatedAt: t(2),
+        calendarUrlsUpdatedAt: t(2),
+      },
+    });
+    const resRev = JSON.parse(
+      envRev.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: envRev.cfg.secretKey,
+            opIds: ['op-rev-1'],
+            state: {
+              revision: 11,
+              icsUrl: aNew,
+              extraIcsUrl: bOld,
+              calendarUrlsUpdatedAt: t(1),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resRev.ok).toBe(false);
+    expect(resRev.code).toBe('CALENDAR_URLS_CONFLICT');
+    expect(resRev.confirmedOpIds).toEqual([]);
+    expect([envRev.getState().icsUrl, envRev.getState().extraIcsUrl]).toEqual([aOld, bNew]);
+
+    // 4. Legacy client intentional clear '' against modern server with newer primary
+    const envClear = createGasEnv({
+      initialState: {
+        icsUrl: aNew,
+        extraIcsUrl: bOld,
+        icsUrlUpdatedAt: t(1),
+        extraIcsUrlUpdatedAt: t(0),
+        calendarUrlsUpdatedAt: t(1),
+      },
+    });
+    const resClear = JSON.parse(
+      envClear.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: envClear.cfg.secretKey,
+            state: {
+              revision: 11,
+              icsUrl: aOld,
+              extraIcsUrl: '',
+              calendarUrlsUpdatedAt: t(2),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resClear.ok).toBe(false);
+    expect(resClear.code).toBe('CALENDAR_URLS_CONFLICT');
+    expect(resClear.conflicts.find((c: { field: string }) => c.field === 'extraIcsUrl')?.localValue).toBe('');
+    expect(envClear.getState().icsUrl).toBe(aNew);
+
+    // 5. Legacy client pushing a task with purely stale URLs (t0 <= min(t1, t2)) succeeds
+    const envTask = createGasEnv({
+      initialState: {
+        icsUrl: aNew,
+        extraIcsUrl: bNew,
+        icsUrlUpdatedAt: t(1),
+        extraIcsUrlUpdatedAt: t(2),
+        calendarUrlsUpdatedAt: t(2),
+      },
+    });
+    const resTask = JSON.parse(
+      envTask.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: envTask.cfg.secretKey,
+            state: {
+              revision: 11,
+              icsUrl: aOld,
+              extraIcsUrl: bOld,
+              calendarUrlsUpdatedAt: t(0),
+              tasks: [{ id: 'tsk-stale-url', title: 'Task', date: '2027-01-01', done: false, updatedAt: t(3) }],
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resTask.ok).toBe(true);
+    expect([resTask.state.icsUrl, resTask.state.extraIcsUrl]).toEqual([aNew, bNew]);
+    expect(resTask.state.tasks.some((tk: { id: string }) => tk.id === 'tsk-stale-url')).toBe(true);
+
+    // 6. Equal per-field timestamp tie returns CALENDAR_URLS_CONFLICT
+    const envTie = createGasEnv({
+      initialState: {
+        icsUrl: aNew,
+        extraIcsUrl: bOld,
+        icsUrlUpdatedAt: t(2),
+        extraIcsUrlUpdatedAt: t(0),
+        calendarUrlsUpdatedAt: t(2),
+      },
+    });
+    const resTie = JSON.parse(
+      envTie.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: envTie.cfg.secretKey,
+            state: {
+              revision: 11,
+              icsUrl: 'https://a.invalid/other.ics',
+              extraIcsUrl: bOld,
+              icsUrlUpdatedAt: t(2),
+              extraIcsUrlUpdatedAt: t(0),
+              calendarUrlsUpdatedAt: t(2),
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(resTie.ok).toBe(false);
+    expect(resTie.code).toBe('CALENDAR_URLS_CONFLICT');
+    expect(envTie.getState().icsUrl).toBe(aNew);
+  });
+
+  it('preserves cleared extraIcsUrl when primary was edited more recently, and enforces newer remote on same field', () => {
+    const env = createGasEnv({
+      initialState: {
+        icsUrl: 'https://a.invalid/new.ics',
+        extraIcsUrl: 'https://b.invalid/old.ics',
+        icsUrlUpdatedAt: '2027-01-01T10:03:00.000Z',
+        extraIcsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+        calendarUrlsUpdatedAt: '2027-01-01T10:03:00.000Z',
+      },
+    });
+    const res1 = JSON.parse(
+      env.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env.cfg.secretKey,
+            state: {
+              revision: 11,
+              icsUrl: 'https://a.invalid/stale.ics',
+              extraIcsUrl: '',
+              icsUrlUpdatedAt: '2027-01-01T10:01:00.000Z',
+              extraIcsUrlUpdatedAt: '2027-01-01T10:02:00.000Z',
+              calendarUrlsUpdatedAt: '2027-01-01T10:02:00.000Z',
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(res1.ok).toBe(true);
+    expect(res1.state.icsUrl).toBe('https://a.invalid/new.ics');
+    expect(res1.state.extraIcsUrl).toBe('');
+  });
+
+  it('supports swapping URLs, simultaneous clear, and deduped repeat ACK', () => {
+    const env = createGasEnv({
+      initialState: {
+        icsUrl: 'https://a.invalid/one.ics',
+        extraIcsUrl: 'https://b.invalid/two.ics',
+        icsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+        extraIcsUrlUpdatedAt: '2027-01-01T10:00:00.000Z',
+        calendarUrlsUpdatedAt: '2027-01-01T10:00:00.000Z',
+      },
+    });
+    const swapPayload = {
+      action: 'push',
+      key: env.cfg.secretKey,
+      opIds: ['op-swap-gas-1'],
+      state: {
+        revision: 11,
+        icsUrl: 'https://b.invalid/two.ics',
+        extraIcsUrl: 'https://a.invalid/one.ics',
+        icsUrlUpdatedAt: '2027-01-01T10:01:00.000Z',
+        extraIcsUrlUpdatedAt: '2027-01-01T10:01:00.000Z',
+        calendarUrlsUpdatedAt: '2027-01-01T10:01:00.000Z',
+      },
+    };
+    const swapRes = JSON.parse(env.ctx.doPost({ postData: { contents: JSON.stringify(swapPayload) } }).getContent());
+    expect(swapRes.ok).toBe(true);
+    expect([swapRes.state.icsUrl, swapRes.state.extraIcsUrl]).toEqual([
+      'https://b.invalid/two.ics',
+      'https://a.invalid/one.ics',
+    ]);
+
+    const repeatRes = JSON.parse(env.ctx.doPost({ postData: { contents: JSON.stringify(swapPayload) } }).getContent());
+    expect(repeatRes.ok).toBe(true);
+    expect(repeatRes.deduped).toBe(true);
+    expect([repeatRes.state.icsUrl, repeatRes.state.extraIcsUrl]).toEqual([
+      'https://b.invalid/two.ics',
+      'https://a.invalid/one.ics',
+    ]);
+
+    const clearRes = JSON.parse(
+      env.ctx.doPost({
+        postData: {
+          contents: JSON.stringify({
+            action: 'push',
+            key: env.cfg.secretKey,
+            opIds: ['op-clear-gas-2'],
+            state: {
+              revision: swapRes.revision,
+              icsUrl: '',
+              extraIcsUrl: '',
+              icsUrlUpdatedAt: '2027-01-01T10:02:00.000Z',
+              extraIcsUrlUpdatedAt: '2027-01-01T10:02:00.000Z',
+              calendarUrlsUpdatedAt: '2027-01-01T10:02:00.000Z',
+            },
+          }),
+        },
+      }).getContent()
+    );
+    expect(clearRes.ok).toBe(true);
+    expect([clearRes.state.icsUrl, clearRes.state.extraIcsUrl]).toEqual(['', '']);
+  });
+
   it('returns retry JSON when lock is busy on push and notifies Telegram on busy webhook', () => {
     const env = createGasEnv({ lockBusy: true });
     const res = JSON.parse(

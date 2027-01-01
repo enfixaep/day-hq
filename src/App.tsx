@@ -1084,7 +1084,21 @@ export const App: React.FC = () => {
         hasCloudConfig={hasCloudConfig}
         defaultDate={selectedDate}
         onChangeDraft={handleChangeQuickDraft}
-        onClose={() => setQuickCaptureOpen(false)}
+        onClose={() => {
+          setQuickCaptureOpen(false);
+          setQuickDraft((prev) =>
+            prev.text.trim()
+              ? prev
+              : {
+                  ...prev,
+                  tag: 'Учёба',
+                  tagOverridden: false,
+                  overrideDate: null,
+                  overrideStartTime: null,
+                  overrideDurationMins: null,
+                }
+          );
+        }}
         onQuickAdd={store.addQuickItem}
         onAddTaskAtSlot={store.addTaskAtSlot}
         onSubmitCapture={store.submitQuickCapture}

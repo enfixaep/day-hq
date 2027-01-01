@@ -13,7 +13,13 @@ import {
   STATE_SCHEMA_VERSION,
   SyncConflict,
 } from './contracts';
-import { applyPendingOpsToSnapshot, mergeEntityFieldLevel, normalizeStatePure } from './merge';
+import {
+  applyPendingOpsToSnapshot,
+  mergeCalendarUrlsStates,
+  mergeEntityFieldLevel,
+  mergeHabitLogsStates,
+  normalizeStatePure,
+} from './merge';
 
 export const LEGACY_STATE_KEY = 'day_hq_state_v1';
 export const LEGACY_SETTINGS_KEY = 'day_hq_settings_v1';
@@ -48,8 +54,272 @@ export interface AckCommitOptions {
 
 export interface AtomicCommitResult {
   ok: boolean;
+  idbOk?: boolean;
+  mirrorOk?: boolean;
   committed?: LocalDatabaseRecord;
   error?: string;
+}
+
+const ENTITY_COLLECTIONS: EntityCollectionName[] = [
+  'tasks',
+  'customEvents',
+  'deadlines',
+  'inbox',
+  'habits',
+  'routines',
+  'memory',
+];
+
+export function stripTransientCachesFromSnapshot(state: HQState): HQState {
+  return {
+    ...state,
+    lessonsCache: [],
+    gcalEventsCache: [],
+    agentLogs: [],
+  };
+}
+
+/**
+ * Keeps 100% of unconfirmed opIds intact while preventing O(N^2) snapshot bloat:
+ * - Strips transient server caches from snapshot payloads
+ * - Keeps full snapshot payload only on the latest state_snapshot op per connection
+ *   (earlier superseded state_snapshot ops keep their opId/seq/restored intents without duplicating state).
+ */
+export function compactPendingOpsForStorage(ops: OpEntry[]): OpEntry[] {
+  if (ops.length === 0) return ops;
+  const lastSnapshotIdxByConn = new Map<string, number>();
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.action === 'state_snapshot') {
+      lastSnapshotIdxByConn.set(op.connectionId, i);
+    }
+  }
+  return ops.map((op, idx) => {
+    if (op.action !== 'state_snapshot') return op;
+    const isLatest = lastSnapshotIdxByConn.get(op.connectionId) === idx;
+    if (!isLatest) {
+      if (!op.fields) return op;
+      return {
+        ...op,
+        fields: undefined,
+      };
+    }
+    if (op.fields && op.fields.snapshot) {
+      const snap = op.fields.snapshot as HQState;
+      const hasCaches =
+        (Array.isArray(snap.lessonsCache) && snap.lessonsCache.length > 0) ||
+        (Array.isArray(snap.gcalEventsCache) && snap.gcalEventsCache.length > 0) ||
+        (Array.isArray(snap.agentLogs) && snap.agentLogs.length > 0);
+      if (hasCaches) {
+        return {
+          ...op,
+          fields: {
+            ...op.fields,
+            snapshot: stripTransientCachesFromSnapshot(snap),
+          },
+        };
+      }
+    }
+    return op;
+  });
+}
+
+/**
+ * Builds a compact entity-level OpEntry (upsert/delete) when a mutation touches a single entity,
+ * falling back to a cache-stripped state_snapshot for multi-entity or global mutations.
+ */
+export function buildCompactOpForMutation(params: {
+  opId: string;
+  seq: number;
+  connectionId: string;
+  baseRevision: number;
+  prevState: HQState;
+  nextState: HQState;
+  restoredIds?: string[];
+  restoredOps?: RestoredOpIntent[];
+  createdAt: string;
+}): OpEntry {
+  const { opId, seq, connectionId, baseRevision, prevState, nextState, restoredIds, restoredOps, createdAt } = params;
+  const baseMeta = {
+    opId,
+    seq,
+    connectionId,
+    baseRevision,
+    restoredIds: restoredIds && restoredIds.length > 0 ? restoredIds.slice() : undefined,
+    restoredOps: restoredOps && restoredOps.length > 0 ? restoredOps.slice() : undefined,
+    createdAt,
+  };
+
+  const habitDiffs: Array<{ date: string; habitId: string; done: boolean; updatedAt: string }> = [];
+  const allHabitDates = new Set<string>([
+    ...Object.keys(prevState.habitLogs || {}),
+    ...Object.keys(nextState.habitLogs || {}),
+  ]);
+  for (const d of allHabitDates) {
+    const prevSet = new Set<string>(
+      Array.isArray(prevState.habitLogs?.[d]) ? prevState.habitLogs[d] : []
+    );
+    const nextSet = new Set<string>(
+      Array.isArray(nextState.habitLogs?.[d]) ? nextState.habitLogs[d] : []
+    );
+    for (const hid of nextSet) {
+      if (!prevSet.has(hid)) {
+        const ts =
+          nextState.habitLogsUpdatedAt?.[`${d}|${hid}`] ||
+          nextState.habitLogsUpdatedAt?.[d] ||
+          createdAt;
+        habitDiffs.push({ date: d, habitId: hid, done: true, updatedAt: ts });
+      }
+    }
+    for (const hid of prevSet) {
+      if (!nextSet.has(hid)) {
+        const ts =
+          nextState.habitLogsUpdatedAt?.[`${d}|${hid}`] ||
+          nextState.habitLogsUpdatedAt?.[d] ||
+          createdAt;
+        habitDiffs.push({ date: d, habitId: hid, done: false, updatedAt: ts });
+      }
+    }
+  }
+
+  const prevIcs = prevState.icsUrl || '';
+  const nextIcs = nextState.icsUrl || '';
+  const prevExtraIcs = prevState.extraIcsUrl || '';
+  const nextExtraIcs = nextState.extraIcsUrl || '';
+  const icsChanged = prevIcs !== nextIcs;
+  const extraIcsChanged = prevExtraIcs !== nextExtraIcs;
+  const calUrlsChanged = icsChanged || extraIcsChanged;
+
+  const diffs: Array<
+    | { kind: 'upsert'; col: EntityCollectionName; id: string; item: Record<string, unknown> }
+    | { kind: 'delete'; col: EntityCollectionName; id: string }
+  > = [];
+
+  for (const col of ENTITY_COLLECTIONS) {
+    const prevList = ((prevState[col] as unknown[]) || []) as Array<Record<string, unknown>>;
+    const nextList = ((nextState[col] as unknown[]) || []) as Array<Record<string, unknown>>;
+    const prevMap = new Map<string, Record<string, unknown>>();
+    for (const it of prevList) {
+      const id = String(it?.id || '');
+      if (id) prevMap.set(id, it);
+    }
+    const nextMap = new Map<string, Record<string, unknown>>();
+    for (const it of nextList) {
+      const id = String(it?.id || '');
+      if (id) nextMap.set(id, it);
+    }
+    for (const [id, nextItem] of nextMap) {
+      const prevItem = prevMap.get(id);
+      if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(nextItem)) {
+        diffs.push({ kind: 'upsert', col, id, item: nextItem });
+      }
+    }
+    for (const id of prevMap.keys()) {
+      if (!nextMap.has(id)) {
+        diffs.push({ kind: 'delete', col, id });
+      }
+    }
+    if (diffs.length > 1) break;
+  }
+
+  if (diffs.length === 0 && !calUrlsChanged && habitDiffs.length === 1) {
+    const hd = habitDiffs[0];
+    return {
+      ...baseMeta,
+      entityType: 'habitLogs',
+      entityId: hd.habitId,
+      action: 'habit_log',
+      fields: {
+        date: hd.date,
+        habitId: hd.habitId,
+        done: hd.done,
+        updatedAt: hd.updatedAt,
+      },
+    };
+  }
+
+  if (diffs.length === 0 && habitDiffs.length === 0 && calUrlsChanged) {
+    const fallbackTs = nextState.calendarUrlsUpdatedAt || createdAt;
+    const urlFields: Record<string, unknown> = {
+      updatedAt: fallbackTs,
+    };
+    if (icsChanged) {
+      urlFields.icsUrl = nextIcs;
+      urlFields.baseIcsUrl = prevIcs;
+      urlFields.icsUrlUpdatedAt = nextState.icsUrlUpdatedAt || fallbackTs;
+      if (prevState.icsUrlUpdatedAt) {
+        urlFields.baseIcsUrlUpdatedAt = prevState.icsUrlUpdatedAt;
+      }
+    }
+    if (extraIcsChanged) {
+      urlFields.extraIcsUrl = nextExtraIcs;
+      urlFields.baseExtraIcsUrl = prevExtraIcs;
+      urlFields.extraIcsUrlUpdatedAt = nextState.extraIcsUrlUpdatedAt || fallbackTs;
+      if (prevState.extraIcsUrlUpdatedAt) {
+        urlFields.baseExtraIcsUrlUpdatedAt = prevState.extraIcsUrlUpdatedAt;
+      }
+    }
+    return {
+      ...baseMeta,
+      entityType: 'settings',
+      entityId: 'calendar-urls',
+      action: 'calendar_urls',
+      fields: urlFields,
+    };
+  }
+
+  if (habitDiffs.length === 0 && !calUrlsChanged && diffs.length === 1) {
+    const d = diffs[0];
+    if (d.kind === 'upsert') {
+      return {
+        ...baseMeta,
+        entityType: d.col,
+        entityId: d.id,
+        action: 'upsert',
+        fields: { item: d.item },
+      };
+    }
+    return {
+      ...baseMeta,
+      entityType: d.col,
+      entityId: d.id,
+      action: 'delete',
+    };
+  }
+
+  const snapshotFields: Record<string, unknown> = {
+    snapshot: stripTransientCachesFromSnapshot(nextState),
+  };
+  if (calUrlsChanged) {
+    snapshotFields.baseCalendarUrls = {
+      icsUrl: prevIcs,
+      extraIcsUrl: prevExtraIcs,
+      icsUrlUpdatedAt: prevState.icsUrlUpdatedAt,
+      extraIcsUrlUpdatedAt: prevState.extraIcsUrlUpdatedAt,
+      calendarUrlsUpdatedAt: prevState.calendarUrlsUpdatedAt,
+    };
+  }
+
+  return {
+    ...baseMeta,
+    entityType: 'state',
+    entityId: 'local-mutation',
+    action: 'state_snapshot',
+    fields: snapshotFields,
+  };
+}
+
+export function hasLocalMirrorDivergence(
+  idbRec: LocalDatabaseRecord,
+  mirrorRec: LocalDatabaseRecord | null
+): boolean {
+  if (!mirrorRec || mirrorRec.connectionId !== idbRec.connectionId) return true;
+  if (idbRec.localSeq > mirrorRec.localSeq) return true;
+  const mirrorOpIds = new Set(mirrorRec.pendingOps.map((o) => o.opId));
+  for (const op of idbRec.pendingOps) {
+    if (!mirrorOpIds.has(op.opId)) return true;
+  }
+  return false;
 }
 
 function safeLocalGet(key: string): string | null {
@@ -179,25 +449,27 @@ export function mergeLocalStates(a: HQState, b: HQState, restoredIds: string[] =
     merged[col] = Array.from(map.values());
   }
 
-  // Merge habitLogs per date using habitLogsUpdatedAt
-  const mergedLogs: Record<string, string[]> = { ...(a.habitLogs || {}) };
-  const mergedLogsTs: Record<string, string> = { ...(a.habitLogsUpdatedAt || {}) };
-  const allDates = new Set<string>([
-    ...Object.keys(a.habitLogs || {}),
-    ...Object.keys(b.habitLogs || {}),
-  ]);
-  for (const d of allDates) {
-    const tsA = Date.parse((a.habitLogsUpdatedAt || {})[d] || '') || aTs;
-    const tsB = Date.parse((b.habitLogsUpdatedAt || {})[d] || '') || bTs;
-    if (tsB >= tsA && b.habitLogs && d in b.habitLogs) {
-      mergedLogs[d] = b.habitLogs[d];
-      if (b.habitLogsUpdatedAt && b.habitLogsUpdatedAt[d]) {
-        mergedLogsTs[d] = b.habitLogsUpdatedAt[d];
-      }
-    }
+  // Merge habitLogs per (date, habitId) and calendar URLs using dedicated timestamps
+  const mergedHabits = mergeHabitLogsStates(a, b);
+  merged.habitLogs = mergedHabits.habitLogs;
+  merged.habitLogsUpdatedAt = mergedHabits.habitLogsUpdatedAt;
+
+  const mergedUrls = mergeCalendarUrlsStates(a, b);
+  merged.icsUrl = mergedUrls.icsUrl;
+  merged.extraIcsUrl = mergedUrls.extraIcsUrl;
+  if (mergedUrls.icsUrlUpdatedAt) {
+    merged.icsUrlUpdatedAt = mergedUrls.icsUrlUpdatedAt;
+  } else {
+    delete merged.icsUrlUpdatedAt;
   }
-  merged.habitLogs = mergedLogs;
-  merged.habitLogsUpdatedAt = mergedLogsTs;
+  if (mergedUrls.extraIcsUrlUpdatedAt) {
+    merged.extraIcsUrlUpdatedAt = mergedUrls.extraIcsUrlUpdatedAt;
+  } else {
+    delete merged.extraIcsUrlUpdatedAt;
+  }
+  if (mergedUrls.calendarUrlsUpdatedAt) {
+    merged.calendarUrlsUpdatedAt = mergedUrls.calendarUrlsUpdatedAt;
+  }
 
   return normalizeStatePure(merged as Partial<HQState> & Record<string, unknown>);
 }
@@ -242,10 +514,12 @@ export function mergeLocalRecords(
     if (op.connectionId === connId && ackedSet.has(op.opId)) continue;
     opMap.set(op.opId, op);
   }
-  const mergedOps = Array.from(opMap.values()).sort((x, y) => {
-    if (x.seq !== y.seq) return x.seq - y.seq;
-    return (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0);
-  });
+  const mergedOps = compactPendingOpsForStorage(
+    Array.from(opMap.values()).sort((x, y) => {
+      if (x.seq !== y.seq) return x.seq - y.seq;
+      return (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0);
+    })
+  );
 
   const restoredOpsMap = new Map<string, RestoredOpIntent>();
   for (const ro of [...(liveRec.restoredOps || []), ...(tabRec.restoredOps || [])]) {
@@ -295,7 +569,9 @@ export function mergeLocalRecords(
   for (const c of liveRec.conflicts) confMap.set(c.id, c);
   for (const c of tabRec.conflicts) confMap.set(c.id, c);
 
+  const urlMerge = mergeCalendarUrlsStates(liveRec.state, tabRec.state);
   let mergedState = mergeLocalStates(liveRec.state, tabRec.state, mergedRestored);
+  const resolvedCalFields = new Set<'icsUrl' | 'extraIcsUrl'>();
   // Ensure every unacked entity op for this connection is reflected in mergedState
   // so torn localStorage mirrors or concurrent tab commits can never drop a queued entity.
   const connUnackedOps = mergedOps.filter(
@@ -304,7 +580,15 @@ export function mergeLocalRecords(
   if (connUnackedOps.length > 0) {
     const missingOps: OpEntry[] = [];
     const deletedSet = new Set(mergedState.deletedIds || []);
+    const calUrlOpsToCheck: OpEntry[] = [];
     for (const op of connUnackedOps) {
+      if (op.entityType === 'settings' && op.action === 'calendar_urls' && op.fields) {
+        calUrlOpsToCheck.push(op);
+        continue;
+      }
+      if (!ENTITY_COLLECTIONS.includes(op.entityType as EntityCollectionName)) {
+        continue;
+      }
       if (deletedSet.has(op.entityId)) continue;
       const colList = (mergedState[op.entityType as EntityCollectionName] as Array<Record<string, unknown>> | undefined) || [];
       const exists = colList.some((item) => String(item?.id || '') === op.entityId);
@@ -312,8 +596,93 @@ export function mergeLocalRecords(
         missingOps.push(op);
       }
     }
+
+    // Fold latest unacked calendar_urls op per field and replay only if mergedState still holds its base value
+    if (calUrlOpsToCheck.length > 0) {
+      const sortedCalOps = [...calUrlOpsToCheck].sort((x, y) => x.seq - y.seq);
+      const foldedCal: Partial<
+        Record<
+          'icsUrl' | 'extraIcsUrl',
+          { targetVal: string; baseVal?: string; tsStr?: string; op: OpEntry }
+        >
+      > = {};
+      for (const op of sortedCalOps) {
+        const fields = op.fields!;
+        for (const [field, tsKey, baseKey] of [
+          ['icsUrl', 'icsUrlUpdatedAt', 'baseIcsUrl'],
+          ['extraIcsUrl', 'extraIcsUrlUpdatedAt', 'baseExtraIcsUrl'],
+        ] as const) {
+          if (typeof fields[field] !== 'string') continue;
+          const prevFold = foldedCal[field];
+          foldedCal[field] = {
+            targetVal: fields[field] as string,
+            baseVal:
+              prevFold !== undefined
+                ? prevFold.baseVal
+                : typeof fields[baseKey] === 'string'
+                  ? (fields[baseKey] as string)
+                  : undefined,
+            tsStr:
+              typeof fields[tsKey] === 'string'
+                ? (fields[tsKey] as string)
+                : typeof fields.updatedAt === 'string'
+                  ? (fields.updatedAt as string)
+                  : op.createdAt,
+            op,
+          };
+        }
+      }
+      const syntheticFields: Record<string, unknown> = {};
+      let syntheticSeq = 0;
+      let syntheticCreatedAt = '';
+      let syntheticOpId = '';
+      for (const [field, tsKey, baseKey] of [
+        ['icsUrl', 'icsUrlUpdatedAt', 'baseIcsUrl'],
+        ['extraIcsUrl', 'extraIcsUrlUpdatedAt', 'baseExtraIcsUrl'],
+      ] as const) {
+        const entry = foldedCal[field];
+        if (!entry) continue;
+        const curVal = typeof mergedState[field] === 'string' ? (mergedState[field] as string) : '';
+        if (entry.baseVal !== undefined) {
+          if (curVal === entry.targetVal) {
+            resolvedCalFields.add(field);
+          } else if (curVal === entry.baseVal) {
+            resolvedCalFields.add(field);
+            syntheticFields[field] = entry.targetVal;
+            syntheticFields[baseKey] = entry.baseVal;
+            if (entry.tsStr) syntheticFields[tsKey] = entry.tsStr;
+            if (entry.op.seq >= syntheticSeq) {
+              syntheticSeq = entry.op.seq;
+              syntheticCreatedAt = entry.op.createdAt;
+              syntheticOpId = entry.op.opId;
+            }
+          }
+        }
+      }
+      if (syntheticOpId) {
+        missingOps.push({
+          opId: syntheticOpId,
+          seq: syntheticSeq,
+          connectionId: connId,
+          baseRevision: mergedState.revision,
+          entityType: 'settings',
+          entityId: 'calendar-urls',
+          action: 'calendar_urls',
+          fields: syntheticFields,
+          createdAt: syntheticCreatedAt,
+        });
+      }
+    }
+
     if (missingOps.length > 0) {
-      mergedState = applyPendingOpsToSnapshot(mergedState, missingOps).state;
+      const replayed = applyPendingOpsToSnapshot(mergedState, missingOps);
+      mergedState = replayed.state;
+      for (const c of replayed.conflicts) confMap.set(c.id, c);
+    }
+  }
+  for (const c of urlMerge.conflicts) {
+    if (!resolvedCalFields.has(c.field as 'icsUrl' | 'extraIcsUrl')) {
+      confMap.set(c.id, c);
     }
   }
   return {
@@ -752,6 +1121,10 @@ export async function persistLocalTransaction(
       }
     }
 
+    preMerged = {
+      ...preMerged,
+      pendingOps: compactPendingOpsForStorage(preMerged.pendingOps),
+    };
     const idbRes = await commitRecordToIDB(preMerged, ackOpts);
     let finalRecord = idbRes.committed || preMerged;
 
@@ -768,11 +1141,21 @@ export async function persistLocalTransaction(
       }
     }
 
+    finalRecord = {
+      ...finalRecord,
+      pendingOps: compactPendingOpsForStorage(finalRecord.pendingOps),
+    };
     const mirrored = mirrorRecordToLocalStorage(finalRecord);
     if (!mirrored) {
-      return { ok: false, committed: finalRecord, error: 'Недостаточно прав или места в локальном хранилище браузера' };
+      return {
+        ok: false,
+        idbOk: idbRes.ok,
+        mirrorOk: false,
+        committed: finalRecord,
+        error: 'Недостаточно прав или места в локальном хранилище браузера',
+      };
     }
-    return { ...idbRes, committed: finalRecord };
+    return { ...idbRes, idbOk: idbRes.ok, mirrorOk: true, committed: finalRecord };
   });
 }
 

@@ -553,7 +553,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               ];
               const placements = computeOverlapColumns(timedItems);
               const isRealToday = d === today;
-              const colFree = computeFreeWindowsForDay(d, colCal, colTasks, 60, nowDateObj).slice(0, 2);
+              const colFree = computeFreeWindowsForDay(d, calendarEvents, tasks, 60, nowDateObj).slice(0, 2);
 
               return (
                 <div

@@ -40,11 +40,14 @@ import {
   STATE_SCHEMA_VERSION,
   SyncConflict,
 } from '../core/contracts';
-import { applyPendingOpsToSnapshot } from '../core/merge';
+import { applyPendingOpsToSnapshot, verifyCalendarUrlsPushAck } from '../core/merge';
 import {
   AckCommitOptions,
+  buildCompactOpForMutation,
   buildDiagnosticEvent,
+  compactPendingOpsForStorage,
   createBackupBeforeSwitch,
+  hasLocalMirrorDivergence,
   JOURNAL_KEY_V2,
   LEGACY_STATE_KEY,
   mergeLocalRecords,
@@ -160,6 +163,47 @@ function withTombstone(prev: HQState, deletedId: string): string[] {
   const cur = prev.deletedIds || [];
   if (cur.includes(deletedId)) return cur.slice(-300);
   return [...cur, deletedId].slice(-300);
+}
+
+function mergeConflictsById(existing: SyncConflict[], incoming: SyncConflict[]): SyncConflict[] {
+  if (incoming.length === 0) return existing;
+  const map = new Map<string, SyncConflict>();
+  for (const c of existing) map.set(c.id, c);
+  for (const c of incoming) map.set(c.id, c);
+  return Array.from(map.values());
+}
+
+function stripCalendarUrlFieldFromOps(
+  ops: OpEntry[],
+  connectionId: string,
+  field: 'icsUrl' | 'extraIcsUrl'
+): OpEntry[] {
+  const tsKey = field === 'icsUrl' ? 'icsUrlUpdatedAt' : 'extraIcsUrlUpdatedAt';
+  const baseKey = field === 'icsUrl' ? 'baseIcsUrl' : 'baseExtraIcsUrl';
+  const baseTsKey = field === 'icsUrl' ? 'baseIcsUrlUpdatedAt' : 'baseExtraIcsUrlUpdatedAt';
+  const otherField = field === 'icsUrl' ? 'extraIcsUrl' : 'icsUrl';
+  const out: OpEntry[] = [];
+  for (const op of ops) {
+    if (
+      op.connectionId === connectionId &&
+      op.entityType === 'settings' &&
+      op.action === 'calendar_urls' &&
+      op.fields &&
+      typeof op.fields[field] === 'string'
+    ) {
+      if (typeof op.fields[otherField] === 'string') {
+        const nextFields: Record<string, unknown> = { ...op.fields };
+        delete nextFields[field];
+        delete nextFields[tsKey];
+        delete nextFields[baseKey];
+        delete nextFields[baseTsKey];
+        out.push({ ...op, fields: nextFields });
+      }
+      continue;
+    }
+    out.push(op);
+  }
+  return out;
 }
 
 export function useHQStore() {
@@ -340,7 +384,9 @@ export function useHQStore() {
             (o) => !(o.connectionId === activeConnId && combinedAckedSet.has(o.opId))
           );
           const hasExtraOps = unackedIdbOps.some((o) => !curOpIds.has(o.opId));
-          if (idbV2.localSeq > localSeqRef.current || hasExtraOps) {
+          const liveMirror = readLatestLocalRecordSync(settingsRef.current);
+          const mirrorDiverged = hasLocalMirrorDivergence(idbV2, liveMirror);
+          if (idbV2.localSeq > localSeqRef.current || hasExtraOps || mirrorDiverged) {
             const currentRec: LocalDatabaseRecord = {
               schemaVersion: STATE_SCHEMA_VERSION,
               connectionId: activeConnId,
@@ -374,6 +420,12 @@ export function useHQStore() {
             void persistLocalTransaction(merged, {
               ackedOpIds: ackedOpIdsRef.current,
               connectionId: activeConnId,
+            }).then((res) => {
+              if (!res.ok) {
+                setStorageError(res.error || 'Недостаточно прав или места в локальном хранилище браузера');
+              } else {
+                setStorageError(null);
+              }
             });
             return;
           }
@@ -534,6 +586,38 @@ export function useHQStore() {
           return false;
         }
         if (!resp.ok) {
+          if (resp.code === 'CALENDAR_URLS_CONFLICT') {
+            recordDiagnostic(batchOpIds[0] || 'push', 'CALENDAR_URLS_CONFLICT', Date.now() - startedAt);
+            const rawRemote = resp.state || (await pullCloudState(cfg)).state;
+            if (rawRemote) {
+              const remote = normalizeState(rawRemote);
+              serverRevisionRef.current = remote.revision;
+              const replayed = applyPendingOpsToSnapshot(remote, pendingOpsRef.current);
+              const rawRespConflicts = (resp as { conflicts?: SyncConflict[] }).conflicts;
+              const respConflicts = Array.isArray(rawRespConflicts) ? rawRespConflicts : [];
+              const nextConflicts = mergeConflictsById(
+                mergeConflictsById(conflictsRef.current, replayed.conflicts),
+                respConflicts
+              );
+              stateRef.current = replayed.state;
+              conflictsRef.current = nextConflicts;
+              setState(replayed.state);
+              setConflicts(nextConflicts);
+              await persistCurrent(
+                replayed.state,
+                pendingOpsRef.current,
+                restoredIdsRef.current,
+                nextConflicts,
+                lastSyncedAtRef.current,
+                activeConnId
+              );
+            }
+            autoRetryPausedRef.current = true;
+            nextAutoPushAtRef.current = Date.now() + 60000;
+            setSyncStatus('error');
+            setSyncError('Конфликт адресов календарей — выберите версию в «Состояние данных»');
+            return false;
+          }
           if (resp.code === 'STALE_REVISION' || resp.requireResync) {
             recordDiagnostic(batchOpIds[0] || 'push', 'STALE_REVISION', Date.now() - startedAt);
             const pullResp = await pullCloudState(cfg);
@@ -541,7 +625,7 @@ export function useHQStore() {
               const remote = normalizeState(pullResp.state);
               serverRevisionRef.current = remote.revision;
               const replayed = applyPendingOpsToSnapshot(remote, pendingOpsRef.current);
-              const nextConflicts = [...conflictsRef.current, ...replayed.conflicts];
+              const nextConflicts = mergeConflictsById(conflictsRef.current, replayed.conflicts);
               stateRef.current = replayed.state;
               conflictsRef.current = nextConflicts;
               setState(replayed.state);
@@ -583,6 +667,25 @@ export function useHQStore() {
         } else {
           const isLegacyServer = resp.version === undefined || resp.version < 13;
           confirmedSet = new Set(isLegacyServer ? batchOpIds : []);
+        }
+        let calendarUrlAckConflicts: SyncConflict[] = [];
+        let hasUnappliedCalendarUrlOps = false;
+        if (resp.state) {
+          const urlAckCheck = verifyCalendarUrlsPushAck(
+            batchOps,
+            confirmedSet,
+            normalizeState(resp.state),
+            { deduped: Boolean(resp.deduped) }
+          );
+          if (urlAckCheck.unappliedOpIds.length > 0) {
+            hasUnappliedCalendarUrlOps = true;
+            for (const unappliedId of urlAckCheck.unappliedOpIds) {
+              confirmedSet.delete(unappliedId);
+            }
+          }
+          if (urlAckCheck.conflicts.length > 0) {
+            calendarUrlAckConflicts = urlAckCheck.conflicts;
+          }
         }
         let remainingOps = pendingOpsRef.current.filter((op) => !confirmedSet.has(op.opId));
         const allBatchConfirmed = batchOpIds.length === 0 || confirmedSet.size === batchOpIds.length;
@@ -673,7 +776,7 @@ export function useHQStore() {
             remoteUpdatedAt: resp.state?.updatedAt || conflictNow,
             detectedAt: conflictNow,
           }));
-          nextConflicts = [...nextConflicts, ...newRestoreConflicts];
+          nextConflicts = mergeConflictsById(nextConflicts, newRestoreConflicts);
         }
         if (resp.state) {
           const remote = normalizeState({
@@ -688,7 +791,7 @@ export function useHQStore() {
           if (activeRemaining.length > 0) {
             const replayed = applyPendingOpsToSnapshot(remote, activeRemaining);
             nextState = replayed.state;
-            nextConflicts = [...nextConflicts, ...replayed.conflicts];
+            nextConflicts = mergeConflictsById(nextConflicts, replayed.conflicts);
           } else {
             nextState = remote;
           }
@@ -700,6 +803,9 @@ export function useHQStore() {
             lessonsCache: resp.lessons ?? stateRef.current.lessonsCache,
             lessonsUpdatedAt: resp.lessonsUpdatedAt || stateRef.current.lessonsUpdatedAt,
           };
+        }
+        if (calendarUrlAckConflicts.length > 0) {
+          nextConflicts = mergeConflictsById(nextConflicts, calendarUrlAckConflicts);
         }
 
         const syncedNow = new Date().toISOString();
@@ -728,6 +834,11 @@ export function useHQStore() {
           autoRetryPausedRef.current = false;
           nextAutoPushAtRef.current = 0;
           nextPollAllowedAtRef.current = 0;
+        } else if (hasUnappliedCalendarUrlOps) {
+          autoRetryPausedRef.current = true;
+          nextAutoPushAtRef.current = Date.now() + 60000;
+          setSyncStatus('error');
+          setSyncError('Конфликт адресов календарей — выберите версию в «Состояние данных»');
         } else {
           backoffStepRef.current = Math.min(4, backoffStepRef.current + 1);
           nextPollAllowedAtRef.current = Date.now() + 15000 * Math.pow(2, backoffStepRef.current);
@@ -896,23 +1007,18 @@ export function useHQStore() {
           },
         ];
       }
-      const newOp: OpEntry = {
+      const newOp: OpEntry = buildCompactOpForMutation({
         opId: newOpId,
         seq: localSeqRef.current,
         connectionId: activeConnId,
         baseRevision: serverRevisionRef.current,
-        entityType: 'state',
-        entityId: 'local-mutation',
-        action: 'state_snapshot',
-        fields: { snapshot: next },
-        restoredIds: baseRestored.length > 0 ? baseRestored.slice() : undefined,
-        restoredOps: nextRestoredOps.length > 0 ? nextRestoredOps.slice() : undefined,
+        prevState: baseState,
+        nextState: next,
+        restoredIds: baseRestored,
+        restoredOps: nextRestoredOps,
         createdAt: nowIso,
-      };
-      const otherOps = baseOps.filter(
-        (op) => !(op.connectionId === activeConnId && op.action === 'state_snapshot')
-      );
-      const nextOps = [...otherOps, newOp];
+      });
+      const nextOps = compactPendingOpsForStorage([...baseOps, newOp]);
       stateRef.current = next;
       pendingOpsRef.current = nextOps;
       restoredIdsRef.current = baseRestored;
@@ -1030,7 +1136,7 @@ export function useHQStore() {
             if (activeOps.length > 0) {
               const replayed = applyPendingOpsToSnapshot(remote, activeOps);
               finalState = replayed.state;
-              nextConflicts = [...nextConflicts, ...replayed.conflicts];
+              nextConflicts = mergeConflictsById(nextConflicts, replayed.conflicts);
             }
             const syncedNow = new Date().toISOString();
             isDemoRef.current = false;
@@ -2422,12 +2528,34 @@ export function useHQStore() {
     (icsUrl: string, extraIcsUrl?: string) => {
       const norm1 = icsUrl.trim().replace(/^webcal:\/\//i, 'https://');
       const norm2 = (extraIcsUrl || '').trim().replace(/^webcal:\/\//i, 'https://');
-      mutate((prev) => ({
-        ...prev,
-        icsUrl: norm1,
-        extraIcsUrl: norm2,
-        calendarUrlsUpdatedAt: new Date().toISOString(),
-      }));
+      const connId = computeConnectionId(settingsRef.current.endpointUrl);
+      const live = readLatestLocalRecordSync(settingsRef.current);
+      const hasLive = live && live.connectionId === connId;
+      const sameAsState =
+        (stateRef.current.icsUrl || '') === norm1 &&
+        (stateRef.current.extraIcsUrl || '') === norm2;
+      const sameAsLive =
+        !hasLive ||
+        ((live.state.icsUrl || '') === norm1 && (live.state.extraIcsUrl || '') === norm2);
+      if (sameAsState && sameAsLive) return;
+      mutate((prev) => {
+        const prev1 = prev.icsUrl || '';
+        const prev2 = prev.extraIcsUrl || '';
+        const changed1 = prev1 !== norm1;
+        const changed2 = prev2 !== norm2;
+        if (!changed1 && !changed2) return prev;
+        const nowIso = new Date().toISOString();
+        const nextIcsTs = changed1 ? nowIso : (prev.icsUrlUpdatedAt || prev.calendarUrlsUpdatedAt);
+        const nextExtraTs = changed2 ? nowIso : (prev.extraIcsUrlUpdatedAt || prev.calendarUrlsUpdatedAt);
+        return {
+          ...prev,
+          icsUrl: norm1,
+          extraIcsUrl: norm2,
+          icsUrlUpdatedAt: nextIcsTs,
+          extraIcsUrlUpdatedAt: nextExtraTs,
+          calendarUrlsUpdatedAt: nowIso,
+        };
+      });
     },
     [mutate]
   );
@@ -2497,6 +2625,49 @@ export function useHQStore() {
       const remaining = conflictsRef.current.filter((c) => c.id !== conflictId);
       conflictsRef.current = remaining;
       setConflicts(remaining);
+      const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
+      if (
+        target.entityType === 'settings' &&
+        (target.field === 'icsUrl' || target.field === 'extraIcsUrl')
+      ) {
+        const urlField = target.field;
+        const tsKey = urlField === 'icsUrl' ? 'icsUrlUpdatedAt' : 'extraIcsUrlUpdatedAt';
+        const cleanedOps = stripCalendarUrlFieldFromOps(
+          pendingOpsRef.current,
+          activeConnId,
+          urlField
+        );
+        pendingOpsRef.current = cleanedOps;
+        setPendingOps(cleanedOps);
+        autoRetryPausedRef.current = false;
+        if (choice === 'local' && typeof target.localValue === 'string') {
+          const nowIso = new Date().toISOString();
+          mutate((prev) => ({
+            ...prev,
+            [urlField]: target.localValue as string,
+            [tsKey]: nowIso,
+            calendarUrlsUpdatedAt: nowIso,
+          }));
+        } else if (choice === 'remote' && typeof target.remoteValue === 'string') {
+          const nextState: HQState = {
+            ...stateRef.current,
+            [urlField]: target.remoteValue,
+            [tsKey]: target.remoteUpdatedAt || stateRef.current[tsKey],
+          };
+          stateRef.current = nextState;
+          setState(nextState);
+          void persistCurrent(
+            nextState,
+            cleanedOps,
+            restoredIdsRef.current,
+            remaining,
+            lastSyncedAtRef.current,
+            activeConnId
+          );
+        }
+        showToast(choice === 'local' ? 'Оставлена локальная версия' : 'Принята облачная версия');
+        return;
+      }
       if (choice === 'local' && target.localValue !== undefined) {
         const nowIso = new Date().toISOString();
         mutate((prev) => {
@@ -2513,7 +2684,6 @@ export function useHQStore() {
           return prev;
         });
       } else {
-        const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
         void persistCurrent(
           stateRef.current,
           pendingOpsRef.current,
@@ -2530,18 +2700,56 @@ export function useHQStore() {
 
   const retryStorageSave = useCallback(async () => {
     const activeConnId = computeConnectionId(settingsRef.current.endpointUrl);
-    const ok = await persistCurrent(
-      stateRef.current,
-      pendingOpsRef.current,
-      restoredIdsRef.current,
-      conflictsRef.current,
+    const idbV2 = await readRecordFromIDB();
+    let targetState = stateRef.current;
+    let targetOps = pendingOpsRef.current;
+    let targetRestored = restoredIdsRef.current;
+    let targetConflicts = conflictsRef.current;
+    if (idbV2 && idbV2.connectionId === activeConnId) {
+      const currentRec: LocalDatabaseRecord = {
+        schemaVersion: STATE_SCHEMA_VERSION,
+        connectionId: activeConnId,
+        isDemo: isDemoRef.current,
+        serverRevision: serverRevisionRef.current,
+        localSeq: localSeqRef.current,
+        state: targetState,
+        pendingOps: targetOps,
+        conflicts: targetConflicts,
+        restoredIds: targetRestored,
+        restoredOps: restoredOpsRef.current,
+        ackedOpIds: ackedOpIdsRef.current,
+        lastSyncedAt: lastSyncedAtRef.current,
+      };
+      const merged = mergeLocalRecords(currentRec, idbV2, {
+        ackedOpIds: ackedOpIdsRef.current,
+        connectionId: activeConnId,
+      });
+      targetState = merged.state;
+      targetOps = merged.pendingOps;
+      targetRestored = merged.restoredIds;
+      targetConflicts = merged.conflicts;
+      localSeqRef.current = merged.localSeq;
+      stateRef.current = targetState;
+      pendingOpsRef.current = targetOps;
+      restoredIdsRef.current = targetRestored;
+      restoredOpsRef.current = merged.restoredOps || restoredOpsRef.current;
+      conflictsRef.current = targetConflicts;
+      setState(targetState);
+      setPendingOps(targetOps);
+      setConflicts(targetConflicts);
+    }
+    const res = await persistCurrent(
+      targetState,
+      targetOps,
+      targetRestored,
+      targetConflicts,
       lastSyncedAtRef.current,
       activeConnId
     );
-    if (ok) {
+    if (res.ok) {
       showToast('Локальное сохранение восстановлено');
     }
-    return ok;
+    return res.ok;
   }, [persistCurrent, showToast]);
 
   const exportLocalBackupJson = useCallback(() => {

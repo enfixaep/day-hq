@@ -170,9 +170,31 @@ export interface FreeWindow {
   durationMins: number;
 }
 
+function getDayOccupancyInterval(
+  itemDate: string,
+  startTime: string | undefined,
+  endTime: string | undefined,
+  targetDateIso: string,
+  prevDateIso: string,
+  isContinuation?: boolean
+): [number, number] | null {
+  const s = timeToMinutes(startTime);
+  const e = timeToMinutes(endTime);
+  if (s === null || e === null || e === s) return null;
+
+  if (itemDate === targetDateIso) {
+    return [s, e < s ? 1440 : e];
+  }
+  if (itemDate === prevDateIso && !isContinuation && endTime !== '24:00' && e < s && e > 0) {
+    return [0, e];
+  }
+  return null;
+}
+
 /**
  * Computes clean free windows (>= minDurationMins, default 60m) during waking hours (08:30–22:00)
- * on `dateIso`, respecting a 20-min buffer around fixed calendar blocks and existing tasks.
+ * on `dateIso`, respecting a 25-min buffer around fixed calendar blocks and a 10-min buffer
+ * after open tasks, including overnight items carrying over from the previous day.
  */
 export function computeFreeWindowsForDay(
   dateIso: string,
@@ -184,6 +206,7 @@ export function computeFreeWindowsForDay(
   const DAY_START = 8 * 60 + 30;
   const DAY_END = 22 * 60 + 30;
   const CAL_BUFFER = 25;
+  const prevDateIso = addDaysISO(dateIso, -1);
 
   const isToday = dateIso === formatLocalISO(now);
   const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
@@ -196,29 +219,27 @@ export function computeFreeWindowsForDay(
   const blocked: Array<[number, number]> = [];
 
   for (const ev of calendarEvents) {
-    if (ev.date !== dateIso) continue;
-    const s = timeToMinutes(ev.startTime);
-    const e = timeToMinutes(ev.endTime);
-    if (s !== null && e !== null) {
-      if (e === s) continue;
-      const effEnd = e < s ? 1440 : e;
-      const bs = Math.max(effectiveStart, s - CAL_BUFFER);
-      const be = Math.min(DAY_END, effEnd + CAL_BUFFER);
-      if (be > bs) blocked.push([bs, be]);
-    }
+    const occ = getDayOccupancyInterval(
+      ev.date,
+      ev.startTime,
+      ev.endTime,
+      dateIso,
+      prevDateIso,
+      ev.isContinuation
+    );
+    if (!occ) continue;
+    const bs = Math.max(effectiveStart, occ[0] - CAL_BUFFER);
+    const be = Math.min(DAY_END, occ[1] + CAL_BUFFER);
+    if (be > bs) blocked.push([bs, be]);
   }
 
   for (const t of tasks) {
-    if (t.date !== dateIso || t.done) continue;
-    const s = timeToMinutes(t.startTime);
-    const e = timeToMinutes(t.endTime);
-    if (s !== null && e !== null) {
-      if (e === s) continue;
-      const effEnd = e < s ? 1440 : e;
-      const bs = Math.max(effectiveStart, s);
-      const be = Math.min(DAY_END, effEnd + 10);
-      if (be > bs) blocked.push([bs, be]);
-    }
+    if (t.done) continue;
+    const occ = getDayOccupancyInterval(t.date, t.startTime, t.endTime, dateIso, prevDateIso);
+    if (!occ) continue;
+    const bs = Math.max(effectiveStart, occ[0]);
+    const be = Math.min(DAY_END, occ[1] + 10);
+    if (be > bs) blocked.push([bs, be]);
   }
 
   blocked.sort((a, b) => a[0] - b[0]);
@@ -277,6 +298,7 @@ export function findSmartSlotForDay(
 ): { startTime: string; endTime: string } | null {
   const LESSON_BUFFER = 25;
   const TASK_BUFFER = 10;
+  const prevDateIso = addDaysISO(dateIso, -1);
 
   const isToday = dateIso === formatLocalISO(now);
   const currentMins = isToday ? now.getHours() * 60 + now.getMinutes() : 0;
@@ -290,25 +312,23 @@ export function findSmartSlotForDay(
   const blocked: Array<[number, number]> = [];
 
   for (const l of lessons) {
-    if (l.date !== dateIso) continue;
-    const s = timeToMinutes(l.startTime);
-    const e = timeToMinutes(l.endTime);
-    if (s !== null && e !== null) {
-      if (e === s) continue;
-      const effEnd = e < s ? 1440 : e;
-      blocked.push([Math.max(0, s - LESSON_BUFFER), effEnd + LESSON_BUFFER]);
-    }
+    const occ = getDayOccupancyInterval(
+      l.date,
+      l.startTime,
+      l.endTime,
+      dateIso,
+      prevDateIso,
+      l.isContinuation
+    );
+    if (!occ) continue;
+    blocked.push([Math.max(0, occ[0] - LESSON_BUFFER), occ[1] + LESSON_BUFFER]);
   }
 
   for (const t of tasks) {
-    if (t.date !== dateIso || t.done) continue;
-    const s = timeToMinutes(t.startTime);
-    const e = timeToMinutes(t.endTime);
-    if (s !== null && e !== null) {
-      if (e === s) continue;
-      const effEnd = e < s ? 1440 : e;
-      blocked.push([s, effEnd + TASK_BUFFER]);
-    }
+    if (t.done) continue;
+    const occ = getDayOccupancyInterval(t.date, t.startTime, t.endTime, dateIso, prevDateIso);
+    if (!occ) continue;
+    blocked.push([occ[0], occ[1] + TASK_BUFFER]);
   }
 
   blocked.sort((a, b) => a[0] - b[0]);

@@ -21,7 +21,7 @@ const REV_META_CACHE_KEY = 'hq_rev_meta_v1';
 const STATE_CACHE_TTL_SEC = 600;
 const STATE_CACHE_MAX_BYTES = 92000;
 const SERVER_API_VERSION = 19;
-const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-rc1';
+const SERVER_BUILD_ID = 'dayhq-gas-v19-v3-rc2';
 const SERVER_SCHEMA_VERSION = 2;
 const SERVER_PROTOCOL_VERSION = 2;
 
@@ -222,7 +222,7 @@ const V3_MODULE_NAMES = ['planning', 'habits', 'calendar', 'memory', 'sync', 'co
 const V3_MODULE_FIELDS = {
   planning: ['tasks', 'deadlines', 'inbox', 'routines', 'customEvents'],
   habits: ['habits', 'habitLogs', 'habitLogsUpdatedAt'],
-  calendar: ['lessonsCache', 'lessonsUpdatedAt', 'gcalEventsCache', 'calendarUrlsUpdatedAt', 'icsUrl', 'extraIcsUrl', 'icsUrls'],
+  calendar: ['lessonsCache', 'lessonsUpdatedAt', 'gcalEventsCache', 'calendarUrlsUpdatedAt', 'icsUrl', 'extraIcsUrl', 'icsUrlUpdatedAt', 'extraIcsUrlUpdatedAt', 'icsUrls'],
   memory: ['memory', 'agentLogs'],
   sync: [
     'deletedIds',
@@ -2301,12 +2301,232 @@ function doPost(e) {
         cleanDeletedList.push(did);
       });
 
-      const urlsFromClient =
-        (Date.parse(incoming.calendarUrlsUpdatedAt || '') || 0) >
-        (Date.parse(current.calendarUrlsUpdatedAt || '') || 0);
-      const urlSrc = urlsFromClient ? incoming : current;
-      const nextIcsUrl = urlSrc.icsUrl || '';
-      const nextExtraIcsUrl = urlSrc.extraIcsUrl || '';
+      const urlBase =
+        body.calendarUrlsBase && typeof body.calendarUrlsBase === 'object'
+          ? body.calendarUrlsBase
+          : null;
+      const srvIcs = typeof current.icsUrl === 'string' ? current.icsUrl : '';
+      const cliIcs = typeof incoming.icsUrl === 'string' ? incoming.icsUrl : '';
+      const srvExtra = typeof current.extraIcsUrl === 'string' ? current.extraIcsUrl : '';
+      const cliExtra = typeof incoming.extraIcsUrl === 'string' ? incoming.extraIcsUrl : '';
+      const icsDiffers = srvIcs !== cliIcs;
+      const extraDiffers = srvExtra !== cliExtra;
+      const bothUrlFieldsDiffer = icsDiffers && extraDiffers;
+      const srvSharedUrlTs = Date.parse(current.calendarUrlsUpdatedAt || '') || 0;
+      const cliSharedUrlTs = Date.parse(incoming.calendarUrlsUpdatedAt || '') || 0;
+      const srvIcsTs = Date.parse(current.icsUrlUpdatedAt || '') || 0;
+      const srvExtraTs = Date.parse(current.extraIcsUrlUpdatedAt || '') || 0;
+      const cliIcsTs = Date.parse(incoming.icsUrlUpdatedAt || '') || 0;
+      const cliExtraTs = Date.parse(incoming.extraIcsUrlUpdatedAt || '') || 0;
+      const hasSrvPerUrlTs = Boolean(current.icsUrlUpdatedAt || current.extraIcsUrlUpdatedAt);
+      const hasCliPerUrlTs = Boolean(incoming.icsUrlUpdatedAt || incoming.extraIcsUrlUpdatedAt);
+
+      function makeUrlConflict(fieldKey, tsKey, localVal, remoteVal) {
+        return {
+          id: 'conf-settings-calendar-urls-' + fieldKey,
+          entityType: 'settings',
+          entityId: 'calendar-urls',
+          entityTitle: 'Адреса календарей',
+          field: fieldKey,
+          localValue: localVal,
+          remoteValue: remoteVal,
+          localUpdatedAt: incoming[tsKey] || incoming.calendarUrlsUpdatedAt || nowIso,
+          remoteUpdatedAt: current[tsKey] || current.calendarUrlsUpdatedAt || nowIso,
+          detectedAt: nowIso,
+        };
+      }
+
+      const calendarUrlConflicts = [];
+      const hasExplicitUrlBase =
+        Boolean(urlBase) &&
+        (typeof urlBase.icsUrl === 'string' || typeof urlBase.extraIcsUrl === 'string');
+
+      if (!hasExplicitUrlBase) {
+        if (!hasCliPerUrlTs && hasSrvPerUrlTs) {
+          if (
+            bothUrlFieldsDiffer &&
+            cliSharedUrlTs > 0 &&
+            (cliSharedUrlTs > srvIcsTs || cliSharedUrlTs > srvExtraTs || cliSharedUrlTs === srvSharedUrlTs)
+          ) {
+            calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+            calendarUrlConflicts.push(
+              makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+            );
+          } else if (
+            hasExplicitBase &&
+            clientBaseRev < currentServerRev &&
+            (icsDiffers || extraDiffers) &&
+            cliSharedUrlTs >= srvSharedUrlTs &&
+            cliSharedUrlTs > 0
+          ) {
+            if (icsDiffers) {
+              calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+            }
+            if (extraDiffers) {
+              calendarUrlConflicts.push(
+                makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+              );
+            }
+          }
+        } else if (!hasSrvPerUrlTs && !hasCliPerUrlTs) {
+          if (cliSharedUrlTs === srvSharedUrlTs && cliSharedUrlTs > 0 && (icsDiffers || extraDiffers)) {
+            if (icsDiffers) {
+              calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+            }
+            if (extraDiffers) {
+              calendarUrlConflicts.push(
+                makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+              );
+            }
+          } else if (
+            hasExplicitBase &&
+            clientBaseRev < currentServerRev &&
+            bothUrlFieldsDiffer &&
+            cliSharedUrlTs > srvSharedUrlTs
+          ) {
+            calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+            calendarUrlConflicts.push(
+              makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+            );
+          }
+        } else if (hasSrvPerUrlTs && hasCliPerUrlTs) {
+          if (icsDiffers && cliIcsTs === srvIcsTs && cliIcsTs > 0) {
+            calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+          }
+          if (extraDiffers && cliExtraTs === srvExtraTs && cliExtraTs > 0) {
+            calendarUrlConflicts.push(
+              makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+            );
+          }
+        } else if (!hasSrvPerUrlTs && hasCliPerUrlTs) {
+          const minCliFieldTs = Math.min(cliIcsTs, cliExtraTs);
+          if (
+            icsDiffers &&
+            cliIcsTs > 0 &&
+            (cliIcsTs === srvSharedUrlTs || (cliIcsTs < srvSharedUrlTs && cliIcsTs > minCliFieldTs))
+          ) {
+            calendarUrlConflicts.push(makeUrlConflict('icsUrl', 'icsUrlUpdatedAt', cliIcs, srvIcs));
+          }
+          if (
+            extraDiffers &&
+            cliExtraTs > 0 &&
+            (cliExtraTs === srvSharedUrlTs ||
+              (cliExtraTs < srvSharedUrlTs && cliExtraTs > minCliFieldTs))
+          ) {
+            calendarUrlConflicts.push(
+              makeUrlConflict('extraIcsUrl', 'extraIcsUrlUpdatedAt', cliExtra, srvExtra)
+            );
+          }
+        }
+      }
+
+      function pickCalendarUrlField(fieldKey, tsKey) {
+        const srvVal = typeof current[fieldKey] === 'string' ? current[fieldKey] : '';
+        const cliVal = typeof incoming[fieldKey] === 'string' ? incoming[fieldKey] : '';
+        const srvFieldTs = Date.parse(current[tsKey] || '') || 0;
+        const cliFieldTs = Date.parse(incoming[tsKey] || '') || 0;
+        if (srvVal === cliVal) {
+          if (srvFieldTs > 0 || cliFieldTs > 0) {
+            return {
+              val: srvVal,
+              ts: cliFieldTs > srvFieldTs ? incoming[tsKey] : current[tsKey],
+            };
+          }
+          return {
+            val: srvVal,
+            ts: current[tsKey] || current.calendarUrlsUpdatedAt || undefined,
+          };
+        }
+        if (urlBase && typeof urlBase[fieldKey] === 'string') {
+          const baseVal = urlBase[fieldKey];
+          const cliChanged = cliVal !== baseVal;
+          const srvChanged = srvVal !== baseVal;
+          const cliEff = cliFieldTs > 0 ? cliFieldTs : cliSharedUrlTs;
+          const srvEff = srvFieldTs > 0 ? srvFieldTs : (hasSrvPerUrlTs ? 0 : srvSharedUrlTs);
+          if (cliChanged && !srvChanged) {
+            if (srvFieldTs > cliEff && cliEff > 0) {
+              return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+            }
+            return { val: cliVal, ts: incoming[tsKey] || incoming.calendarUrlsUpdatedAt };
+          }
+          if (srvChanged && !cliChanged) {
+            return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+          }
+          if (cliChanged && srvChanged) {
+            if (cliEff === srvEff && cliEff > 0) {
+              calendarUrlConflicts.push(makeUrlConflict(fieldKey, tsKey, cliVal, srvVal));
+              return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+            }
+            if (cliEff > srvEff) {
+              return { val: cliVal, ts: incoming[tsKey] || incoming.calendarUrlsUpdatedAt };
+            }
+            return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+          }
+        }
+        if (srvFieldTs > 0 || cliFieldTs > 0) {
+          const srvEff = srvFieldTs > 0 ? srvFieldTs : (hasSrvPerUrlTs ? 0 : srvSharedUrlTs);
+          const cliEff = cliFieldTs > 0 ? cliFieldTs : (hasCliPerUrlTs ? 0 : cliSharedUrlTs);
+          if (cliEff > srvEff) {
+            return { val: cliVal, ts: incoming[tsKey] || incoming.calendarUrlsUpdatedAt };
+          }
+          if (srvEff > cliEff) {
+            return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+          }
+          if (cliFieldTs > 0 && srvFieldTs === 0) {
+            return { val: cliVal, ts: incoming[tsKey] };
+          }
+          return { val: srvVal, ts: current[tsKey] || current.calendarUrlsUpdatedAt };
+        }
+        if (cliSharedUrlTs > srvSharedUrlTs) {
+          return { val: cliVal, ts: incoming.calendarUrlsUpdatedAt };
+        }
+        return { val: srvVal, ts: current.calendarUrlsUpdatedAt };
+      }
+
+      const pickedIcsUrl = pickCalendarUrlField('icsUrl', 'icsUrlUpdatedAt');
+      const pickedExtraIcsUrl = pickCalendarUrlField('extraIcsUrl', 'extraIcsUrlUpdatedAt');
+
+      if (calendarUrlConflicts.length > 0) {
+        const conflictState = Object.assign({}, current);
+        delete conflictState.lessonsCache;
+        delete conflictState.agentLogs;
+        return jsonResponse({
+          ok: false,
+          code: 'CALENDAR_URLS_CONFLICT',
+          requireResync: true,
+          version: SERVER_API_VERSION,
+          buildId: SERVER_BUILD_ID,
+          schemaVersion: SERVER_SCHEMA_VERSION,
+          protocolVersion: SERVER_PROTOCOL_VERSION,
+          revision: current.revision || 1,
+          serverRevision: current.revision || 1,
+          minSupportedRevision: Number(current.minSupportedRevision || 1),
+          confirmedOpIds: [],
+          conflicts: calendarUrlConflicts,
+          state: conflictState,
+          error: 'Конфликт адресов календарей: обновите данные с сервера и выберите нужную версию',
+        });
+      }
+      const nextIcsUrl = pickedIcsUrl.val;
+      const nextExtraIcsUrl = pickedExtraIcsUrl.val;
+      const nextIcsUrlUpdatedAt = pickedIcsUrl.ts;
+      const nextExtraIcsUrlUpdatedAt = pickedExtraIcsUrl.ts;
+      const urlTsCandidates = [
+        current.calendarUrlsUpdatedAt,
+        incoming.calendarUrlsUpdatedAt,
+        nextIcsUrlUpdatedAt,
+        nextExtraIcsUrlUpdatedAt,
+      ];
+      let nextCalendarUrlsUpdatedAt = undefined;
+      let maxCalendarUrlTs = 0;
+      urlTsCandidates.forEach(function (iso) {
+        if (typeof iso !== 'string' || !iso) return;
+        const ms = Date.parse(iso) || 0;
+        if (ms > maxCalendarUrlTs) {
+          maxCalendarUrlTs = ms;
+          nextCalendarUrlsUpdatedAt = iso;
+        }
+      });
       const urlChanged =
         nextIcsUrl !== (current.icsUrl || '') || nextExtraIcsUrl !== (current.extraIcsUrl || '');
 
@@ -2470,7 +2690,9 @@ function doPost(e) {
         updatedAt: nowIso,
         icsUrl: nextIcsUrl,
         extraIcsUrl: nextExtraIcsUrl,
-        calendarUrlsUpdatedAt: urlSrc.calendarUrlsUpdatedAt,
+        icsUrlUpdatedAt: nextIcsUrlUpdatedAt,
+        extraIcsUrlUpdatedAt: nextExtraIcsUrlUpdatedAt,
+        calendarUrlsUpdatedAt: nextCalendarUrlsUpdatedAt,
         lessonsCache: current.lessonsCache || [],
         lessonsUpdatedAt: current.lessonsUpdatedAt,
         inbox: mergedInbox,

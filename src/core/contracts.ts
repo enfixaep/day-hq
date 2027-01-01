@@ -48,7 +48,7 @@ export interface OpEntry {
 
 export interface SyncConflict {
   id: string;
-  entityType: EntityCollectionName;
+  entityType: EntityCollectionName | 'settings';
   entityId: string;
   entityTitle?: string;
   field: string;

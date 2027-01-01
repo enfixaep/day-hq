@@ -11,6 +11,7 @@ export interface QuickCaptureDraft {
   text: string;
   autoPlace: boolean;
   tag: TaskTag;
+  tagOverridden?: boolean;
   overrideDate: string | null;
   overrideStartTime: string | null;
   overrideDurationMins: number | null;
@@ -21,6 +22,7 @@ export function createEmptyQuickCaptureDraft(defaultDate?: string): QuickCapture
     text: '',
     autoPlace: true,
     tag: 'Учёба',
+    tagOverridden: false,
     overrideDate: defaultDate || null,
     overrideStartTime: null,
     overrideDurationMins: null,
@@ -151,6 +153,8 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
 
       onChangeDraft({
         text: '',
+        tag: 'Учёба',
+        tagOverridden: false,
         overrideDate: null,
         overrideStartTime: null,
         overrideDurationMins: null,
@@ -176,6 +180,13 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
       if (draft.text.trim()) {
         setEditingParam('none');
       } else {
+        onChangeDraft({
+          tag: 'Учёба',
+          tagOverridden: false,
+          overrideDate: null,
+          overrideStartTime: null,
+          overrideDurationMins: null,
+        });
         setExpanded(false);
         onCancel?.();
       }
@@ -224,6 +235,9 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
             onClick={() => {
               onChangeDraft({
                 text: '',
+                tag: 'Учёба',
+                tagOverridden: false,
+                overrideDate: null,
                 overrideStartTime: null,
                 overrideDurationMins: null,
               });
@@ -400,21 +414,24 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
             </div>
 
             <div className="flex items-center gap-1 flex-wrap">
-              {CAPTURE_TAGS.map((tg) => (
-                <button
-                  key={tg}
-                  type="button"
-                  aria-pressed={draft.tag === tg}
-                  onClick={() => onChangeDraft({ tag: tg })}
-                  className={`min-h-[34px] sm:min-h-[30px] px-2.5 rounded-full text-[12.5px] font-medium transition-colors ${
-                    draft.tag === tg
-                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                      : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text)]'
-                  }`}
-                >
-                  {tg}
-                </button>
-              ))}
+              {CAPTURE_TAGS.map((tg) => {
+                const activeTag = draft.tagOverridden ? draft.tag : intent.tag;
+                return (
+                  <button
+                    key={tg}
+                    type="button"
+                    aria-pressed={activeTag === tg}
+                    onClick={() => onChangeDraft({ tag: tg, tagOverridden: true })}
+                    className={`min-h-[34px] sm:min-h-[30px] px-2.5 rounded-full text-[12.5px] font-medium transition-colors ${
+                      activeTag === tg
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {tg}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -429,6 +446,15 @@ export const QuickCaptureForm: React.FC<QuickCaptureFormProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (!draft.text.trim()) {
+                    onChangeDraft({
+                      tag: 'Учёба',
+                      tagOverridden: false,
+                      overrideDate: null,
+                      overrideStartTime: null,
+                      overrideDurationMins: null,
+                    });
+                  }
                   setExpanded(false);
                   setEditingParam('none');
                   onCancel?.();

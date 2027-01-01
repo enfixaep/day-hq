@@ -369,6 +369,7 @@ export interface QuickCaptureDraftLike {
   text: string;
   autoPlace: boolean;
   tag: TaskTag;
+  tagOverridden?: boolean;
   overrideDate: string | null;
   overrideStartTime: string | null;
   overrideDurationMins: number | null;
@@ -390,7 +391,7 @@ export interface ResolvedQuickCaptureIntent {
 
 /**
  * Single source of truth for Quick Capture preview AND submission.
- * Explicit user overrides (including explicitly choosing "Сегодня") ALWAYS win over NLP tokens.
+ * Explicit user overrides (including explicitly choosing "Сегодня" or a manual tag) ALWAYS win over NLP tokens.
  */
 export function resolveQuickCaptureIntent(
   draft: QuickCaptureDraftLike,
@@ -414,7 +415,8 @@ export function resolveQuickCaptureIntent(
   const hasExplicitOverrides = Boolean(
     draft.overrideDate !== null ||
       draft.overrideStartTime !== null ||
-      draft.overrideDurationMins !== null
+      draft.overrideDurationMins !== null ||
+      draft.tagOverridden
   );
   const hasExplicitDate = draft.overrideDate !== null || Boolean(parsed?.date);
 
@@ -432,7 +434,7 @@ export function resolveQuickCaptureIntent(
 
   const title =
     mode === 'plan' ? (parsed?.title?.trim() || trimmedText) : trimmedText;
-  const tag: TaskTag = parsed?.tag || draft.tag;
+  const tag: TaskTag = draft.tagOverridden ? draft.tag : parsed?.tag || draft.tag;
   const needsManualTime = Boolean(
     mode === 'plan' && parsed?.needsTimeClarification && !draft.overrideStartTime
   );

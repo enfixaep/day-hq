@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NowBanner } from '../NowBanner';
 import { TodayView } from '../TodayView';
 import { InboxSyncView } from '../InboxSyncView';
@@ -48,6 +48,9 @@ function makeTask(partial: Partial<ScheduledTask>): ScheduledTask {
 }
 
 describe('Codex Preflight 84b0b1b fixes (P1.1, P1.2, P2)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   it('P1.1: resolveQuickCaptureIntent respects explicit overrides including today, future date without hour, and duration', () => {
     const now = new Date('2027-01-01T10:48:00+05:00');
 
@@ -110,23 +113,65 @@ describe('Codex Preflight 84b0b1b fixes (P1.1, P1.2, P2)', () => {
     expect(c4.intervalPreview?.endTime).toBe('00:25');
     expect(c4.intervalPreview?.wrapsNextDay).toBe(true);
 
-    // QuickCaptureForm renders the chips using the exact same intent
-    const html = renderToStaticMarkup(
-      React.createElement(QuickCaptureForm, {
-        draft: {
-          ...createEmptyQuickCaptureDraft(),
-          text: 'Trial завтра в 15:00',
-          overrideDate: '2027-01-01',
-        },
-        defaultDate: '2027-01-01',
-        hasCloudConfig: false,
-        onChangeDraft: vi.fn(),
-        onQuickAdd: vi.fn(),
-        onAddTaskAtSlot: vi.fn(),
-      })
-    );
-    expect(html).toContain('Сегодня');
-    expect(html).toContain('15:00 — 16:00');
+    // QuickCaptureForm renders the chips using the exact same intent (pinned system clock)
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-01-01T14:00:00+05:00'));
+    try {
+      const htmlToday = renderToStaticMarkup(
+        React.createElement(QuickCaptureForm, {
+          draft: {
+            ...createEmptyQuickCaptureDraft(),
+            text: 'Trial завтра в 15:00',
+            overrideDate: '2027-01-01',
+          },
+          defaultDate: '2027-01-01',
+          hasCloudConfig: false,
+          onChangeDraft: vi.fn(),
+          onQuickAdd: vi.fn(),
+          onAddTaskAtSlot: vi.fn(),
+        })
+      );
+      expect(htmlToday).toContain('Сегодня');
+      expect(htmlToday).toContain('15:00 — 16:00');
+
+      const htmlTomorrow = renderToStaticMarkup(
+        React.createElement(QuickCaptureForm, {
+          draft: {
+            ...createEmptyQuickCaptureDraft(),
+            text: 'Trial завтра в 15:00',
+            overrideDate: '2027-01-02',
+          },
+          defaultDate: '2027-01-01',
+          hasCloudConfig: false,
+          onChangeDraft: vi.fn(),
+          onQuickAdd: vi.fn(),
+          onAddTaskAtSlot: vi.fn(),
+        })
+      );
+      expect(htmlTomorrow).toContain('Завтра');
+      expect(htmlTomorrow).toContain('15:00 — 16:00');
+      expect(htmlTomorrow).not.toContain('Сегодня');
+
+      const htmlFuture = renderToStaticMarkup(
+        React.createElement(QuickCaptureForm, {
+          draft: {
+            ...createEmptyQuickCaptureDraft(),
+            text: 'Trial завтра в 15:00',
+            overrideDate: '2027-01-05',
+          },
+          defaultDate: '2027-01-01',
+          hasCloudConfig: false,
+          onChangeDraft: vi.fn(),
+          onQuickAdd: vi.fn(),
+          onAddTaskAtSlot: vi.fn(),
+        })
+      );
+      expect(htmlFuture).toContain('5 янв');
+      expect(htmlFuture).toContain('15:00 — 16:00');
+      expect(htmlFuture).not.toContain('Сегодня');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('P1.2: overnight task 2027-01-01 23:40–00:25 resolves remaining mins accurately across midnight and excludes endpoint', () => {
