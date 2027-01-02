@@ -45,11 +45,78 @@ export function shouldDismissSheet(offsetY: number, velocityY: number, height: n
   return offsetY >= threshold;
 }
 
+export const VELOCITY_FRESHNESS_MS = 100;
+
+export type GestureTimeSource = 'event' | 'clock';
+
+/**
+ * Extracts a valid non-negative finite event timestamp (0 is valid).
+ */
+export function readEventTimestamp(e?: { timeStamp?: unknown } | null): number | null {
+  const ts = e?.timeStamp;
+  return typeof ts === 'number' && Number.isFinite(ts) && ts >= 0 ? ts : null;
+}
+
+export function getFallbackClockNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/**
+ * Locks a gesture's timestamp scale at touchstart so event timestamps are never mixed with fallback clock values.
+ */
+export function initGestureTimestamp(
+  e?: { timeStamp?: unknown } | null
+): { time: number; source: GestureTimeSource } {
+  const eventTs = readEventTimestamp(e);
+  if (eventTs !== null) {
+    return { time: eventTs, source: 'event' };
+  }
+  return { time: getFallbackClockNow(), source: 'clock' };
+}
+
+export function readGestureTimestamp(
+  e: { timeStamp?: unknown } | null | undefined,
+  source: GestureTimeSource
+): number | null {
+  if (source === 'event') {
+    return readEventTimestamp(e);
+  }
+  return getFallbackClockNow();
+}
+
+/**
+ * Returns release velocity only if the last movement is fresher than `maxAgeMs`
+ * on a consistent, non-decreasing timestamp scale; otherwise zeroes velocity.
+ */
+export function resolveReleaseVelocity(
+  velocity: number,
+  lastMoveTime: number | null,
+  endTime: number | null,
+  maxAgeMs = VELOCITY_FRESHNESS_MS
+): number {
+  if (!Number.isFinite(velocity) || velocity === 0) return 0;
+  if (
+    lastMoveTime === null ||
+    endTime === null ||
+    !Number.isFinite(lastMoveTime) ||
+    !Number.isFinite(endTime)
+  ) {
+    return 0;
+  }
+  const ageMs = endTime - lastMoveTime;
+  if (ageMs < 0 || ageMs >= maxAgeMs) return 0;
+  return velocity;
+}
+
 interface DragState {
   startX: number;
   startY: number;
   lastY: number;
-  lastTime: number;
+  timeSource: GestureTimeSource;
+  lastTime: number | null;
+  lastMoveTime: number | null;
   velocityY: number;
   startedInScroll: boolean;
   locked: 'v' | 'h' | null;
@@ -94,12 +161,14 @@ export function useSheetDrag({
       const scrollEl = scrollRef?.current;
       const target = e.target as Node | null;
       const startedInScroll = Boolean(scrollEl && target && scrollEl.contains(target));
-      const now = e.timeStamp || Date.now();
+      const { time, source } = initGestureTimestamp(e);
       stateRef.current = {
         startX: t.clientX,
         startY: t.clientY,
         lastY: t.clientY,
-        lastTime: now,
+        timeSource: source,
+        lastTime: time,
+        lastMoveTime: null,
         velocityY: 0,
         startedInScroll,
         locked: null,
@@ -139,11 +208,20 @@ export function useSheetDrag({
         return;
       }
 
-      const now = e.timeStamp || Date.now();
-      const dt = Math.max(1, now - st.lastTime);
-      st.velocityY = (t.clientY - st.lastY) / dt;
+      const now = readGestureTimestamp(e, st.timeSource);
+      if (now !== null && st.lastTime !== null && now > st.lastTime) {
+        st.velocityY = (t.clientY - st.lastY) / (now - st.lastTime);
+        st.lastTime = now;
+        st.lastMoveTime = now;
+      } else if (now !== null && st.lastTime !== null && now === st.lastTime) {
+        st.velocityY = 0;
+        st.lastMoveTime = null;
+      } else {
+        st.velocityY = 0;
+        st.lastMoveTime = null;
+        st.lastTime = null;
+      }
       st.lastY = t.clientY;
-      st.lastTime = now;
 
       let nextY = 0;
       if (dy > 0) {
@@ -170,13 +248,14 @@ export function useSheetDrag({
 
       const rect = e.currentTarget?.getBoundingClientRect?.();
       const height = rect && rect.height > 0 ? rect.height : 400;
-      const velocityY = st.velocityY;
+      const endTime = readGestureTimestamp(e, st.timeSource);
+      const velocityY = resolveReleaseVelocity(st.velocityY, st.lastMoveTime, endTime);
 
       reset();
 
       if (currentY > 0 && shouldDismissSheet(currentY, velocityY, height)) {
         onCloseRef.current();
-      } else if (allowExpand && !expanded && (currentY <= -48 || velocityY <= -0.5)) {
+      } else if (allowExpand && !expanded && currentY < 0 && (currentY <= -48 || velocityY <= -0.5)) {
         onExpandChangeRef.current?.(true);
       } else if (allowExpand && expanded && currentY >= 48) {
         onExpandChangeRef.current?.(false);

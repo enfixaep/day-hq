@@ -1,6 +1,12 @@
 import type React from 'react';
 import { useCallback, useRef, useState } from 'react';
-import { applyRubberBand } from './useSheetDrag';
+import {
+  applyRubberBand,
+  type GestureTimeSource,
+  initGestureTimestamp,
+  readGestureTimestamp,
+  resolveReleaseVelocity,
+} from './useSheetDrag';
 
 export interface UseHorizontalSwipeOptions {
   onSwipeLeft?: () => void;
@@ -14,7 +20,7 @@ export interface UseHorizontalSwipeResult {
   handlers: {
     onTouchStart: (e: React.TouchEvent) => void;
     onTouchMove: (e: React.TouchEvent) => void;
-    onTouchEnd: () => void;
+    onTouchEnd: (e: React.TouchEvent) => void;
     onTouchCancel: () => void;
   };
 }
@@ -39,7 +45,9 @@ interface SwipeState {
   startX: number;
   startY: number;
   lastX: number;
-  lastTime: number;
+  timeSource: GestureTimeSource;
+  lastTime: number | null;
+  lastMoveTime: number | null;
   rawDx: number;
   velocityX: number;
   locked: 'h' | 'v' | null;
@@ -78,12 +86,14 @@ export function useHorizontalSwipe({
         return;
       }
 
-      const now = e.timeStamp || Date.now();
+      const { time, source } = initGestureTimestamp(e);
       stateRef.current = {
         startX: t.clientX,
         startY: t.clientY,
         lastX: t.clientX,
-        lastTime: now,
+        timeSource: source,
+        lastTime: time,
+        lastMoveTime: null,
         rawDx: 0,
         velocityX: 0,
         locked: null,
@@ -116,11 +126,20 @@ export function useHorizontalSwipe({
 
       if (st.locked !== 'h') return;
 
-      const now = e.timeStamp || Date.now();
-      const dt = Math.max(1, now - st.lastTime);
-      st.velocityX = (t.clientX - st.lastX) / dt;
+      const now = readGestureTimestamp(e, st.timeSource);
+      if (now !== null && st.lastTime !== null && now > st.lastTime) {
+        st.velocityX = (t.clientX - st.lastX) / (now - st.lastTime);
+        st.lastTime = now;
+        st.lastMoveTime = now;
+      } else if (now !== null && st.lastTime !== null && now === st.lastTime) {
+        st.velocityX = 0;
+        st.lastMoveTime = null;
+      } else {
+        st.velocityX = 0;
+        st.lastMoveTime = null;
+        st.lastTime = null;
+      }
       st.lastX = t.clientX;
-      st.lastTime = now;
       st.rawDx = dx;
 
       setOffsetX(applyRubberBand(dx, 72, 0.5));
@@ -128,22 +147,27 @@ export function useHorizontalSwipe({
     [enabled]
   );
 
-  const onTouchEnd = useCallback(() => {
-    const st = stateRef.current;
-    if (!st || st.locked !== 'h') {
+  const onTouchEnd = useCallback(
+    (e: React.TouchEvent) => {
+      const st = stateRef.current;
+      if (!enabled || !st || st.locked !== 'h') {
+        reset();
+        return;
+      }
+
+      const endTime = readGestureTimestamp(e, st.timeSource);
+      const velocityX = resolveReleaseVelocity(st.velocityX, st.lastMoveTime, endTime);
+      const decision = shouldCommitHorizontalSwipe(st.rawDx, velocityX);
       reset();
-      return;
-    }
 
-    const decision = shouldCommitHorizontalSwipe(st.rawDx, st.velocityX);
-    reset();
-
-    if (decision === 'left') {
-      onLeftRef.current?.();
-    } else if (decision === 'right') {
-      onRightRef.current?.();
-    }
-  }, [reset]);
+      if (decision === 'left') {
+        onLeftRef.current?.();
+      } else if (decision === 'right') {
+        onRightRef.current?.();
+      }
+    },
+    [enabled, reset]
+  );
 
   return {
     offsetX,

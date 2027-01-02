@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyRubberBand, shouldDismissSheet } from '../useSheetDrag';
+import {
+  applyRubberBand,
+  readEventTimestamp,
+  resolveReleaseVelocity,
+  shouldDismissSheet,
+  VELOCITY_FRESHNESS_MS,
+} from '../useSheetDrag';
 import { shouldCommitHorizontalSwipe } from '../useHorizontalSwipe';
 
 describe('applyRubberBand', () => {
@@ -69,5 +75,30 @@ describe('shouldCommitHorizontalSwipe', () => {
     expect(shouldCommitHorizontalSwipe(-64, -0.05)).toBe('left');
     expect(shouldCommitHorizontalSwipe(-28, -0.45)).toBe('left');
     expect(shouldCommitHorizontalSwipe(-40, -0.7)).toBe('left');
+  });
+});
+
+describe('readEventTimestamp & resolveReleaseVelocity', () => {
+  it('accepts 0 and positive finite timestamps and rejects invalid ones', () => {
+    expect(readEventTimestamp({ timeStamp: 0 })).toBe(0);
+    expect(readEventTimestamp({ timeStamp: 140.5 })).toBe(140.5);
+    expect(readEventTimestamp({ timeStamp: -1 })).toBeNull();
+    expect(readEventTimestamp({ timeStamp: Number.NaN })).toBeNull();
+    expect(readEventTimestamp({ timeStamp: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(readEventTimestamp({})).toBeNull();
+    expect(readEventTimestamp(null)).toBeNull();
+  });
+
+  it('enforces the 100ms freshness threshold and rejects negative/missing intervals', () => {
+    expect(VELOCITY_FRESHNESS_MS).toBe(100);
+    expect(resolveReleaseVelocity(0.8, 140, 140)).toBe(0.8);
+    expect(resolveReleaseVelocity(0.8, 140, 239)).toBe(0.8);
+    expect(resolveReleaseVelocity(0.8, 140, 240)).toBe(0);
+    expect(resolveReleaseVelocity(0.8, 140, 241)).toBe(0);
+    expect(resolveReleaseVelocity(-0.8, 140, 239)).toBe(-0.8);
+    expect(resolveReleaseVelocity(-0.8, 140, 240)).toBe(0);
+    expect(resolveReleaseVelocity(0.8, 140, 139)).toBe(0);
+    expect(resolveReleaseVelocity(0.8, null, 141)).toBe(0);
+    expect(resolveReleaseVelocity(0.8, 140, null)).toBe(0);
   });
 });
